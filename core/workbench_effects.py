@@ -52,7 +52,7 @@ for names, effect in (
     (CONTEXT_WRITES, ToolEffect("context")), (CALCULATIONS, ToolEffect("calculate", True)),
     # CAD exports optionally call set_active_project(project_name), even if
     # exporting later fails. Saving also changes path/model ownership metadata.
-    ({"zemax_save_file", "zemax_export_cad", "zemax_export_optical_drawing", "zemax_export_prescription_for_cad"}, ToolEffect("context", True)),
+    ({"zemax_save_file", "zemax_export_cad", "zemax_export_optical_drawing", "zemax_export_prescription_for_cad", "zemax_export_solidworks_assembly"}, ToolEffect("context", True)),
 ):
     for name in names:
         if name in TOOL_EFFECTS:

@@ -93,6 +93,7 @@ from tools import (
     zemax_export_cad as _export_cad,
     zemax_export_optical_drawing as _export_optical_drawing,
     zemax_export_prescription_for_cad as _export_prescription_for_cad,
+    zemax_export_solidworks_assembly as _export_solidworks_assembly,
 )
 from domain.operand_kb import OPERAND_DATABASE
 from domain.zemax_rules import OpticalRuleCheck
@@ -1115,18 +1116,21 @@ def zemax_generate_barrel_assembly(
     barrel_od_mm: Optional[float] = None,
     wall_thickness_mm: float = 3.0,
     flange_thickness_mm: float = 5.0,
+    barrel_material: str = "6061-T6",
 ) -> str:
     """
     Generate parametric barrel assembly for lens stack.
-    Returns barrel dimensions, element list with OD/thickness/spacer requirements.
+    Returns barrel dimensions, element list with max(SD) bore/OD/thickness/spacer requirements,
+    and per-element thermal radial clearance audit across -10 C..+50 C.
     first_surface: First lens surface (default 1).
     last_surface: Last lens surface (default: image surface - 1).
     barrel_od_mm: Barrel outer diameter (default: auto from max clear aperture).
     wall_thickness_mm: Barrel wall thickness (default 3.0 mm).
     flange_thickness_mm: Flange/spacer thickness (default 5.0 mm).
+    barrel_material: Housing material for thermal expansion audit (default "6061-T6").
     """
     res = _generate_barrel_assembly(first_surface, last_surface, barrel_od_mm,
-                                     wall_thickness_mm, flange_thickness_mm)
+                                     wall_thickness_mm, flange_thickness_mm, barrel_material)
     return json.dumps(res, ensure_ascii=False, indent=2)
 
 
@@ -1642,26 +1646,72 @@ def zemax_export_prescription_for_cad(
     output_filepath: Optional[str] = None,
     project_name: Optional[str] = None,
     barrel_radial_clearance_mm: float = 0.05,
+    allow_stepped_spacers: bool = False,
+    od_source: str = "standard",
 ) -> str:
     """
     Opto-Mechanical Bridge Tool: Extracts the complete optical prescription and translates it
     into structured payloads directly compatible with SolidWorks MCP tools:
     - 'build_system_from_prescription': Surfaces array ready to construct all 3D solid lens parts.
-    - 'create_3d_lens_spacer': Pre-calculated spacing rings for every air gap.
-    - 'create_3d_retaining_ring': Lock ring threads and diameters.
-    - 'create_3d_lens_barrel': Stepped bore barrel dimensions.
+    - 'create_3d_lens_spacer': Pre-calculated uniform or stepped spacing rings for every air gap.
+    - 'create_3d_retaining_ring': Dual front/rear retaining ring internal threads and diameters.
+    - 'create_3d_lens_barrel': Smooth h6 external cylinder stepped-bore barrel (no external threads).
 
     Args:
         margin_mm: Mechanical rim margin added to 2 * SemiDiameter (default 2.0 mm).
         output_filepath: JSON export path (default 'output/<project_name>/optomech/<system_name>_prescription.json').
         project_name: Optional target project name.
         barrel_radial_clearance_mm: Radial tolerance clearance between lens OD and barrel bore (default 0.05 mm).
+        allow_stepped_spacers: Set True for mixed-OD stacks requiring two-diameter stepped spacer rings.
+        od_source: 'standard' or 'model' (uses MechanicalSemiDiameter when defined on surfaces).
     """
     res = _export_prescription_for_cad(
         margin_mm=margin_mm,
         output_filepath=output_filepath,
         project_name=project_name,
         barrel_radial_clearance_mm=barrel_radial_clearance_mm,
+        allow_stepped_spacers=allow_stepped_spacers,
+        od_source=od_source,
+    )
+    return json.dumps(res, ensure_ascii=False, indent=2)
+
+
+@app.tool()
+def zemax_export_solidworks_assembly(
+    output_dir: Optional[str] = None,
+    project_name: Optional[str] = None,
+    zmx_filepath: Optional[str] = None,
+    barrel_wall_mm: float = 3.0,
+    bore_radial_clearance_mm: float = 0.007,
+    retaining_ring_pitch_mm: float = 0.5,
+    dry_run: bool = False,
+    sw_template_path: Optional[str] = None,
+) -> str:
+    """
+    Build a color-coded full optomechanical assembly (.SLDPRT + STEP AP214) in SolidWorks 2025
+    using analytic Create3PointArc spherical lenses, full-wall stepped spacers, and ONLY dual
+    front/rear retaining-ring threads (smooth h6 exterior barrel), with strict pure-ASCII
+    and dual-mode LoadFile4 round-trip verification.
+
+    Args:
+        output_dir: Destination folder (default 'output/<project_name>/cad').
+        project_name: Optional target project name.
+        zmx_filepath: Optional offline `.zmx` path (uses live active OpticStudio model if omitted).
+        barrel_wall_mm: Minimum radial barrel wall outside largest lens OD (default 3.0 mm).
+        bore_radial_clearance_mm: Nominal radial fit clearance per side (default 0.007 mm).
+        retaining_ring_pitch_mm: ISO 68-1 pitch for front/rear retaining rings (default 0.5 mm).
+        dry_run: If True, build profiles and run 2D meridional interference & thermal checks without opening SolidWorks.
+        sw_template_path: Optional SolidWorks `.prtdot` part template path.
+    """
+    res = _export_solidworks_assembly(
+        output_dir=output_dir,
+        project_name=project_name,
+        zmx_filepath=zmx_filepath,
+        barrel_wall_mm=barrel_wall_mm,
+        bore_radial_clearance_mm=bore_radial_clearance_mm,
+        retaining_ring_pitch_mm=retaining_ring_pitch_mm,
+        dry_run=dry_run,
+        sw_template_path=sw_template_path,
     )
     return json.dumps(res, ensure_ascii=False, indent=2)
 

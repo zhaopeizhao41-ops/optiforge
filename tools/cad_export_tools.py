@@ -457,7 +457,8 @@ def _postprocess_step(path: str, part_names: Dict[Tuple[int, int], str], base_na
 
     ZOS-API writes every PRODUCT as '0', which SolidWorks shows as components
     0-1, 0-2, ... Each body is found via NAUO -> PRODUCT_DEFINITION ->
-    formation -> PRODUCT and renamed after its lens element.
+    formation -> PRODUCT and renamed after its lens element, then scrubbed to
+    strict ISO-10303-21 7-bit ASCII with valid ISO-8601 timestamps.
     """
     with open(path, "r", encoding="latin-1", newline="") as fh:
         lines = fh.read().splitlines(keepends=True)
@@ -513,7 +514,154 @@ def _postprocess_step(path: str, part_names: Dict[Tuple[int, int], str], base_na
     if renames:
         with open(path, "w", encoding="latin-1", newline="") as fh:
             fh.writelines(lines)
-    return {"solids": solids, "faces": faces, "part_names": parts}
+    step_validation = sanitize_and_validate_step_file(path)
+    return {
+        "solids": solids,
+        "faces": faces,
+        "part_names": parts,
+        "step_validation": step_validation,
+    }
+
+
+def sanitize_and_validate_step_file(
+    step_path: Union[str, "os.PathLike[str]"],
+    expected_breps: Optional[int] = None,
+    require_ap214: bool = False,
+    require_non_white_colors: bool = False,
+    min_unique_colors: int = 1,
+) -> Dict[str, Any]:
+    """
+    Scrub truncated multibyte locale literals, invalid ISO-8601 timezone offsets (e.g. '-16:00'),
+    and leaked Windows Temp paths to enforce strict ISO-10303-21 Part 21 7-bit ASCII compliance,
+    then validate entity-ID integrity, B-Rep closure, analytic spheres, and RGB colors.
+    """
+    from pathlib import Path
+
+    p = Path(step_path)
+    raw = p.read_bytes()
+    non_ascii_before = sum(1 for b in raw if b > 127 or (b < 32 and b not in (9, 10, 13)))
+    patched = raw
+
+    def _clean_literal(m: re.Match) -> bytes:
+        lit = m.group(0)
+        if not any(b > 127 or (b < 32 and b not in (9, 10, 13)) for b in lit):
+            return lit
+        inner = lit[1:-1]
+        ascii_chars = bytes(b for b in inner if 32 <= b <= 126)
+        if not ascii_chars.strip():
+            return b"'UNSPECIFIED'"
+        return b"'" + ascii_chars + b"'"
+
+    patched = re.sub(rb"'(?:''|[^'])*'", _clean_literal, patched)
+
+    def _fix_tz(m: re.Match) -> bytes:
+        prefix, sign, hh, mm = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        if (sign == b"-" and hh > 12) or (sign == b"+" and hh > 14) or mm >= 60:
+            return b"'" + prefix + b"+08:00'"
+        return m.group(0)
+
+    patched = re.sub(
+        rb"'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})([+-])(\d{2}):(\d{2})'",
+        _fix_tz,
+        patched,
+    )
+
+    patched = re.sub(
+        rb"'[A-Za-z]:\\\\[^']*\\\\[Tt]emp\\\\[^']+\.[Ss][Tt][Ee]?[Pp]'",
+        f"'{p.name}'".encode("ascii"),
+        patched,
+    )
+
+    if any(b > 127 or (b < 32 and b not in (9, 10, 13)) for b in patched):
+        patched = bytes(b for b in patched if b in (9, 10, 13) or (32 <= b <= 126))
+
+    modified = patched != raw
+    if modified:
+        p.write_bytes(patched)
+
+    final_raw = p.read_bytes()
+    non_ascii_after = sum(1 for b in final_raw if b > 127 or (b < 32 and b not in (9, 10, 13)))
+    text = final_raw.decode("ascii")
+    final_raw.decode("utf-8")
+
+    stripped = text.strip()
+    if not stripped.startswith("ISO-10303-21;") or not stripped.endswith("END-ISO-10303-21;"):
+        raise ValueError(f"STEP envelope malformed in {p.name}")
+    if "DATA;" not in text or text.count("ENDSEC;") < 2:
+        raise ValueError(f"STEP sections malformed in {p.name}")
+
+    data_sec = text.split("DATA;", 1)[1].rsplit("ENDSEC;", 1)[0]
+    data_no_strings = re.sub(r"'(?:''|[^'])*'", "''", data_sec)
+    defs = set(re.findall(r"(?m)^\s*#(\d+)\s*=", data_no_strings))
+    refs = set(re.findall(r"#(\d+)", data_no_strings))
+    dangling = sorted(refs - defs, key=int)
+    if dangling:
+        raise ValueError(f"Dangling STEP entity IDs in {p.name}: {dangling[:10]}")
+
+    m_schema = re.search(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", text)
+    schema = m_schema.group(1) if m_schema else "UNKNOWN"
+
+    counts = {
+        kw: len(re.findall(rf"\b{kw}\b", data_no_strings))
+        for kw in (
+            "MANIFOLD_SOLID_BREP",
+            "BREP_WITH_VOIDS",
+            "CLOSED_SHELL",
+            "OPEN_SHELL",
+            "SPHERICAL_SURFACE",
+            "CONICAL_SURFACE",
+            "CYLINDRICAL_SURFACE",
+            "PLANE",
+            "B_SPLINE_SURFACE",
+        )
+    }
+    solid_breps = counts["MANIFOLD_SOLID_BREP"] + counts["BREP_WITH_VOIDS"]
+    if expected_breps is not None:
+        if solid_breps != expected_breps:
+            raise ValueError(f"{p.name}: expected {expected_breps} solid B-Reps, got {solid_breps}")
+        if counts["CLOSED_SHELL"] != expected_breps or counts["OPEN_SHELL"] != 0:
+            raise ValueError(
+                f"{p.name}: expected CLOSED_SHELL={expected_breps}/OPEN_SHELL=0, "
+                f"got {counts['CLOSED_SHELL']}/{counts['OPEN_SHELL']}"
+            )
+    if require_ap214 and "AUTOMOTIVE_DESIGN" not in schema:
+        raise ValueError(f"{p.name}: expected STEP AP214 AUTOMOTIVE_DESIGN, got {schema!r}")
+
+    raw_colors = re.findall(
+        r"COLOUR_RGB\s*\([^,]*,\s*([0-9.eE+-]+)\s*,\s*([0-9.eE+-]+)\s*,\s*([0-9.eE+-]+)\s*\)",
+        data_no_strings,
+    )
+    parsed_colors = [(round(float(r), 3), round(float(g), 3), round(float(b), 3)) for r, g, b in raw_colors]
+    pure_white_color_count = sum(1 for col in parsed_colors if col == (1.0, 1.0, 1.0))
+    unique_non_white_colors = [list(col) for col in sorted({col for col in parsed_colors if col != (1.0, 1.0, 1.0)})]
+    if require_non_white_colors:
+        if pure_white_color_count != 0 or len(unique_non_white_colors) < min_unique_colors:
+            raise ValueError(
+                f"{p.name}: expected >= {min_unique_colors} non-white colors and 0 pure-white colors "
+                f"(got white={pure_white_color_count}, unique={unique_non_white_colors})"
+            )
+
+    return {
+        "path": str(p),
+        "bytes": len(final_raw),
+        "schema": schema,
+        "sanitized_modified": modified,
+        "non_ascii_bytes_before": non_ascii_before,
+        "non_ascii_bytes_after": non_ascii_after,
+        "entity_defs": len(defs),
+        "dangling_refs": len(dangling),
+        "manifold_solid_brep": counts["MANIFOLD_SOLID_BREP"],
+        "closed_shell": counts["CLOSED_SHELL"],
+        "open_shell": counts["OPEN_SHELL"],
+        "spherical_surface": counts["SPHERICAL_SURFACE"],
+        "conical_surface": counts["CONICAL_SURFACE"],
+        "cylindrical_surface": counts["CYLINDRICAL_SURFACE"],
+        "plane": counts["PLANE"],
+        "b_spline_surface": counts["B_SPLINE_SURFACE"],
+        "colour_rgb_total": len(parsed_colors),
+        "pure_white_color_count": pure_white_color_count,
+        "unique_non_white_colors": unique_non_white_colors,
+    }
 
 
 def _system_drawing_metadata(sys, zos, elements, image_surface: Optional[int] = None) -> Dict[str, Any]:
@@ -4145,20 +4293,26 @@ def zemax_export_prescription_for_cad(
     output_filepath: Optional[str] = None,
     project_name: Optional[str] = None,
     barrel_radial_clearance_mm: float = 0.05,
+    allow_stepped_spacers: bool = False,
+    od_source: str = "standard",
 ) -> Dict[str, Any]:
     """
     Opto-Mechanical Bridge Tool: Extracts the complete optical prescription and translates it
     into structured payloads directly compatible with SolidWorks MCP tools:
     - 'build_system_from_prescription': Surfaces array ready to construct all 3D solid lens parts.
-    - 'create_3d_lens_spacer': Pre-calculated spacing rings for every air gap.
-    - 'create_3d_retaining_ring': Lock ring threads and diameters.
-    - 'create_3d_lens_barrel': Stepped bore barrel dimensions.
+    - 'create_3d_lens_spacer': Pre-calculated uniform or stepped spacing rings for every air gap.
+    - 'create_3d_retaining_ring': Dual front/rear retaining ring internal threads and diameters.
+    - 'create_3d_lens_barrel': Smooth h6 external cylinder stepped-bore barrel (no external threads).
 
     Args:
         margin_mm: Mechanical rim margin added to 2 * SemiDiameter (default 2.0 mm).
         output_filepath: JSON export path (default 'output/<project_name>/optomech/<system_name>_prescription.json').
         project_name: Optional target project name.
         barrel_radial_clearance_mm: Radial tolerance clearance between lens OD and barrel bore (default 0.05 mm).
+        allow_stepped_spacers: If True, permit two-diameter stepped spacers when adjacent elements
+            differ in OD and a straight uniform spacer cannot clear the larger aperture (default False).
+        od_source: 'standard' (ceil(max_ca + margin_mm)) or 'model' (honor MechanicalSemiDiameter
+            when larger than clear SemiDiameter).
     """
     if isinstance(margin_mm, str) and output_filepath is None:
         output_filepath = margin_mm
@@ -4173,6 +4327,11 @@ def zemax_export_prescription_for_cad(
         return {"status": "error", "message": "margin_mm must be finite and positive."}
     if not math.isfinite(barrel_radial_clearance_mm) or barrel_radial_clearance_mm < 0:
         return {"status": "error", "message": "barrel_radial_clearance_mm must be finite and nonnegative."}
+    od_source_norm = str(od_source).lower().strip()
+    if od_source_norm not in ("standard", "model"):
+        return {"status": "error", "message": "od_source must be 'standard' or 'model'."}
+    if not isinstance(allow_stepped_spacers, bool):
+        return {"status": "error", "message": "allow_stepped_spacers must be boolean."}
 
     session = ZOSSession.get_instance()
     sys = session.system
@@ -4224,7 +4383,21 @@ def zemax_export_prescription_for_cad(
 
         # Compute max CA and recommended OD
         max_ca = 2.0 * e["max_semi_diameter"]
-        mech_od = math.ceil(max_ca + margin_mm)
+        if od_source_norm == "model":
+            model_od, _ = _element_outer_diameter(e["components"], od_source="model")
+            mech_od = round(model_od, 4) if model_od > max_ca + 1e-4 else math.ceil(max_ca + margin_mm)
+        else:
+            mech_od = math.ceil(max_ca + margin_mm)
+
+        flat_lands = []
+        for comp in e["components"]:
+            fl = _flat_land_polish_diameters(comp)
+            if fl:
+                flat_lands.append({
+                    "surface_front": comp["surface_front"],
+                    "surface_rear": comp["surface_rear"],
+                    **fl,
+                })
 
         lens_parts.append({
             "element_index": e["element_index"],
@@ -4236,6 +4409,7 @@ def zemax_export_prescription_for_cad(
             "clear_aperture_mm": round(max_ca, 3),
             "recommended_od_mm": mech_od,
             "recommended_barrel_bore_mm": round(mech_od + 2.0 * barrel_radial_clearance_mm, 3),
+            "concave_flat_lands": flat_lands,
         })
 
     # Find air gaps between elements for spacer rings
@@ -4261,10 +4435,46 @@ def zemax_export_prescription_for_cad(
               for s in range(gap_surf, e2["surface_start"] + 1)))
         try:
             dimensions = _ring_dimensions(aperture_envelope, min(od1, od2))
+            dimensions["spacer_type"] = "uniform"
+            spacer_id = dimensions["inner_diameter_mm"]
+            spacer_od = dimensions["outer_diameter_mm"]
         except ValueError as exc:
-            return {"status": "error", "message": f"Spacer {idx + 1}: {exc}"}
-        spacer_id = dimensions["inner_diameter_mm"]
-        spacer_od = dimensions["outer_diameter_mm"]
+            if not allow_stepped_spacers:
+                return {
+                    "status": "error",
+                    "message": (
+                        f"Spacer {idx + 1}: {exc} "
+                        "(pass allow_stepped_spacers=True for a two-diameter stepped spacer ring)"
+                    ),
+                }
+            intervening_cas = [
+                2.0 * float(sys.LDE.GetSurfaceAt(s).SemiDiameter)
+                for s in range(gap_surf + 1, e2["surface_start"])
+            ]
+            ca_front_side = 2.0 * float(e1["components"][-1]["semi_diameter_rear"])
+            ca_rear_side = 2.0 * float(e2["components"][0]["semi_diameter_front"])
+            if intervening_cas:
+                max_intervening = max(intervening_cas)
+                if od1 >= od2:
+                    ca_front_side = max(ca_front_side, max_intervening)
+                else:
+                    ca_rear_side = max(ca_rear_side, max_intervening)
+            try:
+                front_step = _ring_dimensions(ca_front_side, od1)
+                rear_step = _ring_dimensions(ca_rear_side, od2)
+            except ValueError as step_exc:
+                return {"status": "error", "message": f"Stepped spacer {idx + 1}: {step_exc}"}
+            spacer_id = min(front_step["inner_diameter_mm"], rear_step["inner_diameter_mm"])
+            spacer_od = max(od1, od2)
+            dimensions = {
+                "spacer_type": "stepped",
+                "inner_diameter_mm": spacer_id,
+                "outer_diameter_mm": spacer_od,
+                "aperture_envelope_mm": aperture_envelope,
+                "radial_wall_mm": round(min(front_step["radial_wall_mm"], rear_step["radial_wall_mm"]), 4),
+                "front_step": front_step,
+                "rear_step": rear_step,
+            }
 
         spacer_len = round(air_gap_thickness, 3)
         if spacer_len <= 0:
@@ -4287,12 +4497,18 @@ def zemax_export_prescription_for_cad(
             },
         })
 
-    # Recommended Retaining Ring
+    # Recommended Dual Retaining Rings (front & rear internal threads only)
     front_od = lens_parts[0]["recommended_od_mm"]
     try:
         front_dimensions = _ring_dimensions(2.0 * elements[0]["max_semi_diameter"], front_od)
     except ValueError as exc:
-        return {"status": "error", "message": f"Retaining ring: {exc}"}
+        if not allow_stepped_spacers:
+            return {"status": "error", "message": f"Retaining ring: {exc}"}
+        front_ca_face = 2.0 * float(elements[0]["components"][0]["semi_diameter_front"])
+        try:
+            front_dimensions = _ring_dimensions(front_ca_face, front_od)
+        except ValueError as fallback_exc:
+            return {"status": "error", "message": f"Retaining ring: {fallback_exc}"}
     front_id = front_dimensions["inner_diameter_mm"]
     retaining_ring = {
         **front_dimensions,
@@ -4309,7 +4525,29 @@ def zemax_export_prescription_for_cad(
         },
     }
 
-    # Recommended Lens Barrel Stepped Bore
+    rear_od = lens_parts[-1]["recommended_od_mm"]
+    rear_ca = 2.0 * float(elements[-1]["components"][-1]["semi_diameter_rear"])
+    try:
+        rear_dimensions = _ring_dimensions(rear_ca, rear_od)
+    except ValueError as exc:
+        return {"status": "error", "message": f"Rear retaining ring: {exc}"}
+    rear_id = rear_dimensions["inner_diameter_mm"]
+    rear_retaining_ring = {
+        **rear_dimensions,
+        "outer_diameter_mm": rear_od,
+        "inner_diameter_mm": rear_id,
+        "thickness_mm": 2.0,
+        "solidworks_mcp_command": {
+            "tool": "create_3d_retaining_ring",
+            "arguments": {
+                "outer_diameter": rear_od,
+                "inner_diameter": rear_id,
+                "thickness": 2.0,
+            },
+        },
+    }
+
+    # Recommended Lens Barrel Stepped Bore (smooth h6 external cylinder, internal retainer threads only)
     max_barrel_od = max(lp["recommended_barrel_bore_mm"] for lp in lens_parts) + 4.0 if lens_parts else 30.0
     barrel_steps = [
         {
@@ -4323,6 +4561,8 @@ def zemax_export_prescription_for_cad(
     payload = {
         "status": "success",
         "margin_mm": margin_mm,
+        "od_source": od_source_norm,
+        "allow_stepped_spacers": allow_stepped_spacers,
         "total_track_mm": round(geometry["total_track_length_mm"], 4) if geometry["total_track_length_mm"] is not None else None,
         "lens_stack_length_mm": geometry["lens_stack_length_mm"],
         "rear_image_gap_mm": geometry["rear_image_gap_mm"],
@@ -4344,8 +4584,12 @@ def zemax_export_prescription_for_cad(
         "lens_elements": lens_parts,
         "spacing_rings": spacers,
         "retaining_ring": retaining_ring,
+        "rear_retaining_ring": rear_retaining_ring,
         "barrel_specification": {
             "outer_diameter_mm": round(max_barrel_od, 2),
+            "external_mount_profile": "smooth_h6_clamping_cylinder",
+            "external_threads": [],
+            "retaining_ring_threads_only": True,
             "stepped_bores": barrel_steps,
         },
     }

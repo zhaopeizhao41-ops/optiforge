@@ -81,6 +81,21 @@ def validate_arguments(name, args):
     elif name == "zemax_export_prescription_for_cad":
         _validate_path_argument(args.get("output_filepath"), "output_filepath", allow_none=True)
         _validate_project_argument(args.get("project_name"))
+        number(args.get("margin_mm", 2.0), "margin_mm", positive=True)
+        number(args.get("barrel_radial_clearance_mm", 0.05), "barrel_radial_clearance_mm", minimum=0)
+        if not isinstance(args.get("allow_stepped_spacers", False), bool):
+            raise ValueError("allow_stepped_spacers must be boolean.")
+        choice(args.get("od_source", "standard"), "od_source", ("standard", "model"))
+    elif name == "zemax_export_solidworks_assembly":
+        _validate_path_argument(args.get("output_dir"), "output_dir", allow_none=True)
+        _validate_path_argument(args.get("zmx_filepath"), "zmx_filepath", allow_none=True)
+        _validate_path_argument(args.get("sw_template_path"), "sw_template_path", allow_none=True)
+        _validate_project_argument(args.get("project_name"))
+        number(args.get("barrel_wall_mm", 3.0), "barrel_wall_mm", positive=True)
+        number(args.get("bore_radial_clearance_mm", 0.007), "bore_radial_clearance_mm", minimum=0)
+        number(args.get("retaining_ring_pitch_mm", 0.5), "retaining_ring_pitch_mm", positive=True)
+        if not isinstance(args.get("dry_run", False), bool):
+            raise ValueError("dry_run must be boolean.")
     elif name == "zemax_export_cad":
         _validate_path_argument(args.get("filepath"), "filepath", allow_none=True)
         _validate_project_argument(args.get("project_name"))

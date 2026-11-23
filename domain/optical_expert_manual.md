@@ -580,3 +580,23 @@ Comment 写 "grating" 的 Standard 面只是一个平面镜：**整个光谱仪�
 → 杂散光 → 机械与热 → 镀膜 → 样机 → 量产。
 
 > 流程顺序本身就是规范：**跳过公差分析的"完成"设计，不算完成。**
+
+---
+
+### 11.9 光机镜筒、精简螺纹与彩色 STEP AP214 交付规范
+
+1. **热膨胀径向间隙预算（TCE Cold-Pinch Check）**：
+   - 铝合金镜筒（`6061-T6`，$\alpha \approx 23.1\,\text{ppm/K}$）与低膨胀光学玻璃（如 `H-ZLAF50D` 等，低温收缩差约 $15 \sim 18\,\text{ppm/K}$）在 $-10^\circ\text{C} \sim +50^\circ\text{C}$ 温区下存在明显冷缩差异；
+   - 必须在 `20°C` 标称孔径/外径公差下验算低温极限径向间隙，保证在最小孔径与最大镜片外径组合下低温不捏死（`cold_pinch == False`）。
+2. **精简螺纹与整壁隔圈原则（Retaining-Ring-Only Threads）**：
+   - 仅在前端主压圈（Front Retaining Ring）与后端锁紧压圈（Rear Retaining Ring）沉孔区设置功能必需的 ISO 68-1 细牙螺纹；
+   - 严禁在镜筒外壁设置非功能性挂载螺纹或大螺距装饰螺纹，外镜筒保持平滑 `h6` 基准夹持面（`external_threads = []`）；
+   - 内部隔圈（Spacer）必须保持完整支撑壁厚（Full Wall），严禁为追求所谓消杂散光而在薄壁隔圈上切削细小锯齿螺纹沟槽，防止车削振刀、毛刺与光学碎屑污染。
+3. **混合外径、弯月口径与凹面支撑台**：
+   - 弯月透镜通光口径与镜座孔径按前后表面通光半口径最大值 `max(front_sd, back_sd)` 判定，防止大外径凸面侧机械削边或被压圈压伤；
+   - 混合外径叠层需采用阶梯隔圈（`allow_stepped_spacers=True`）衔接不同孔径；深凹面若平直支撑台窄，须给出可装配凹面平直台（Flat Land）校验。
+4. **SolidWorks 2025 分色实体与纯 ASCII STEP AP214 门禁**：
+   - 球面旋转草图采用 `Create3PointArc` 生成真实 `SPHERICAL_SURFACE`，禁止多段样条/折线近似；
+   - 通过 `IBody2.MaterialPropertyValues2` 为镜片、隔圈、压圈与镜筒配置非纯白材质色，并以 `swStepAP=214` + `swStepExportAppearances=True` 导出带 `COLOUR_RGB` 的实体；
+   - 所有导出的 `.step/.stp` 须经 `sanitize_and_validate_step_file` 清洗为纯 7-bit ASCII（清除系统 Locale 非法引号、`±16:00` 异常时区与本地绝对路径，检查无悬空 `#ID`），并通过 SolidWorks `LoadFile4`（关闭/开启 `3D Interconnect`）双模式回读及 `Body2.Check3 == 0` 零缺陷验证，结束时调用 `ExitApp()` 确保无残留后台进程。
+

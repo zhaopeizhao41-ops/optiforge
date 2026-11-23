@@ -10,6 +10,7 @@ These tools encode the manufacturability rules the design specification mandates
   * Barrel core stack length-to-diameter ratio L/D <= 2.5 for a rigid, mountable handpiece.
 """
 
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.zos_session import ZOSSession
@@ -24,6 +25,126 @@ STANDARD_OD_SERIES_MM = (16.0, 25.4, 30.0)
 MIN_EDGE_THICKNESS_MM = 1.2
 # Maximum acceptable barrel length / diameter ratio.
 MAX_LD_RATIO = 2.5
+
+# Linear thermal expansion coefficients alpha (ppm/K = 1e-6 / K) at -30..+70 C
+BARREL_TCE_PPM_PER_K: Dict[str, float] = {
+    "6061-T6": 23.1,
+    "6061": 23.1,
+    "ALUMINUM": 23.1,
+    "7075-T6": 23.6,
+    "416SS": 10.5,
+    "303SS": 17.3,
+    "BRASS": 19.0,
+    "TI-6AL-4V": 8.6,
+    "TITANIUM": 8.6,
+    "INVAR36": 1.2,
+    "INVAR": 1.2,
+}
+
+GLASS_TCE_PPM_PER_K: Dict[str, float] = {
+    "H-FK61": 13.1,
+    "N-PK52A": 13.0,
+    "CAF2": 18.9,
+    "H-K9L": 7.5,
+    "N-BK7": 7.1,
+    "H-ZF4A": 9.3,
+    "N-SF11": 8.5,
+    "N-SF2": 8.4,
+    "H-ZF52": 8.8,
+    "H-ZF88": 8.9,
+    "H-ZLAF50D": 6.2,
+    "H-ZLAF68C": 5.9,
+    "N-LAF21": 6.2,
+    "H-LAK53A": 6.1,
+    "N-LAK9": 6.6,
+    "N-SK16": 6.3,
+    "N-F2": 8.0,
+    "FUSED SILICA": 0.55,
+    "SILICA": 0.55,
+    "H-QK3L": 7.9,
+}
+
+
+def _lookup_tce_ppm(name: str, table: Dict[str, float], default: float) -> Tuple[float, str]:
+    key = (name or "").strip().upper()
+    if key in table:
+        return table[key], "catalog"
+    # Match prefix ignoring minor glass-melt suffixes if present
+    for k, val in table.items():
+        if key.startswith(k) or k.startswith(key) and key:
+            return val, "catalog_prefix"
+    return default, "estimated_default"
+
+
+def compute_thermal_radial_clearance(
+    od_mm: float,
+    glass: str,
+    barrel_material: str = "6061-T6",
+    bore_min_mm: Optional[float] = None,
+    bore_max_mm: Optional[float] = None,
+    od_tol_upper_mm: float = -0.009,
+    od_tol_lower_mm: float = -0.025,
+    t_ref_c: float = 20.0,
+    t_min_c: float = -10.0,
+    t_max_c: float = 50.0,
+) -> Dict[str, Any]:
+    """
+    Evaluate radial lens-to-barrel thermal clearance across [t_min_c, t_max_c].
+
+    Detects cold-soak compressive pinch risk when an aluminum housing (e.g. 6061-T6
+    23.1 ppm/K) shrinks faster than low-TCE high-index glass (e.g. H-ZLAF50D 6.2 ppm/K),
+    and returns a biased minimum bore diameter that preserves >= +1.5 um radial clearance.
+    """
+    od = float(od_mm)
+    if not (math.isfinite(od) and od > 0):
+        raise ValueError("od_mm must be finite and positive.")
+    if not (math.isfinite(t_min_c) and math.isfinite(t_ref_c) and math.isfinite(t_max_c)):
+        raise ValueError("Temperatures must be finite.")
+    if not (t_min_c <= t_ref_c <= t_max_c):
+        raise ValueError("Must satisfy t_min_c <= t_ref_c <= t_max_c.")
+
+    alpha_g, g_src = _lookup_tce_ppm(glass, GLASS_TCE_PPM_PER_K, 7.5)
+    alpha_b, b_src = _lookup_tce_ppm(barrel_material, BARREL_TCE_PPM_PER_K, 23.1)
+
+    b_min = float(od) if bore_min_mm is None else float(bore_min_mm)
+    default_span = 0.016 if od > 30.0 else 0.013
+    b_max = b_min + default_span if bore_max_mm is None else float(bore_max_mm)
+    od_max = od + float(od_tol_upper_mm)
+    od_min = od + float(od_tol_lower_mm)
+
+    clr_ref_min_um = 0.5 * (b_min - od_max) * 1000.0
+    clr_ref_max_um = 0.5 * (b_max - od_min) * 1000.0
+
+    r_nom = 0.5 * od
+    d_r_cold_um = (alpha_b - alpha_g) * r_nom * (t_ref_c - t_min_c) * 1e-3
+    d_r_hot_um = (alpha_b - alpha_g) * r_nom * (t_max_c - t_ref_c) * 1e-3
+
+    clr_cold_min_um = clr_ref_min_um - d_r_cold_um
+    clr_hot_max_um = clr_ref_max_um + d_r_hot_um
+
+    cold_pinch_risk = clr_cold_min_um <= 0.0
+    hot_pinch_risk = (clr_ref_min_um + d_r_hot_um) <= 0.0
+    safe_margin_um = max(0.0, d_r_cold_um + 1.5, -d_r_hot_um + 1.5)
+    rec_bore_min = max(od, math.ceil((od_max + 2.0 * safe_margin_um * 1e-3) * 1000.0) / 1000.0)
+
+    return {
+        "glass": glass,
+        "glass_tce_ppm_per_k": alpha_g,
+        "glass_tce_source": g_src,
+        "barrel_material": barrel_material,
+        "barrel_tce_ppm_per_k": alpha_b,
+        "barrel_tce_source": b_src,
+        "bore_min_mm": round(b_min, 4),
+        "bore_max_mm": round(b_max, 4),
+        "rad_clr_ref_min_um": round(clr_ref_min_um, 2),
+        "rad_clr_ref_max_um": round(clr_ref_max_um, 2),
+        "cold_shrink_diff_um": round(d_r_cold_um, 2),
+        "rad_clr_cold_min_um": round(clr_cold_min_um, 2),
+        "rad_clr_hot_max_um": round(clr_hot_max_um, 2),
+        "cold_pinch_risk": cold_pinch_risk or hot_pinch_risk,
+        "recommended_bore_min_mm": round(rec_bore_min, 4),
+        "recommended_rtv_bonding": clr_hot_max_um > 25.0 or (cold_pinch_risk and alpha_b > alpha_g),
+    }
 
 
 def _surface_kind(surf) -> str:
@@ -67,6 +188,16 @@ def _standard_od(required_mm: float) -> float:
     return math.ceil(required_mm)
 
 
+def _surface_mechanical_sd(surf) -> Optional[float]:
+    """Return MechanicalSemiDiameter if defined, finite, and larger than SemiDiameter."""
+    try:
+        clear = float(surf.SemiDiameter)
+        mech = float(surf.MechanicalSemiDiameter)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return mech if (math.isfinite(mech) and mech > clear) else None
+
+
 def _collect_elements(session, first_surface: int, last_surface: int) -> List[Dict[str, Any]]:
     """Every refractive glass piece between the two surfaces, treated as front/back pair.
 
@@ -84,13 +215,21 @@ def _collect_elements(session, first_surface: int, last_surface: int) -> List[Di
         back = i + 1
         if back >= n_surf:
             continue
-        ca = min(float(surf.SemiDiameter), float(lde.GetSurfaceAt(back).SemiDiameter)) * 2.0
+        back_surf = lde.GetSurfaceAt(back)
+        front_sd = float(surf.SemiDiameter)
+        back_sd = float(back_surf.SemiDiameter)
+        ca = max(front_sd, back_sd) * 2.0
         if not (ca > 0):
             continue
+        mech_sds = [m for m in (_surface_mechanical_sd(surf), _surface_mechanical_sd(back_surf)) if m is not None]
+        mech_od = round(max(mech_sds) * 2.0, 4) if mech_sds else None
         elements.append({
             "front_surface": i,
             "back_surface": back,
             "ca_mm": ca,
+            "front_ca_mm": round(front_sd * 2.0, 4),
+            "rear_ca_mm": round(back_sd * 2.0, 4),
+            "mechanical_od_mm": mech_od,
             "center_thickness_mm": float(surf.Thickness),
             "edge_thickness_mm": _edge_thickness_mm(session, i, back),
             "material": str(surf.Material),
@@ -98,13 +237,19 @@ def _collect_elements(session, first_surface: int, last_surface: int) -> List[Di
     return elements
 
 
-def zemax_generate_barrel_assembly(first_surface=1, last_surface=None, barrel_od_mm=None,
-                                   wall_thickness_mm=3.0, flange_thickness_mm=5.0):
+def zemax_generate_barrel_assembly(
+    first_surface=1,
+    last_surface=None,
+    barrel_od_mm=None,
+    wall_thickness_mm=3.0,
+    flange_thickness_mm=5.0,
+    barrel_material="6061-T6",
+):
     """Generate a parametric barrel assembly for a lens stack.
 
-    Each glass piece gets a seat whose inner diameter is its clear aperture plus the
-    flat land margin; the barrel OD is the largest seat diameter plus two wall thicknesses,
-    snapped up to the standard OD series (Phi 16 / 25.4 / 30 mm) unless the caller pins it.
+    Uses max(front_SD, rear_SD) for meniscus-safe seat bores, sums true air gaps to the
+    next lens front surface (never misreading the next lens's center thickness or BFL),
+    and audits cold/hot thermal radial clearance.
 
     Args:
         first_surface: First surface of the stack (default 1).
@@ -113,11 +258,13 @@ def zemax_generate_barrel_assembly(first_surface=1, last_surface=None, barrel_od
             fits the stack.
         wall_thickness_mm: Barrel wall thickness (default 3.0 mm).
         flange_thickness_mm: Flange thickness (default 5.0 mm).
+        barrel_material: Housing alloy for thermal radial clearance audit (default "6061-T6").
 
     Returns:
         {"status": "success", "barrel_od_mm": ..., "barrel_length_mm": ..., "ld_ratio": ...,
          "elements": [{front_surface, back_surface, seat_bore_mm, seat_od_mm,
-                       center_thickness_mm, edge_thickness_mm, spacer_mm, material}, ...],
+                       center_thickness_mm, edge_thickness_mm, spacer_mm, material,
+                       thermal_clearance}, ...],
          "warnings": [...]}
     """
     session = ZOSSession.get_instance()
@@ -136,17 +283,34 @@ def zemax_generate_barrel_assembly(first_surface=1, last_surface=None, barrel_od
     max_seat_od = 0.0
     bare_length = 0.0
 
-    for piece in pieces:
+    for idx, piece in enumerate(pieces):
         front, back = piece["front_surface"], piece["back_surface"]
-        back_surf = system.LDE.GetSurfaceAt(back)
-        # Air gap after this piece, up to the next surface (a spacer ring lives there).
-        spacer_n = back + 1
-        spacer = float(system.LDE.GetSurfaceAt(spacer_n).Thickness) if spacer_n <= last_surface else 0.0
+        # True air gap up to the next refractive lens front surface (cemented interfaces have next_front == back -> 0.0)
+        spacer = 0.0
+        if idx < len(pieces) - 1:
+            next_front = pieces[idx + 1]["front_surface"]
+            for gap_idx in range(back, next_front):
+                t_gap = float(system.LDE.GetSurfaceAt(gap_idx).Thickness)
+                if math.isfinite(t_gap) and t_gap > 0 and abs(t_gap) < 1e9:
+                    spacer += t_gap
 
-        seat_bore = piece["ca_mm"] + 2.0 * FLAT_LAND_MM
+        mech_od = piece.get("mechanical_od_mm") or 0.0
+        seat_bore = max(mech_od, piece["ca_mm"] + 2.0 * FLAT_LAND_MM)
         seat_od = seat_bore + 2.0 * wall_thickness_mm
         max_seat_od = max(max_seat_od, seat_od)
         bare_length += piece["center_thickness_mm"] + spacer
+
+        thermal = compute_thermal_radial_clearance(
+            od_mm=seat_bore,
+            glass=piece["material"],
+            barrel_material=barrel_material,
+        )
+        if thermal["cold_pinch_risk"]:
+            warnings.append(
+                f"Surface {front}-{back} ({piece['material']}): standard H6/g5 fit risks cold pinch at -10 C "
+                f"({thermal['rad_clr_cold_min_um']:+.2f} um in {barrel_material}); bias min bore >= "
+                f"{thermal['recommended_bore_min_mm']:.3f} mm with 3x120 deg RTV elastomeric pads."
+            )
 
         et = piece["edge_thickness_mm"]
         if et is not None and et < MIN_EDGE_THICKNESS_MM:
@@ -159,11 +323,13 @@ def zemax_generate_barrel_assembly(first_surface=1, last_surface=None, barrel_od
             "front_surface": front,
             "back_surface": back,
             "material": piece["material"],
+            "ca_mm": round(piece["ca_mm"], 3),
             "seat_bore_mm": round(seat_bore, 3),
             "seat_od_mm": round(seat_od, 3),
             "center_thickness_mm": round(piece["center_thickness_mm"], 3),
             "edge_thickness_mm": round(et, 3) if et is not None else None,
             "spacer_mm": round(spacer, 3),
+            "thermal_clearance": thermal,
         })
 
     auto_od = _standard_od(max_seat_od)
@@ -189,6 +355,7 @@ def zemax_generate_barrel_assembly(first_surface=1, last_surface=None, barrel_od
 
     return {
         "status": "success",
+        "barrel_material": barrel_material,
         "barrel_od_mm": round(barrel_od, 3),
         "barrel_od_source": "standard_series" if barrel_od_mm is None else "user",
         "barrel_length_mm": round(bare_length, 3),
@@ -208,9 +375,8 @@ zemax_generate_barrel_assembly = serialized_operation(zemax_generate_barrel_asse
 def zemax_compute_optomech_spacing(element_surfaces, target_clearance_mm=0.5):
     """Compute optomechanical spacing requirements for lens elements.
 
-    Edge thickness is taken from the real surface sag at the seat diameter
-    (ET = CT + sag_back - sag_front), not from the axial thickness, so the
-    knife-edge verdict actually reflects the physical part.
+    Uses max(front_SD, rear_SD) for clear aperture and bore sizing, while edge
+    thickness is evaluated from real surface sag at min(front_SD, rear_SD).
 
     Args:
         element_surfaces: List of lens element FRONT surface indices.
@@ -238,7 +404,11 @@ def zemax_compute_optomech_spacing(element_surfaces, target_clearance_mm=0.5):
             warnings.append(f"Surface {surf_idx} carries no glass material; skipped.")
             continue
         back = surf_idx + 1
-        ca_mm = min(float(surf.SemiDiameter), float(lde.GetSurfaceAt(back).SemiDiameter)) * 2.0
+        back_surf = lde.GetSurfaceAt(back)
+        ca_mm = max(float(surf.SemiDiameter), float(back_surf.SemiDiameter)) * 2.0
+        mech_sds = [m for m in (_surface_mechanical_sd(surf), _surface_mechanical_sd(back_surf)) if m is not None]
+        mech_od = max(mech_sds) * 2.0 if mech_sds else 0.0
+        bore_mm = max(mech_od, ca_mm + 2.0 * FLAT_LAND_MM)
         et = _edge_thickness_mm(session, surf_idx, back)
 
         if et is None:
@@ -260,7 +430,7 @@ def zemax_compute_optomech_spacing(element_surfaces, target_clearance_mm=0.5):
             "back_surface": back,
             "material": str(surf.Material),
             "ca_mm": round(ca_mm, 3),
-            "bore_mm": round(ca_mm + 2.0 * FLAT_LAND_MM, 3),
+            "bore_mm": round(bore_mm, 3),
             "edge_thickness_mm": round(et, 3) if et is not None else None,
             "stress_risk": stress_risk,
         })

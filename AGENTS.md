@@ -203,7 +203,13 @@
    - 自动生成完全兼容 SolidWorks MCP `build_system_from_prescription` 的参数；
    - 自动计算隔圈内外径与长度（直接对接 `create_3d_lens_spacer`）；
    - 自动计算压圈螺纹规格（直接对接 `create_3d_retaining_ring`）；
-   - 自动生成镜筒阶梯沉孔尺寸（直接对接 `create_3d_lens_barrel`），实现光机一体化端到端落地。
+   - 自动生成镜筒阶梯沉孔尺寸（直接对接 `create_3d_lens_barrel`），实现光机一体化端到端落地；
+   - 混合外径与凹面避让结构必须显式开启 `allow_stepped_spacers=True` 与 `od_source="model"`，同时输出前后隔圈台阶、凹面平直支撑台（Flat Land）及前后压圈规格，且默认 `external_threads=[]`。
+4. **SolidWorks 2025 分色光机总成直接生成 (`zemax_export_solidworks_assembly`)**：
+   - **仅保留功能必需的双端压圈细牙螺纹**（前压圈 + 后压圈 ISO 68-1 细牙），外镜筒保持平滑 `h6` 夹持外圆（严禁生成无意义的外部装饰/装配螺纹及薄壁切槽螺纹，隔圈保持实体整壁以杜绝振刀）；
+   - **高低温热膨胀间隙校核**：`zemax_generate_barrel_assembly` 须校核铝合金镜筒（如 `6061-T6`，`23.1 ppm/K`）与低膨胀光学玻璃（如 `H-ZLAF50D`、`H-FK61`）在 $-10^\circ\text{C} \sim +50^\circ\text{C}$ 下的冷捏死风险与径向装配间隙；
+   - **真实解析球面与多色实体导出**：优先使用 `Create3PointArc` 旋转生成解析球面透镜实体，通过 `IBody2.MaterialPropertyValues2` 为光学件、隔圈、压圈与镜筒赋予区分色（禁止纯白实体导致背景不可见）；
+   - **纯 7-bit ASCII STEP AP214 与双模式回读门禁**：`cad/` 目录收敛为 `.SLDPRT` + 纯 ASCII `STEP AP214` 双文件交付，自动清洗 GBK/UTF-8 编码残留、`-16:00` 异常时区与临时路径，并通过 SolidWorks `LoadFile4`（关闭/开启 `3D Interconnect`）双模式回读零故障验收后 `ExitApp()` 清理 COM 进程。
 
 ---
 

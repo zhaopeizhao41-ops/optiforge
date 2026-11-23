@@ -1,5 +1,6 @@
 """Validate complete requests before any native model write."""
 import math
+import re
 
 
 def _validate_path_argument(value, name, allow_none=False):
@@ -75,6 +76,19 @@ def validate_arguments(name, args):
         _validate_project_argument(args.get("project_name"))
         if str(args.get("od_source", "standard")).lower() not in ("standard", "model"):
             raise ValueError("od_source must be 'standard' or 'model'.")
+        std_val = args.get("drawing_standard", "GB/T 13323")
+        if not isinstance(std_val, str) or re.sub(r"[\s_\-:]+", "", std_val.strip().lower()) not in (
+            "gb/t13323", "gb/t133232009", "gbt13323", "gbt133232009", "gb", "gbt",
+            "iso10110", "iso", "iso101102017",
+        ):
+            raise ValueError("drawing_standard must be 'GB/T 13323' or 'ISO 10110'.")
+        lang_val = args.get("language", "zh")
+        if not isinstance(lang_val, str) or lang_val.strip().lower().replace("_", "-") not in (
+            "zh", "zh-cn", "zh-hans", "zh-tw", "zh-hant", "cn", "chinese", "中文",
+            "en", "en-us", "en-gb", "us", "uk", "english", "英文", "英语",
+        ):
+            raise ValueError("language must be 'zh' or 'en'.")
+        choice(args.get("iso_tolerance_grade", "Precision"), "iso_tolerance_grade", ("commercial", "precision", "high-precision"))
         for key in ("first_surface", "last_surface"):
             if args.get(key) is not None and (isinstance(args[key], bool) or not isinstance(args[key], int) or args[key] < 0):
                 raise ValueError(f"{key} must be a non-negative surface index.")
@@ -86,6 +100,12 @@ def validate_arguments(name, args):
         if not isinstance(args.get("allow_stepped_spacers", False), bool):
             raise ValueError("allow_stepped_spacers must be boolean.")
         choice(args.get("od_source", "standard"), "od_source", ("standard", "model"))
+        choice(args.get("tolerance_grade", "Precision"), "tolerance_grade", ("commercial", "precision", "high-precision"))
+    elif name == "zemax_generate_barrel_assembly":
+        choice(args.get("tolerance_grade", "Precision"), "tolerance_grade", ("commercial", "precision", "high-precision"))
+        for key in ("wall_thickness_mm", "flange_thickness_mm", "barrel_od_mm"):
+            if args.get(key) is not None:
+                number(args[key], key, positive=True)
     elif name == "zemax_export_solidworks_assembly":
         _validate_path_argument(args.get("output_dir"), "output_dir", allow_none=True)
         _validate_path_argument(args.get("zmx_filepath"), "zmx_filepath", allow_none=True)
@@ -153,9 +173,9 @@ def validate_arguments(name, args):
         number(args["aperture_value"], "aperture_value", positive=True)
     elif name == "zemax_surface_operations":
         integer(args["surface_index"], "surface_index", minimum=0)
-        for key in ("radius", "thickness", "conic", "semi_diameter"):
-            if args[key] is not None:
-                number(args[key], key, minimum=0 if key == "semi_diameter" else None,
+        for key in ("radius", "thickness", "conic", "semi_diameter", "mechanical_semi_diameter"):
+            if args.get(key) is not None:
+                number(args[key], key, minimum=0 if key in ("semi_diameter", "mechanical_semi_diameter") else None,
                        allow_infinity=key == "thickness" and args["surface_index"] == 0)
         if args["is_stop"] is not None and not isinstance(args["is_stop"], bool):
             raise ValueError("is_stop must be boolean.")

@@ -300,6 +300,68 @@ class OpticalRuleCheck:
                         "fix": f"Increase edge thickness using MNEG operand (target >= {self.MIN_GLASS_EDGE_THICKNESS} mm)."
                     })
 
+                msd_f = surf.get("mech_semi_diameter")
+                msd_r = next_surf.get("mech_semi_diameter")
+                sd_f = surf.get("semi_diameter", 0.0)
+                sd_r = next_surf.get("semi_diameter", 0.0)
+                mech_cands = [float(v) for v in (msd_f, msd_r) if v is not None]
+                mech_sd = max(mech_cands) if mech_cands else None
+                if mech_sd is not None and mech_sd > semi_dia + 1e-4:
+                    min_rim_margin = min(mech_sd - sd_f, mech_sd - sd_r)
+                    if min_rim_margin < 0.60:
+                        findings.append({
+                            "level": "WARNING",
+                            "rule": "Insufficient Mechanical Mounting Margin",
+                            "surface": surf.get("index"),
+                            "message": (
+                                f"Surface {surf.get('index')} ({material}) mechanical semi-diameter "
+                                f"{mech_sd:.2f} mm leaves only {min_rim_margin:.2f} mm radial margin "
+                                f"beyond clear semi-diameter ({max(sd_f, sd_r):.2f} mm). Recommended >= 0.75~1.5 mm "
+                                f"to accommodate spacer/retaining ring flat land + tolerance drift."
+                            ),
+                            "fix": "Increase MechanicalSemiDiameter (MEMA) by >= 0.75~1.5 mm beyond clear semi-diameter.",
+                        })
+                    elif min_rim_margin < 0.85:
+                        findings.append({
+                            "level": "INFO",
+                            "rule": "Compact Mechanical Mounting Margin",
+                            "surface": surf.get("index"),
+                            "message": (
+                                f"Surface {surf.get('index')} ({material}) mechanical semi-diameter "
+                                f"{mech_sd:.2f} mm leaves {min_rim_margin:.2f} mm radial mounting band "
+                                f"beyond clear semi-diameter ({max(sd_f, sd_r):.2f} mm); verify seat width >= 0.5 mm."
+                            ),
+                            "fix": "Confirm spacer/retaining-ring radial contact width >= 0.50 mm.",
+                        })
+                    y_f_rim = sd_f if (r1 < -1e-9 and sd_f < mech_sd - 0.05) else mech_sd
+                    y_r_rim = sd_r if (r2 > 1e-9 and sd_r < mech_sd - 0.05) else mech_sd
+                    f_ok = (not math.isfinite(r1) or r1 == 0 or abs(y_f_rim) < abs(r1))
+                    r_ok = (not math.isfinite(r2) or r2 == 0 or abs(y_r_rim) < abs(r2))
+                    if f_ok and r_ok:
+                        et_mech = thickness - self.surface_sag_mm(r1, y_f_rim) + self.surface_sag_mm(r2, y_r_rim)
+                        if et_mech <= 0.0:
+                            findings.append({
+                                "level": "CRITICAL",
+                                "rule": "Negative Mechanical Rim Edge Thickness",
+                                "surface": surf.get("index"),
+                                "message": (
+                                    f"Surface {surf.get('index')} ({material}) edge thickness at mechanical "
+                                    f"rim (r={mech_sd:.2f} mm) is {et_mech:.3f} mm <= 0! Sag crossover at mounting OD."
+                                ),
+                                "fix": "Increase center thickness or reduce MechanicalSemiDiameter / steepness.",
+                            })
+                        elif et_mech < self.MIN_EDGE_THICKNESS_MM:
+                            findings.append({
+                                "level": "WARNING",
+                                "rule": "Thin Mechanical Rim Edge Thickness",
+                                "surface": surf.get("index"),
+                                "message": (
+                                    f"Surface {surf.get('index')} ({material}) edge thickness at mechanical "
+                                    f"rim (r={mech_sd:.2f} mm) is {et_mech:.3f} mm < {self.MIN_EDGE_THICKNESS_MM:.1f} mm."
+                                ),
+                                "fix": "Increase center thickness or protective flat-land clearance.",
+                            })
+
                 if dia > 0 and (thickness / dia) < self.MIN_ASPECT_RATIO:
                     findings.append({
                         "level": "INFO",

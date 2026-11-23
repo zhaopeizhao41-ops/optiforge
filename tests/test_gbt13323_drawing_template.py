@@ -485,8 +485,14 @@ class TestGBT13323Template(unittest.TestCase):
             dxf_e1 = res_comm["element_drawings"][0]["dxf_drawing_file"]
             doc_comm = ezdxf.readfile(dxf_e1)
             comm_texts = [e.dxf.text for e in doc_comm.modelspace().query("TEXT")]
-            self.assertTrue(any("60-40" in t for t in comm_texts))
-            self.assertFalse(any("40-20" in t for t in comm_texts))
+            # Pure GB/T 13323: GB/T 14689-2008 '旧底图总号' fixed; GB/T 1185 grade 'V', no MIL '60-40'
+            self.assertIn("旧底图总号", comm_texts)
+            self.assertNotIn("日底图总号", comm_texts)
+            self.assertIn("V", comm_texts)
+            self.assertFalse(any(mil in t for t in comm_texts for mil in ("60-40", "40-20", "20-10")))
+            self.assertTrue(os.path.exists(res_comm["element_drawings"][0]["gbt_markdown_file"]))
+            self.assertNotIn("iso_markdown_file", res_comm["element_drawings"][0])
+            self.assertFalse(any(fn.startswith("iso10110_") for fn in os.listdir(os.path.join(tmpdir, "comm"))))
             self.assertIn("单位", comm_texts)
             unit_vals = [
                 e.dxf.text
@@ -504,8 +510,34 @@ class TestGBT13323Template(unittest.TestCase):
             )
             doc_hp = ezdxf.readfile(res_hp["element_drawings"][0]["dxf_drawing_file"])
             hp_texts = [e.dxf.text for e in doc_hp.modelspace().query("TEXT")]
-            self.assertTrue(any("20-10" in t for t in hp_texts))
-            self.assertFalse(any("40-20" in t for t in hp_texts))
+            self.assertIn("III", hp_texts)
+            self.assertFalse(any(mil in t for t in hp_texts for mil in ("60-40", "40-20", "20-10")))
+
+            # Verify pure ISO 10110 standard output (single-slash 3/ A(B/C), no GB/T MD mashup)
+            for grade, form_val, imp_val in (
+                ("Commercial", "5(2)", "5\u00d70.4; L1\u00d70.04"),
+                ("High-Precision", "1(0.5/0.2)", "1\u00d70.10; L1\u00d70.005"),
+            ):
+                iso_dir = os.path.join(tmpdir, f"iso_{grade}")
+                res_iso = zemax_export_optical_drawing(
+                    output_dir=iso_dir,
+                    project_name="test_proj",
+                    drawing_standard="ISO 10110",
+                    iso_tolerance_grade=grade,
+                    language="en",
+                    export_assembly=True,
+                    export_dxf=True,
+                )
+                self.assertEqual(res_iso["standard"], "ISO 10110")
+                self.assertEqual(res_iso["language"], "en")
+                d0_iso = res_iso["element_drawings"][0]
+                self.assertTrue(os.path.exists(d0_iso["iso_markdown_file"]))
+                self.assertNotIn("gbt_markdown_file", d0_iso)
+                self.assertFalse(any(fn.startswith("gbt13323_") for fn in os.listdir(iso_dir)))
+                iso_texts = [e.dxf.text for e in ezdxf.readfile(d0_iso["dxf_drawing_file"]).modelspace().query("TEXT")]
+                self.assertIn(form_val, iso_texts)
+                self.assertIn(imp_val, iso_texts)
+                self.assertFalse(any(bad in t for t in iso_texts for bad in ("3/1(0.5)", "1/0.5(0.2)")))
 
             # Verify assembly DXF rendered & produced PNG, and save reference previews
             asm_dxf = res_hp["assembly_drawing"]["assembly_dxf_file"]

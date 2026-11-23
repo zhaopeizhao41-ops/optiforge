@@ -65,15 +65,61 @@ GLASS_TCE_PPM_PER_K: Dict[str, float] = {
 }
 
 
-def _lookup_tce_ppm(name: str, table: Dict[str, float], default: float) -> Tuple[float, str]:
+# ISO 286-2 clearance fit pairs matched to optical tolerance grade
+ISO286_BARREL_FITS: Dict[str, str] = {
+    "commercial": "H7/f7",
+    "precision": "H7/g6",
+    "high-precision": "H6/g5",
+}
+
+# Elastic modulus E (GPa), Poisson's ratio nu, density (g/cm^3), and conservative axial contact limit (MPa)
+GLASS_ELASTIC_PROPS: Dict[str, Tuple[float, float, float, float]] = {
+    "H-K9L": (82.0, 0.206, 2.51, 50.0),
+    "N-BK7": (82.0, 0.206, 2.51, 50.0),
+    "H-FK61": (74.0, 0.290, 3.63, 30.0),
+    "N-PK52A": (71.0, 0.290, 3.70, 30.0),
+    "CAF2": (75.8, 0.260, 3.18, 25.0),
+    "MGF2": (138.0, 0.270, 3.18, 25.0),
+    "H-ZF4A": (60.0, 0.230, 4.49, 45.0),
+    "N-SF11": (66.0, 0.237, 4.74, 45.0),
+    "H-ZLAF50D": (111.0, 0.280, 4.55, 50.0),
+    "N-LAF21": (108.0, 0.270, 4.34, 50.0),
+    "H-LAK53A": (109.0, 0.280, 4.13, 50.0),
+    "N-LAK9": (110.0, 0.275, 3.51, 50.0),
+    "FUSED SILICA": (72.7, 0.160, 2.20, 65.0),
+    "SILICA": (72.7, 0.160, 2.20, 65.0),
+    "ZNSE": (67.2, 0.280, 5.27, 20.0),
+    "ZNS": (74.5, 0.280, 4.09, 25.0),
+}
+
+BARREL_ELASTIC_PROPS: Dict[str, Tuple[float, float]] = {
+    "6061-T6": (68.9, 0.33),
+    "6061": (68.9, 0.33),
+    "ALUMINUM": (68.9, 0.33),
+    "7075-T6": (71.7, 0.33),
+    "416SS": (200.0, 0.28),
+    "303SS": (193.0, 0.28),
+    "BRASS": (100.0, 0.34),
+    "TI-6AL-4V": (113.8, 0.34),
+    "TITANIUM": (113.8, 0.34),
+    "INVAR36": (141.0, 0.26),
+    "INVAR": (141.0, 0.26),
+}
+
+
+def _lookup_table_entry(name: str, table: Dict[str, Any], default: Any) -> Tuple[Any, str]:
     key = (name or "").strip().upper()
     if key in table:
         return table[key], "catalog"
-    # Match prefix ignoring minor glass-melt suffixes if present
-    for k, val in table.items():
-        if key.startswith(k) or k.startswith(key) and key:
-            return val, "catalog_prefix"
+    if key:
+        for k, val in table.items():
+            if key.startswith(k) or k.startswith(key):
+                return val, "catalog_prefix"
     return default, "estimated_default"
+
+
+def _lookup_tce_ppm(name: str, table: Dict[str, float], default: float) -> Tuple[float, str]:
+    return _lookup_table_entry(name, table, default)
 
 
 def compute_thermal_radial_clearance(
@@ -87,13 +133,11 @@ def compute_thermal_radial_clearance(
     t_ref_c: float = 20.0,
     t_min_c: float = -10.0,
     t_max_c: float = 50.0,
+    elastomer_tce_ppm_per_k: float = 270.0,
 ) -> Dict[str, Any]:
     """
-    Evaluate radial lens-to-barrel thermal clearance across [t_min_c, t_max_c].
-
-    Detects cold-soak compressive pinch risk when an aluminum housing (e.g. 6061-T6
-    23.1 ppm/K) shrinks faster than low-TCE high-index glass (e.g. H-ZLAF50D 6.2 ppm/K),
-    and returns a biased minimum bore diameter that preserves >= +1.5 um radial clearance.
+    Evaluate radial lens-to-barrel thermal clearance across [t_min_c, t_max_c]
+    and compute Mete Bayar's (1981) passive athermal elastomer radial thickness.
     """
     od = float(od_mm)
     if not (math.isfinite(od) and od > 0):
@@ -127,6 +171,14 @@ def compute_thermal_radial_clearance(
     safe_margin_um = max(0.0, d_r_cold_um + 1.5, -d_r_hot_um + 1.5)
     rec_bore_min = max(od, math.ceil((od_max + 2.0 * safe_margin_um * 1e-3) * 1000.0) / 1000.0)
 
+    # Bayar (1981) passive radial athermalization thickness:
+    # t_e = D * (alpha_M - alpha_G) / (2 * (alpha_E - alpha_M))
+    alpha_e = float(elastomer_tce_ppm_per_k)
+    bayar_t_mm: Optional[float] = None
+    if alpha_b > alpha_g and alpha_e > alpha_b:
+        bayar_raw = 0.5 * od * (alpha_b - alpha_g) / (alpha_e - alpha_b)
+        bayar_t_mm = round(max(0.15, bayar_raw), 3)
+
     return {
         "glass": glass,
         "glass_tce_ppm_per_k": alpha_g,
@@ -144,6 +196,80 @@ def compute_thermal_radial_clearance(
         "cold_pinch_risk": cold_pinch_risk or hot_pinch_risk,
         "recommended_bore_min_mm": round(rec_bore_min, 4),
         "recommended_rtv_bonding": clr_hot_max_um > 25.0 or (cold_pinch_risk and alpha_b > alpha_g),
+        "athermal_elastomer_thickness_mm": bayar_t_mm,
+    }
+
+
+def compute_retaining_preload_and_contact_stress(
+    od_mm: float,
+    center_thickness_mm: float,
+    radius_mm: float,
+    glass: str,
+    barrel_material: str = "6061-T6",
+    seat_type: str = "auto",
+    shock_g: float = 20.0,
+    pitch_mm: float = 0.5,
+    preload_n: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Compute retaining-ring axial preload (W = shock_g * m * g), Yoder/Roark Hertzian contact
+    stress (sharp-corner vs tangent-conical interface), and Vukobratovich tightening torque.
+    """
+    od = float(od_mm)
+    ct = max(0.5, float(center_thickness_mm))
+    r_surf = float(radius_mm)
+    if not (math.isfinite(od) and od > 0):
+        raise ValueError("od_mm must be finite and positive.")
+
+    (e_g_gpa, nu_g, rho_g_cm3, allow_mpa), _ = _lookup_table_entry(glass, GLASS_ELASTIC_PROPS, (75.0, 0.24, 3.0, 45.0))
+    (e_m_gpa, nu_m), _ = _lookup_table_entry(barrel_material, BARREL_ELASTIC_PROPS, (68.9, 0.33))
+
+    vol_cm3 = math.pi * ((0.5 * od) ** 2) * ct * 1e-3
+    mass_kg = vol_cm3 * rho_g_cm3 * 1e-3
+    p_total_n = max(5.0, float(shock_g) * mass_kg * 9.80665) if preload_n is None else max(0.5, float(preload_n))
+
+    d_contact = max(1.0, od - 1.2)
+    line_load_n_per_mm = p_total_n / (math.pi * d_contact)
+
+    e_g_mpa = e_g_gpa * 1000.0
+    e_m_mpa = e_m_gpa * 1000.0
+    inv_e_star = (1.0 - nu_g * nu_g) / e_g_mpa + (1.0 - nu_m * nu_m) / e_m_mpa
+    k2 = 1.0 / math.sqrt(math.pi * inv_e_star)
+
+    is_plano = (not math.isfinite(r_surf)) or abs(r_surf) < 1e-6 or abs(r_surf) > 1e6
+    k_lens = 0.0 if is_plano else (1.0 / max(1.0, abs(r_surf)))
+    # Sharp corner bevel tip assumed ~0.05 mm; tangent conical interface matches local slope (1/r_corner -> 0)
+    k_sharp = 20.0 + k_lens
+    k_tangent = max(0.01, k_lens)
+
+    sharp_mpa = round(0.798 * k2 * math.sqrt(line_load_n_per_mm * k_sharp), 2)
+    tangent_mpa = round(0.798 * k2 * math.sqrt(line_load_n_per_mm * k_tangent), 2)
+    torque_nm = round(0.20 * p_total_n * (od * 1e-3), 4)
+
+    g_upper = (glass or "").strip().upper()
+    brittle = any(tag in g_upper for tag in ("CAF2", "H-FK61", "N-PK52", "MGF2", "ZNSE", "ZNS"))
+    req_seat = (seat_type or "auto").strip().lower()
+    if req_seat in ("flat_land", "tangent_conical", "sharp_corner"):
+        rec_seat = req_seat
+    elif is_plano:
+        rec_seat = "flat_land"
+    elif brittle or sharp_mpa > allow_mpa:
+        rec_seat = "tangent_conical"
+    else:
+        rec_seat = "sharp_corner_or_tangent"
+
+    return {
+        "glass": glass,
+        "allowable_contact_mpa": allow_mpa,
+        "estimated_mass_g": round(mass_kg * 1000.0, 2),
+        "min_preload_n": round(p_total_n, 2),
+        "line_load_n_per_mm": round(line_load_n_per_mm, 3),
+        "k2_mpa_sqrt": round(k2, 2),
+        "sharp_contact_mpa": sharp_mpa,
+        "tangent_contact_mpa": tangent_mpa,
+        "retainer_torque_nm": torque_nm,
+        "pitch_mm": float(pitch_mm),
+        "recommended_seat_type": rec_seat,
     }
 
 
@@ -226,6 +352,7 @@ def _collect_elements(session, first_surface: int, last_surface: int) -> List[Di
         elements.append({
             "front_surface": i,
             "back_surface": back,
+            "radius_front": float(surf.Radius),
             "ca_mm": ca,
             "front_ca_mm": round(front_sd * 2.0, 4),
             "rear_ca_mm": round(back_sd * 2.0, 4),
@@ -244,29 +371,20 @@ def zemax_generate_barrel_assembly(
     wall_thickness_mm=3.0,
     flange_thickness_mm=5.0,
     barrel_material="6061-T6",
+    tolerance_grade="Precision",
 ):
     """Generate a parametric barrel assembly for a lens stack.
 
     Uses max(front_SD, rear_SD) for meniscus-safe seat bores, sums true air gaps to the
-    next lens front surface (never misreading the next lens's center thickness or BFL),
-    and audits cold/hot thermal radial clearance.
-
-    Args:
-        first_surface: First surface of the stack (default 1).
-        last_surface: Last surface of the stack (default: last surface before the image).
-        barrel_od_mm: Barrel outer diameter. Defaults to the standard series value that
-            fits the stack.
-        wall_thickness_mm: Barrel wall thickness (default 3.0 mm).
-        flange_thickness_mm: Flange thickness (default 5.0 mm).
-        barrel_material: Housing alloy for thermal radial clearance audit (default "6061-T6").
-
-    Returns:
-        {"status": "success", "barrel_od_mm": ..., "barrel_length_mm": ..., "ld_ratio": ...,
-         "elements": [{front_surface, back_surface, seat_bore_mm, seat_od_mm,
-                       center_thickness_mm, edge_thickness_mm, spacer_mm, material,
-                       thermal_clearance}, ...],
-         "warnings": [...]}
+    next lens front surface, audits cold/hot thermal clearance (plus Bayar elastomer thickness),
+    applies ISO 286 clearance fits, and screens Yoder axial Hertzian contact stress.
     """
+    grade_key = str(tolerance_grade or "Precision").strip().lower()
+    if grade_key not in ISO286_BARREL_FITS:
+        return {"status": "error", "message": "tolerance_grade must be 'Commercial', 'Precision', or 'High-Precision'."}
+    iso_fit = ISO286_BARREL_FITS[grade_key]
+    grade_label = {"commercial": "Commercial", "precision": "Precision", "high-precision": "High-Precision"}[grade_key]
+
     session = ZOSSession.get_instance()
     system = session.system
 
@@ -312,6 +430,20 @@ def zemax_generate_barrel_assembly(
                 f"{thermal['recommended_bore_min_mm']:.3f} mm with 3x120 deg RTV elastomeric pads."
             )
 
+        stress_info = compute_retaining_preload_and_contact_stress(
+            od_mm=seat_bore,
+            center_thickness_mm=piece["center_thickness_mm"],
+            radius_mm=piece.get("radius_front", 0.0),
+            glass=piece["material"],
+            barrel_material=barrel_material,
+        )
+        if stress_info["sharp_contact_mpa"] > stress_info["allowable_contact_mpa"]:
+            warnings.append(
+                f"Surface {front}-{back} ({piece['material']}): sharp-corner seat contact stress "
+                f"{stress_info['sharp_contact_mpa']:.1f} MPa exceeds {stress_info['allowable_contact_mpa']:.0f} MPa limit; "
+                f"use {stress_info['recommended_seat_type']} seat ({stress_info['tangent_contact_mpa']:.1f} MPa)."
+            )
+
         et = piece["edge_thickness_mm"]
         if et is not None and et < MIN_EDGE_THICKNESS_MM:
             warnings.append(
@@ -330,6 +462,12 @@ def zemax_generate_barrel_assembly(
             "edge_thickness_mm": round(et, 3) if et is not None else None,
             "spacer_mm": round(spacer, 3),
             "thermal_clearance": thermal,
+            "seat_recommendation": {
+                "recommended_seat_type": stress_info["recommended_seat_type"],
+                "min_preload_n": stress_info["min_preload_n"],
+                "sharp_contact_mpa": stress_info["sharp_contact_mpa"],
+                "tangent_contact_mpa": stress_info["tangent_contact_mpa"],
+            },
         })
 
     auto_od = _standard_od(max_seat_od)
@@ -356,6 +494,8 @@ def zemax_generate_barrel_assembly(
     return {
         "status": "success",
         "barrel_material": barrel_material,
+        "tolerance_grade": grade_label,
+        "iso286_fit": iso_fit,
         "barrel_od_mm": round(barrel_od, 3),
         "barrel_od_source": "standard_series" if barrel_od_mm is None else "user",
         "barrel_length_mm": round(bare_length, 3),
@@ -468,21 +608,61 @@ def zemax_generate_mount_interface(mount_surface, interface_type="C-mount",
             "thread": "1 inch 32 TPI",
             "flange_distance_mm": 17.526,
             "od_mm": 25.4,
+            "standard_family": "C-mount (ANSI/SMPE)",
+        },
+        "CS-mount": {
+            "thread": "1 inch 32 TPI",
+            "flange_distance_mm": 12.526,
+            "od_mm": 25.4,
+            "standard_family": "CS-mount",
         },
         "SM1": {
             "thread": "1.035 inch-40 TPI",
-            "flange_distance_mm": None,  # No flange
+            "flange_distance_mm": None,
             "od_mm": 30.0,
+            "standard_family": "Thorlabs SM1",
         },
         "SM2": {
             "thread": "2.035 inch-40 TPI",
             "flange_distance_mm": None,
             "od_mm": 55.0,
+            "standard_family": "Thorlabs SM2",
         },
         "RMS": {
             "thread": "0.800 inch-36 TPI (20.32mm)",
             "flange_distance_mm": None,
             "od_mm": 20.32,
+            "standard_family": "ISO 8038 / RMS",
+        },
+        "M25x0.75": {
+            "thread": "M25x0.75 ISO 68-1",
+            "flange_distance_mm": None,
+            "od_mm": 32.0,
+            "standard_family": "Microscope M25 (Nikon/Leica)",
+        },
+        "M26x0.706": {
+            "thread": "M26x0.706 (36 TPI)",
+            "flange_distance_mm": None,
+            "od_mm": 34.0,
+            "standard_family": "Microscope M26 (Mitutoyo)",
+        },
+        "M27x0.75": {
+            "thread": "M27x0.75 ISO 68-1",
+            "flange_distance_mm": None,
+            "od_mm": 34.0,
+            "standard_family": "Microscope W27/M27 (Zeiss)",
+        },
+        "M42x0.75": {
+            "thread": "M42x0.75 ISO 68-1",
+            "flange_distance_mm": 55.0,
+            "od_mm": 50.0,
+            "standard_family": "T2-mount",
+        },
+        "M42x1": {
+            "thread": "M42x1.0 ISO 68-1",
+            "flange_distance_mm": 45.46,
+            "od_mm": 50.0,
+            "standard_family": "M42x1 Camera Flange",
         },
     }
 
@@ -510,6 +690,7 @@ def zemax_generate_mount_interface(mount_surface, interface_type="C-mount",
     result = {
         "status": "success",
         "interface_type": interface_type,
+        "standard_family": spec["standard_family"],
         "thread_spec": spec["thread"],
         "flange_distance_mm": spec["flange_distance_mm"],
         "mount_od_mm": spec["od_mm"],

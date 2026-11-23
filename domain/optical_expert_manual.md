@@ -600,3 +600,44 @@ Comment 写 "grating" 的 Standard 面只是一个平面镜：**整个光谱仪�
    - 通过 `IBody2.MaterialPropertyValues2` 为镜片、隔圈、压圈与镜筒配置非纯白材质色，并以 `swStepAP=214` + `swStepExportAppearances=True` 导出带 `COLOUR_RGB` 的实体；
    - 所有导出的 `.step/.stp` 须经 `sanitize_and_validate_step_file` 清洗为纯 7-bit ASCII（清除系统 Locale 非法引号、`±16:00` 异常时区与本地绝对路径，检查无悬空 `#ID`），并通过 SolidWorks `LoadFile4`（关闭/开启 `3D Interconnect`）双模式回读及 `Body2.Check3 == 0` 零缺陷验证，结束时调用 `ExitApp()` 确保无残留后台进程。
 
+---
+
+### 11.10 凹凸面差异化支撑、3D 光线包络净空门禁与案例驱动自进化闭环
+
+> **实践来源（Nikon 16×/0.50 5E5G 复盘）**：早期仅依赖通光口径 + 静态 2D 截面的机械建模方案，存在“对凸球面强加平直台阶导致破面”“隔圈 90° 刀口硬顶凸面”“Zemax 零余量 `DIAM` 导致变径隔圈 `SP3` 内孔剪切 `-0.235 mm` 边缘收敛光束”“换径台阶仅剩 `0.10 mm` 引发轴向公差挂台”等系统性风险。以下规则已固化为 `domain/zemax_rules.py` 与 `tools/solidworks_assembly_tools.py` 强制门禁。
+
+1. **严格区分凹凸面支撑规则（Concave-Only Flat Land vs Convex Tangent-Conical Seat）**：
+   - **仅凹面允许磨制平直安装台阶（Flat Land / Polish Cap）**：判定规则严格绑定曲率符号——仅当前表面 $c_1 < -10^{-9}\,\text{mm}^{-1}$（左凹）或后表面 $c_2 > +10^{-9}\,\text{mm}^{-1}$（右凹）时，允许在光学净口径之外截断矢高形成平直安装台阶；
+   - **严禁凸面破面与直角刀口线接触**：凡属凸球面（前 $c_1 > 0$ 或后 $c_2 < 0$），必须保持连续完整球面弧直至外径倒角，严禁截断矢高或磨出垂直“破面”；与之接触的隔圈/压圈端面不得使用 $90^\circ$ 直角平端面，必须采用**相切圆锥支撑面（`convex_tangent_cone`）**，其锥角严格匹配球面在接触半径 $r_{\text{seat}}$ 处的法向斜率 $\tan\alpha = r_{\text{seat}} / \sqrt{R^2 - r_{\text{seat}}^2}$，并在软件建模与 STEP 导出时沿球面外法向退让 $2.5\,\mu\text{m}$ 气隙，既实现理论环带无应力贴合，又彻底消除 B-Rep 布尔干涉（`CheckInterference3 == 0`）。
+
+2. **Zemax 源头机械余量预留与全轴向 3D 光线包络协同设计**：
+   - **上游 Zemax 口径与余量红线（`domain/zemax_rules.py`）**：光学模型除满足轴上/边缘像质外，必须在上游 `.zmx` 中显式写入机械安装余量：`SemiDiameter`（`DIAM`/`FLAP`）须较全视场名义最高光线高度预留 $+0.35 \sim 0.50\,\text{mm}$ 净空，且 `MechanicalSemiDiameter`（`MEMA`）须较光学净半口径至少富余 $+0.60 \sim 0.85\,\text{mm}$（单侧距最高光线合计 $+1.1 \sim 1.6\,\text{mm}$，直径 $+2.2 \sim 3.2\,\text{mm}$）；同时必须校核机械外径处的边缘厚度 `et_mech > 0`（建议 $\ge 0.7\,\text{mm}$），避免磨外圆阶段边缘崩碎；
+   - **下游 3D 光线包络追踪与多级隔圈硬门禁（`tools/solidworks_assembly_tools.py`）**：机械 CAD 与优化过程必须直接读取含 3D 追迹光线包络的 `.zmx`/ZOS 模型（`trace_sequential_ray_envelope`），在全视场与全孔径包络查找表（`eval_ray_envelope_r(z)`）基础上对前后压圈、每级变径隔圈斜孔段与镜筒内孔执行全轴向净空核算，强制要求最小径向净空 $\ge +0.25 \sim 0.40\,\text{mm}$（公差偏心+光瞳漂移安全余量）；一旦任何机械内壁入侵光线包络（`ray_clearance_audit` 出现 `CLIP`），直接阻断生成并报错。
+
+3. **轴向装配公差栈与防“挂台”余量校核（Axial Stack-up Anti-Hangup Clearance）**：
+   - 当镜片外径变化需要变径隔圈（如 $\Phi 39 \to \Phi 31 \to \Phi 22\,\text{mm}$）配合多级镜筒沉孔台阶时，隔圈外换径台阶与镜筒相邻沉孔台阶之间极易因透镜中心厚（$\pm 0.02\,\text{mm}$）、隔圈长度（$\pm 0.015\,\text{mm}$）及沉孔深（$\pm 0.02\,\text{mm}$）公差叠加发生“未压紧镜面先顶死镜筒台阶”的**挂台（Hang-up）失效**；
+   - `axial_tolerance_audit` 强制校验所有变径隔圈外台阶轴向退让余量 $\ge 0.25 \sim 0.30\,\text{mm}$，确保在极限最坏公差叠加上下界内，轴向夹紧力 100% 落在光学玻璃接触环带上，而非悬空顶死镜筒金属台阶。
+
+4. **案例驱动持续自进化四步闭环（Case-Driven Continuous Self-Evolution）**：
+   - 每次实际光学-机械协同案例暴露的问题均须按“**① 双侧根因归因 → ② 核心工具与红线门禁升级 → ③ 离线回归测试用例锁定 → ④ `AGENTS.md` 与本手册同步**”执行永久升级闭环，禁止仅在单项目临时脚本中打一次性补丁，确保持续进化机制在全工作区内自动生效、长效拦截同类隐患。
+
+---
+
+### 11.11 光学制图标准纯净度、多语言切换与光机接触/无热化校核
+
+> **权威文献与检索来源（检索日期：`2026-11-24`）**：GB/T 13323-2009、GB/T 14689-2008（装订栏标准字段为 `旧底图总号`，非 OCR 误字 `日底图总号`）、GB/T 10609.1-2008（标题栏单位值栏留空）、GB/T 2831-2009、GB/T 1185-2006、GB/T 903-2019；Optimax *Manufacturing Tolerance Chart* & *Surface Roughness*（<https://www.optimaxsi.com/manufacturing-tolerance-chart>）与 Edmund Optics ISO 10110 指南；GB/T 1800.2 / ISO 286-2；Paul R. Yoder, Jr. *Mounting Lenses in Optical Instruments* Ch. 5（SPIE, DOI `10.1117/3.2265075.ch5`）；Mete Bayar (1981) 无热化弹性垫胶公式；Daniel Vukobratovich 压圈拧紧力矩公式。
+
+1. **严禁跨体系杂糅（Pure Single-Standard Isolation）**：
+   - `zemax_export_optical_drawing(..., drawing_standard=..., language=...)` 每次仅按单一纯净标准出图：
+     - **`drawing_standard="GB/T 13323"`**：纯国标体系（`GB/T 13323-2009` 光学图样、`GB/T 14689-2008` 图幅与 `旧底图总号` 装订栏、`GB/T 10609.1-2008` 标题栏、`GB/T 2831-2009` 表面疵病代号 `V`/`III`、`GB/T 1185-2006` 等级、`GB/T 903-2019` 无色光学玻璃），仅导出 `gbt13323_drawing_element_*.md`，**绝不混入** `ISO 10110` 编号或美标 `MIL-PRF-13830B` 划痕-麻点（如 `60-40`/`40-20`/`20-10`）；
+     - **`drawing_standard="ISO 10110"`**：纯国际标准体系（`ISO 10110-1/-5/-6/-7:2017/-8/-10`），仅导出 `iso10110_drawing_element_*.md`；依据 Optimax / ISO 10110-5 规范，面形公差采用**单斜杠形式** `3/ A(B/C)`（例如 `3(1/0.5)`，严禁无效双斜杠 `3/ 3/1(0.5)`），表面疵病 `5/ N×A`（ISO 10110-7:2017，如 `5/ 3×0.16; L1×0.01`），定心 `4/ σ`，表面粗糙度 `Rq`。
+   - **动态语言跟随（Language Switching）**：在固定 A4 横版（`297×210 mm`）模板坐标系与“单位 / Company”数值格留空前提下，`language="zh"` 输出中文图纸（`旧底图总号`、`图样名称`、中文技术要求），`language="en"` 输出纯英文图纸（`Prev. No.`、`Title`、`Company` 留空、纯英文技术要求与装配 BOM），严禁在英文图纸或 Markdown 中残留汉字。
+2. **ISO 286-2 镜筒配合等级、Bayar 无热化胶厚与 Yoder 接触应力基准**：
+   - **ISO 286-2 / GB/T 1800.2 配合等级（`tolerance_grade`）**：`Commercial -> H7/f7`、`Precision -> H7/g6`、`High-Precision -> H6/g5`，同步绑定光学图纸标题/特性与 CAD 镜筒装配桥接工具；
+   - **Mete Bayar (1981) 径向弹性无热化胶层厚度**：
+     $$t_e = \frac{D\,(\alpha_m - \alpha_g)}{2\,(\alpha_e - \alpha_m)}$$
+     其中 $D$ 为镜片外径，$\alpha_m, \alpha_g, \alpha_e$ 分别为镜筒（如 `6061-T6` `23.1 ppm/K`）、光学玻璃与室温硫化硅胶（RTV，$\sim 270\,\text{ppm/K}$）线膨胀系数；当 $\alpha_e > \alpha_m > \alpha_g$ 且理论胶厚偏小时按可点胶下限 `0.15 mm` 取整建议；
+   - **Yoder / Roark 轴向压紧赫兹接触应力与脆性晶体防护**：根据冲击载荷 $P = \text{shock\_g}\cdot m \cdot g$ 计算线载荷 $p = P / (\pi D_c)$ 与等效弹性常数 $K_2$；对尖角刀口接触（`r_c ≈ 0.05 mm`）与相切圆锥支撑（`tangent_conical`）分别核算赫兹接触应力（MPa），并估算 Vukobratovich 压圈拧紧力矩 $T \approx 0.20\,P\,D$；对 `CaF2`、`H-FK61`、`N-PK52A` 等脆性或低许用应力光学材料强制推荐使用相切圆锥/凹面平直台支撑；
+   - **标准光学机械接口族**：`zemax_generate_mount_interface` 覆盖 `C-mount`、`CS-mount`、`SM1`、`SM2`、`RMS`、`M25x0.75`、`M26x0.706`、`M27x0.75`、`M42x0.75`（T2）与 `M42x1` 共 10 种标准接口及所属 `standard_family`。
+
+

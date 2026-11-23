@@ -24,6 +24,7 @@ def zemax_surface_operations(
     thickness: Optional[float] = None,
     material: Optional[str] = None,
     semi_diameter: Optional[float] = None,
+    mechanical_semi_diameter: Optional[float] = None,
     conic: Optional[float] = None,
     comment: Optional[str] = None,
     is_stop: Optional[bool] = None,
@@ -52,6 +53,8 @@ def zemax_surface_operations(
         surf.Material = str(material).strip()
     if semi_diameter is not None:
         surf.SemiDiameter = float(semi_diameter)
+    if mechanical_semi_diameter is not None:
+        surf.MechanicalSemiDiameter = float(mechanical_semi_diameter)
     if conic is not None:
         surf.Conic = float(conic)
     if comment is not None:
@@ -59,20 +62,28 @@ def zemax_surface_operations(
     if is_stop is not None and surface_index > 0:
         surf.IsStop = bool(is_stop)
 
+    surf_out = {
+        "index": surface_index,
+        "comment": str(surf.Comment),
+        "is_stop": bool(surf.IsStop),
+        "radius": float(surf.Radius),
+        "thickness": float(surf.Thickness),
+        "material": str(surf.Material),
+        "semi_diameter": float(surf.SemiDiameter),
+        "conic": float(surf.Conic),
+        "radius_solve": str(surf.RadiusCell.GetSolveData().Type),
+        "thickness_solve": str(surf.ThicknessCell.GetSolveData().Type),
+    }
+    msd_val = getattr(surf, "MechanicalSemiDiameter", None)
+    if msd_val is not None:
+        try:
+            surf_out["mechanical_semi_diameter"] = float(msd_val)
+        except (TypeError, ValueError):
+            pass
+
     return {
         "status": "success",
-        "surface": {
-            "index": surface_index,
-            "comment": str(surf.Comment),
-            "is_stop": bool(surf.IsStop),
-            "radius": float(surf.Radius),
-            "thickness": float(surf.Thickness),
-            "material": str(surf.Material),
-            "semi_diameter": float(surf.SemiDiameter),
-            "conic": float(surf.Conic),
-            "radius_solve": str(surf.RadiusCell.GetSolveData().Type),
-            "thickness_solve": str(surf.ThicknessCell.GetSolveData().Type),
-        },
+        "surface": surf_out,
     }
 
 
@@ -395,8 +406,9 @@ def _prescription_rule_check(surfaces: List[Dict[str, Any]], general: Dict[str, 
     Builds the same system summary shape zemax_get_system_data returns, so the batch path
     and the post-hoc validation report can never disagree about a threshold.
     """
-    summary_surfaces = [
-        {
+    summary_surfaces = []
+    for i, s in enumerate(surfaces):
+        entry = {
             "index": i,
             "comment": str(s.get("comment") or ""),
             "type": s["_type"],
@@ -407,8 +419,9 @@ def _prescription_rule_check(surfaces: List[Dict[str, Any]], general: Dict[str, 
             "semi_diameter": s["_sd"],
             "conic": float(s.get("conic") or 0.0),
         }
-        for i, s in enumerate(surfaces)
-    ]
+        if s.get("_mech_sd") is not None:
+            entry["mech_semi_diameter"] = s["_mech_sd"]
+        summary_surfaces.append(entry)
     return OpticalRuleCheck().validate_system({
         "surfaces": summary_surfaces,
         "general": general,
@@ -575,11 +588,13 @@ def zemax_apply_prescription(
         material = str(s.get("material") or "").strip()
         if material.upper() == "AIR":
             material = ""
+        mech_sd_raw = s.get("mechanical_semi_diameter")
         data: Dict[str, Any] = {
             "radius": None if radius is None else _coerce_radius(radius, i),
             "thickness": None if thickness is None else float(thickness),
             "material": material,
             "semi_diameter": s.get("semi_diameter"),
+            "mechanical_semi_diameter": None if mech_sd_raw is None else float(mech_sd_raw),
             "conic": s.get("conic"),
             "comment": s.get("comment"),
             "type": s.get("type"),
@@ -594,6 +609,7 @@ def zemax_apply_prescription(
         data["_m"] = data["material"]
         data["_sd"] = (float(data["semi_diameter"]) if data["semi_diameter"] is not None
                        else float(surf_now.SemiDiameter))
+        data["_mech_sd"] = data["mechanical_semi_diameter"]
         # Resolve the type to a real enum member now, not in the write loop: a typo found
         # mid-write would cost a snapshot rollback and a recovery file for a caller mistake.
         if data["type"] is not None:
@@ -664,6 +680,8 @@ def zemax_apply_prescription(
         surf.Material = s["material"]
         if s["semi_diameter"] is not None:
             surf.SemiDiameter = float(s["semi_diameter"])
+        if s["mechanical_semi_diameter"] is not None:
+            surf.MechanicalSemiDiameter = float(s["mechanical_semi_diameter"])
         if s["conic"] is not None:
             surf.Conic = float(s["conic"])
         if s["comment"] is not None:
@@ -674,7 +692,7 @@ def zemax_apply_prescription(
                 return params_result
         if s["is_stop"] is not None and i > 0:
             surf.IsStop = bool(s["is_stop"])
-        written.append({
+        row_out = {
             "index": i,
             "type": str(surf.Type).split(".")[-1],
             "radius": float(surf.Radius),
@@ -682,7 +700,10 @@ def zemax_apply_prescription(
             "material": str(surf.Material).strip(),
             "semi_diameter": float(surf.SemiDiameter),
             "is_stop": bool(surf.IsStop),
-        })
+        }
+        if s["mechanical_semi_diameter"] is not None:
+            row_out["mechanical_semi_diameter"] = float(getattr(surf, "MechanicalSemiDiameter", s["mechanical_semi_diameter"]))
+        written.append(row_out)
 
     system_updates: Dict[str, Any] = {}
     if aperture_type is not None:

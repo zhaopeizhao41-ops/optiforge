@@ -504,12 +504,8 @@ def zemax_design_workflow(action: str = 'view', project_name: Optional[str] = No
 
     View first; use returned context as expected_workflow on writes.
     Actions: view, select ({create}), save ({system_type,specs,sources,user_prompt,constraints}),
-    audit, submit ({request_id,kind,user_text,target?,expected_model?}), confirm ({request_id}), retry ({request_id,version}).
+    audit, submit ({request_id,kind,user_text,target?}), confirm ({request_id}), retry ({request_id,version}).
     Sources are user/recommended. Submit kinds: initial_proposal, proposal_revision, surface_question.
-    surface_question needs expected_model (view's model_reference) and target: {kind:"surface",index}
-    or {kind:"context",anchors:[1..12]}; anchor = {kind:"surface",index} | {kind:"analysis",tab,
-    result_id,field?} (field only for mtf/wavefront/spot/ray_fan) | {kind:"stage",stage}, each with an
-    optional comment (<=2000 chars, the user's own words). Each anchor must exist in the shown model.
     confirm explicitly authorizes this exact proposal and queues a model handoff;
     invoke ONLY after explicit human approval. Pending != delivered to any host.
     milestone_start: {request_id,version,lease_token,stage_id,attempt_id,note};
@@ -720,6 +716,7 @@ def zemax_surface_operations(
     thickness: Optional[float] = None,
     material: Optional[str] = None,
     semi_diameter: Optional[float] = None,
+    mechanical_semi_diameter: Optional[float] = None,
     conic: Optional[float] = None,
     comment: Optional[str] = None,
     is_stop: Optional[bool] = None,
@@ -731,6 +728,7 @@ def zemax_surface_operations(
     thickness: Axial distance to next surface in mm.
     material: Glass name from catalog (e.g. 'N-BK7', 'N-SF11', 'H-K9L') or '' for air.
     semi_diameter: Clear aperture semi-diameter in mm.
+    mechanical_semi_diameter: Mechanical outer semi-diameter (MEMA) in mm for optomechanical margin reservation.
     conic: Conic constant (0 for spherical, -1 for paraboloid).
     comment: Surface label/comment.
     is_stop: True to make this surface the optical Stop.
@@ -744,6 +742,7 @@ def zemax_surface_operations(
         thickness=thickness,
         material=material,
         semi_diameter=semi_diameter,
+        mechanical_semi_diameter=mechanical_semi_diameter,
         conic=conic,
         comment=comment,
         is_stop=is_stop,
@@ -866,7 +865,8 @@ def zemax_apply_prescription(
       radius (number, or 'flat'/'inf' for a plane; omit/null keeps the LDE's current value),
       thickness (mm; required for every surface except the Object; 0.0 for a dummy plane),
       material (glass name from the CDGM/Schott preferred list; omit, null or 'AIR' is air),
-      semi_diameter (mm), conic (float), comment (str),
+      semi_diameter (mm), mechanical_semi_diameter (optional MEMA mounting half-OD, mm),
+      conic (float), comment (str),
       type ('Standard', 'EvenAspheric', 'CoordinateBreak', 'DiffractionGrating', ...),
       params (par1..par12, or the type's aliases -- see zemax_set_surface_params), is_stop (bool).
     fields: [{"x": .., "y": .., "weight": ..}] with field_type 'Angle', 'ObjectHeight',
@@ -1117,21 +1117,23 @@ def zemax_generate_barrel_assembly(
     wall_thickness_mm: float = 3.0,
     flange_thickness_mm: float = 5.0,
     barrel_material: str = "6061-T6",
+    tolerance_grade: str = "Precision",
 ) -> str:
     """
-    Generate parametric barrel assembly for lens stack.
-    Returns barrel dimensions, element list with max(SD) bore/OD/thickness/spacer requirements,
-    and per-element thermal radial clearance audit across -10 C..+50 C.
-    first_surface: First lens surface (default 1).
-    last_surface: Last lens surface (default: image surface - 1).
-    barrel_od_mm: Barrel outer diameter (default: auto from max clear aperture).
-    wall_thickness_mm: Barrel wall thickness (default 3.0 mm).
-    flange_thickness_mm: Flange/spacer thickness (default 5.0 mm).
-    barrel_material: Housing material for thermal expansion audit (default "6061-T6").
+    Generate parametric barrel assembly with ISO 286 clearance fits (H7/f7, H7/g6, H6/g5),
+    max(SD) bores, -10..+50 C thermal clearance & Bayar elastomer thickness, and Yoder axial contact stress.
+    tolerance_grade: 'Commercial', 'Precision' (default), or 'High-Precision'.
     """
-    res = _generate_barrel_assembly(first_surface, last_surface, barrel_od_mm,
-                                     wall_thickness_mm, flange_thickness_mm, barrel_material)
-    return json.dumps(res, ensure_ascii=False, indent=2)
+    res = _generate_barrel_assembly(
+        first_surface,
+        last_surface,
+        barrel_od_mm,
+        wall_thickness_mm,
+        flange_thickness_mm,
+        barrel_material,
+        tolerance_grade=tolerance_grade,
+    )
+    return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 
 
 @app.tool()
@@ -1140,13 +1142,11 @@ def zemax_compute_optomech_spacing(
     target_clearance_mm: float = 0.5,
 ) -> str:
     """
-    Compute optomechanical spacing requirements for lens elements.
-    Returns edge thickness, mounting clearance, and stress risk assessment per element.
-    element_surfaces: List of lens element surface indices.
-    target_clearance_mm: Target clearance between lens edge and barrel (default 0.5 mm).
+    Compute per-element edge thickness, mounting clearance, and stress risk assessment.
+    element_surfaces: Lens front surface indices.
     """
     res = _compute_optomech_spacing(element_surfaces, target_clearance_mm)
-    return json.dumps(res, ensure_ascii=False, indent=2)
+    return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 
 
 @app.tool()
@@ -1156,14 +1156,11 @@ def zemax_generate_mount_interface(
     back_focal_distance_mm: Optional[float] = None,
 ) -> str:
     """
-    Generate standard mount interface specification (C-mount, SM1, SM2, RMS).
-    Returns thread spec, flange distance, mount OD, and back focal distance.
-    mount_surface: Surface where mount attaches.
-    interface_type: Mount standard ("C-mount", "SM1", "SM2", "RMS").
-    back_focal_distance_mm: Optional back focal distance constraint.
+    Generate standard optical mount interface specification with standard_family.
+    interface_type: 'C-mount', 'CS-mount', 'SM1', 'SM2', 'RMS', 'M25x0.75', 'M26x0.706', 'M27x0.75', 'M42x0.75', or 'M42x1'.
     """
     res = _generate_mount_interface(mount_surface, interface_type, back_focal_distance_mm)
-    return json.dumps(res, ensure_ascii=False, indent=2)
+    return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 
 
 # ==============================================================================
@@ -1593,6 +1590,7 @@ def zemax_export_optical_drawing(
     element_index: Optional[int] = None,
     output_dir: Optional[str] = None,
     project_name: Optional[str] = None,
+    drawing_standard: str = "GB/T 13323",
     iso_tolerance_grade: str = "Precision",
     generate_2d_plot: bool = True,
     export_dxf: bool = True,
@@ -1601,33 +1599,29 @@ def zemax_export_optical_drawing(
     last_surface: Optional[int] = None,
     split_cemented: bool = False,
     overrides_file: Optional[str] = None,
+    language: str = "zh",
 ) -> str:
     """
-    Generate standard optical engineering manufacturing drawings complying with Chinese National Standards
-    (GB/T 13323-2009, GB/T 903-2019, GB/T 2831-2009) and ISO 10110.
-    Directly exports editable .dxf CAD vector drawings (via ezdxf) and PNG/Markdown reports.
-    Preserves the standard Chinese GB/T 13323 / GB/T 10609.1 title block with the '单位' header while leaving its value completely blank ('单位栏留空'), and omits redundant 'mm' on linear dimension lines.
-
+    Export pure single-standard optical CAD drawings (DXF/PNG/MD) keeping the fixed A4 layout and
+    blank '单位'/'Company' value cell.
+    IMPORTANT: Choose ONE pure drawing_standard ('GB/T 13323' or 'ISO 10110', NEVER mixed),
+    and set language ('zh' for Chinese or 'en' for English) to match the user's conversation language.
     Args:
-        element_index: Specific element index (1-based). If omitted, exports drawings for all lens elements and assembly.
-        output_dir: Folder to save generated drawings (default 'output/<project_name>/drawings').
-        project_name: Optional target project name.
+        element_index: 1-based element index (omit for all elements + assembly).
+        output_dir / project_name: Target folder/project.
+        drawing_standard: Pure standard 'GB/T 13323' (default) or 'ISO 10110'.
         iso_tolerance_grade: 'Commercial', 'Precision' (default), or 'High-Precision'.
-        generate_2d_plot: If True, renders dimensioned 2D cross-section engineering drawing via matplotlib.
-        export_dxf: If True, generates standard editable AutoCAD .dxf drawings via ezdxf.
-        od_source: 'standard' (clear aperture + 2 mm rounded up to a stock diameter) or 'model' (lens outer
-            diameter = mechanical semi-diameters of the lens file; a concave face with a smaller clear
-            semi-diameter is drawn as sphere + flat land with its polished diameter).
-        first_surface / last_surface: draw only the lens group inside this surface range, e.g. a scan lens
-            in front of an intermediate image; last_surface also ends the rear gap of the assembly drawing.
-        split_cemented: also write one part drawing per lens of a cemented group (drawing_element_3a, 3b ...).
-        overrides_file: UTF-8 JSON file {"common": {...}, "elements": {"1": {...}, "3a": {...}}, "assembly": {...}}
-            that replaces generated values (real tolerances, per-surface clear apertures, notes, names).
+        generate_2d_plot / export_dxf: Export PNG and editable ezdxf DXF.
+        od_source: 'standard' or 'model' (uses MechanicalSemiDiameter + concave flat land).
+        first_surface / last_surface: Optional sub-group range; split_cemented splits cemented parts.
+        overrides_file: Optional UTF-8 JSON {"common": {...}, "elements": {...}, "assembly": {...}}.
+        language: 'zh' (default) or 'en' — match the user's input language.
     """
     res = _export_optical_drawing(
         element_index=element_index,
         output_dir=output_dir,
         project_name=project_name,
+        drawing_standard=drawing_standard,
         iso_tolerance_grade=iso_tolerance_grade,
         generate_2d_plot=generate_2d_plot,
         export_dxf=export_dxf,
@@ -1636,8 +1630,9 @@ def zemax_export_optical_drawing(
         last_surface=last_surface,
         split_cemented=split_cemented,
         overrides=overrides_file,
+        language=language,
     )
-    return json.dumps(res, ensure_ascii=False, indent=2)
+    return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 
 
 @app.tool()
@@ -1648,22 +1643,15 @@ def zemax_export_prescription_for_cad(
     barrel_radial_clearance_mm: float = 0.05,
     allow_stepped_spacers: bool = False,
     od_source: str = "standard",
+    tolerance_grade: str = "Precision",
 ) -> str:
     """
-    Opto-Mechanical Bridge Tool: Extracts the complete optical prescription and translates it
-    into structured payloads directly compatible with SolidWorks MCP tools:
-    - 'build_system_from_prescription': Surfaces array ready to construct all 3D solid lens parts.
-    - 'create_3d_lens_spacer': Pre-calculated uniform or stepped spacing rings for every air gap.
-    - 'create_3d_retaining_ring': Dual front/rear retaining ring internal threads and diameters.
-    - 'create_3d_lens_barrel': Smooth h6 external cylinder stepped-bore barrel (no external threads).
-
+    Opto-Mechanical Bridge: exports SolidWorks MCP payloads for lenses, spacers, dual retaining rings
+    (with thread_spec & spanner_slots), and smooth h6 barrel (ISO 286 fit by tolerance_grade).
     Args:
-        margin_mm: Mechanical rim margin added to 2 * SemiDiameter (default 2.0 mm).
-        output_filepath: JSON export path (default 'output/<project_name>/optomech/<system_name>_prescription.json').
-        project_name: Optional target project name.
-        barrel_radial_clearance_mm: Radial tolerance clearance between lens OD and barrel bore (default 0.05 mm).
-        allow_stepped_spacers: Set True for mixed-OD stacks requiring two-diameter stepped spacer rings.
-        od_source: 'standard' or 'model' (uses MechanicalSemiDiameter when defined on surfaces).
+        margin_mm: Rim margin over 2*SD. output_filepath / project_name: Target path/project.
+        barrel_radial_clearance_mm: Radial bore fit clearance. allow_stepped_spacers: Opt-in for mixed ODs.
+        od_source: 'standard' or 'model'. tolerance_grade: 'Commercial', 'Precision', or 'High-Precision'.
     """
     res = _export_prescription_for_cad(
         margin_mm=margin_mm,
@@ -1672,8 +1660,9 @@ def zemax_export_prescription_for_cad(
         barrel_radial_clearance_mm=barrel_radial_clearance_mm,
         allow_stepped_spacers=allow_stepped_spacers,
         od_source=od_source,
+        tolerance_grade=tolerance_grade,
     )
-    return json.dumps(res, ensure_ascii=False, indent=2)
+    return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 
 
 @app.tool()
@@ -1688,20 +1677,9 @@ def zemax_export_solidworks_assembly(
     sw_template_path: Optional[str] = None,
 ) -> str:
     """
-    Build a color-coded full optomechanical assembly (.SLDPRT + STEP AP214) in SolidWorks 2025
-    using analytic Create3PointArc spherical lenses, full-wall stepped spacers, and ONLY dual
-    front/rear retaining-ring threads (smooth h6 exterior barrel), with strict pure-ASCII
-    and dual-mode LoadFile4 round-trip verification.
-
-    Args:
-        output_dir: Destination folder (default 'output/<project_name>/cad').
-        project_name: Optional target project name.
-        zmx_filepath: Optional offline `.zmx` path (uses live active OpticStudio model if omitted).
-        barrel_wall_mm: Minimum radial barrel wall outside largest lens OD (default 3.0 mm).
-        bore_radial_clearance_mm: Nominal radial fit clearance per side (default 0.007 mm).
-        retaining_ring_pitch_mm: ISO 68-1 pitch for front/rear retaining rings (default 0.5 mm).
-        dry_run: If True, build profiles and run 2D meridional interference & thermal checks without opening SolidWorks.
-        sw_template_path: Optional SolidWorks `.prtdot` part template path.
+    Build color-coded optomechanical assembly (.SLDPRT + pure ASCII STEP AP214) in SolidWorks 2025:
+    analytic Create3PointArc spheres, concave-only flat lands, convex tangent cones, 3D ray-envelope
+    and axial anti-hangup gates, dual retaining-ring threads only, and LoadFile4 round-trip check.
     """
     res = _export_solidworks_assembly(
         output_dir=output_dir,
@@ -1713,7 +1691,7 @@ def zemax_export_solidworks_assembly(
         dry_run=dry_run,
         sw_template_path=sw_template_path,
     )
-    return json.dumps(res, ensure_ascii=False, indent=2)
+    return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 
 
 # ==============================================================================

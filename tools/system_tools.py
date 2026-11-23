@@ -85,7 +85,6 @@ def zemax_system_info() -> Dict[str, Any]:
             "value": aperture_val,
         },
         "fields_count": num_fields,
-        "configurations": int(sys.MCE.NumberOfConfigurations),
         "field_type": field_type,
         "wavelengths_count": num_waves,
         "first_order_properties": {
@@ -331,7 +330,15 @@ def zemax_get_system_data() -> Dict[str, Any]:
         rad_solve = str(rad_solve_data.Type)
         thk_solve = str(thk_solve_data.Type)
 
-        surfaces.append({
+        msd_raw = getattr(surf, "MechanicalSemiDiameter", None)
+        try:
+            msd_val = float(msd_raw) if msd_raw is not None else None
+        except (TypeError, ValueError):
+            msd_val = None
+        if msd_val is not None and not (math.isfinite(msd_val) and msd_val > 0.0):
+            msd_val = None
+
+        surf_entry = {
             "index": i,
             "comment": str(surf.Comment),
             # Surface type drives the fold/grating/critical-angle rules; keep the bare enum
@@ -347,7 +354,10 @@ def zemax_get_system_data() -> Dict[str, Any]:
             "thickness_solve": thk_solve,
             "is_radius_variable": (rad_solve_data.Type == zos.Editors.SolveType.Variable),
             "is_thickness_variable": (thk_solve_data.Type == zos.Editors.SolveType.Variable),
-        })
+        }
+        if msd_val is not None:
+            surf_entry["mech_semi_diameter"] = msd_val
+        surfaces.append(surf_entry)
 
     # Fields
     fields = []

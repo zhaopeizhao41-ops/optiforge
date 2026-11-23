@@ -146,7 +146,8 @@
 
 ### 4. DFM 面向制造与机械装配纪律 (DFM & Drop-in Assembly)
 - **单镜筒深径比**：单段镜筒深径比严格控制在 $L/D \le 2.0 \sim 2.5 : 1$。总长超标时必须分段独立制造，采用精密定位止口法兰（配合间隙 $< 5\,\mu\text{m}$）螺栓对接。
-- **边缘平直台阶 (Flat Land)**：透镜机械外径必须满足 $D_{\text{mech}} \ge \text{CA} + 2.0 \sim 3.0\,\text{mm}$，预留平直圆柱支撑面（宽度 $W \ge 0.8 \sim 1.5\,\text{mm}$）与 $0.3\text{mm}\times 45^\circ$ 倒角，**严禁曲面边缘与金属隔圈产生线接触**。
+- **Zemax 源头预留机械余量（`DIAM` / `MEMA` Margin Reservation）**：光学设计阶段必须在口径处显式预留加工装夹与光线公差漂移余量——光学通光半口径 `DIAM/FLAP` 至少比名义全视场最高光线高度大 $+0.35 \sim 0.50\,\text{mm}$，机械外半口径 `MEMA` 至少比名义最高光线高度大 $+1.1 \sim 1.6\,\text{mm}$（双边余量 $\ge 2.2 \sim 3.2\,\text{mm}$），并同步校核机械外径处的边缘厚度（`ET_mech > 0`），严禁将 `DIAM` 与光线包络零间隙贴死导致后道结构无处支撑或切光。
+- **严格区分凹凸面支撑规则（Strictly Concave-Only Flat Land vs Convex Tangent-Conical Seat）**：透镜机械外径须满足 $D_{\text{mech}} \ge D_{\text{ray,max}} + 2.2 \sim 3.2\,\text{mm}$；**仅凹面**（前表面曲率 $c_1 < 0$ 或后表面曲率 $c_2 > 0$）允许在通光口径外磨制平直安装台阶（Flat Land / Polish Cap）；**严禁对任何凸面截断矢高或强加平直台阶（禁止“破面”）**！凸球面必须保持连续完整球面弧直至外径倒角，并通过**斜率匹配的相切圆锥支撑面（Convex Tangent-Conical Seat）**与隔圈/压圈贴合，严禁使用 $90^\circ$ 直角平端面刀口硬顶凸球面。
 - **模数化外径与单向直通装配**：同一镜筒内透镜统一采用标准系列外径（如 $\Phi 16.0\text{mm}, \Phi 25.4\text{mm}, \Phi 30.0\text{mm}$），采用单向直通精密落入式装配（Drop-in Assembly），保证装配同轴度 $< 1.5\,\mu\text{m}$。
 
 ---
@@ -197,8 +198,10 @@
 1. **3D CAD (STEP) 实体模型导出 (`zemax_export_cad`)**：
    - 默认启用 `surfaces_as_solids=True`，导出封闭实体模型（Solid Body），供 SolidWorks MCP 直接调用 `open_solidworks_document` 打开；
    - 针对需要空间干涉与遮挡检查的场景，启用 `export_rays=True`，将真实追迹的光线包络导出到 CAD 中，方便在 SolidWorks 中配合 `check_assembly_clearance` 检查切光。
-2. **ISO 10110 标准光学零件图纸输出 (`zemax_export_optical_drawing`)**：
-   - 为每个镜片生成标准加工图纸说明书（含通光口径、机械外径、平直安装台阶 Flat Land、倒角、公差等级 0/ 到 5/）及带尺寸标注的 2D 截面工程图（PNG）。
+2. **单标准纯净光学零件与装配图纸输出 (`zemax_export_optical_drawing`)**：
+   - **单标准纯净隔离**：每次出图仅允许选择单一标准——`drawing_standard="GB/T 13323"`（纯国标 GB/T 13323-2009 / 14689-2008 / 10609.1-2008 / 2831 / 1185）或 `drawing_standard="ISO 10110"`（纯国际标准 ISO 10110-1/-5/-6/-7/-8/-10），**严禁跨体系杂糅**（不得在同一图纸或单次输出中混用 GB/T、ISO 与 US MIL-PRF-13830B 指标）；
+   - **动态语言跟随**：`language` 参数必须根据用户当前对话语言设置为 `"zh"`（中文图纸）或 `"en"`（英文图纸），保持现有 A4 横版模板布局与标题栏“单位 / Company”数值格留空规范，生成 CAD 矢量 DXF、PNG 预览与单标准 Markdown 规格书；
+   - **真实加工口径与凹面台阶**：混合外径与凹面避让结构可传 `od_source="model"`，同步按外径分级倒角并避免粗糙度、倒角引线与中心/边缘厚标注碰撞。
 3. **SolidWorks MCP 一键建模数据桥接 (`zemax_export_prescription_for_cad`)**：
    - 自动生成完全兼容 SolidWorks MCP `build_system_from_prescription` 的参数；
    - 自动计算隔圈内外径与长度（直接对接 `create_3d_lens_spacer`）；
@@ -207,6 +210,9 @@
    - 混合外径与凹面避让结构必须显式开启 `allow_stepped_spacers=True` 与 `od_source="model"`，同时输出前后隔圈台阶、凹面平直支撑台（Flat Land）及前后压圈规格，且默认 `external_threads=[]`。
 4. **SolidWorks 2025 分色光机总成直接生成 (`zemax_export_solidworks_assembly`)**：
    - **仅保留功能必需的双端压圈细牙螺纹**（前压圈 + 后压圈 ISO 68-1 细牙），外镜筒保持平滑 `h6` 夹持外圆（严禁生成无意义的外部装饰/装配螺纹及薄壁切槽螺纹，隔圈保持实体整壁以杜绝振刀）；
+   - **凹凸面真实支撑匹配**：仅凹面磨制平直安装台阶（Flat Land），凸面保持连续完整球面弧（严禁截断产生“破面”）并采用相切圆锥支撑面贴合（移离玻璃边缘 $\ge 2.5\,\mu\text{m}$）；禁止子午截面零重合与多段硬碰穿；
+   - **实追迹 3D 光线包络协同与硬门禁（3D Ray-Envelope Clearance Gate）**：机械设计及优化必须直接基于含真实光线包络的 `.zmx`/ZOS 模型展开，对前/后压圈、多级变径隔圈台阶及镜筒内孔执行全轴向/全视场光线净空校核（要求最小径向净空 $\ge +0.25 \sim 0.40\,\text{mm}$），出现负净空/切光立即报错拦截；
+   - **轴向装配公差防“挂台”校核**：隔圈外换径台阶与镜筒沉孔台阶之间必须满足 $\text{stack-up clearance} \ge 0.25 \sim 0.30\,\text{mm}$，防止中心厚/隔圈长度/沉孔公差叠加引发轴向顶死或无法压紧；
    - **高低温热膨胀间隙校核**：`zemax_generate_barrel_assembly` 须校核铝合金镜筒（如 `6061-T6`，`23.1 ppm/K`）与低膨胀光学玻璃（如 `H-ZLAF50D`、`H-FK61`）在 $-10^\circ\text{C} \sim +50^\circ\text{C}$ 下的冷捏死风险与径向装配间隙；
    - **真实解析球面与多色实体导出**：优先使用 `Create3PointArc` 旋转生成解析球面透镜实体，通过 `IBody2.MaterialPropertyValues2` 为光学件、隔圈、压圈与镜筒赋予区分色（禁止纯白实体导致背景不可见）；
    - **纯 7-bit ASCII STEP AP214 与双模式回读门禁**：`cad/` 目录收敛为 `.SLDPRT` + 纯 ASCII `STEP AP214` 双文件交付，自动清洗 GBK/UTF-8 编码残留、`-16:00` 异常时区与临时路径，并通过 SolidWorks `LoadFile4`（关闭/开启 `3D Interconnect`）双模式回读零故障验收后 `ExitApp()` 清理 COM 进程。
@@ -223,7 +229,7 @@
    output/<project_name>/
      ├── <project_name>.zmx / .zos  # 光学系统主模型文件
      ├── cad/                       # 3D 实体模型导出（STEP / IGES / SAT / STL）
-     ├── drawings/                  # ISO 10110 零件制造图纸规格书与 2D 剖面 PNG
+     ├── drawings/                  # 单标准光学工程制造图纸（纯 GB/T 13323 或纯 ISO 10110 的 DXF / PNG / MD）
      ├── optomech/                  # SolidWorks MCP 结构桥接参数与沉孔/隔圈/压圈 JSON
      ├── reports/                   # 设计提案 (design_proposal.md)、MTF 与 Spot 像质图表
      └── project.json               # 项目元数据记录
@@ -235,6 +241,17 @@
    - `zemax_list_projects()`：查看已有项目工作区概况；
    - `zemax_register_design_proposal`：自动归档提案至 `output/<project_name>/reports/design_proposal.md` 并自动绑定该项目；
    - `zemax_save_file`、`zemax_export_cad`、`zemax_export_optical_drawing`、`zemax_export_prescription_for_cad`：默认将文件存入当前活动项目的对应子目录，严禁在 `output/` 根目录无序堆叠文件。
+
+---
+
+## 🔄 案例驱动持续自进化与纠错闭环规程 (Mandatory Case-Driven Continuous Self-Evolution Protocol)
+
+在整个 OptiForge 工作区内，**每一次真实工程案例中暴露的缺陷、干涉、切光或公差失配，都必须视为高价值工程反馈并触发系统级永久自进化**，任何智能体均须在无须用户额外提醒的前提下自动执行以下四步闭环：
+
+1. **双侧根因剖析 (Dual-Side Root-Cause Attribution)**：不得停留在表面修补单张图纸或单个参数，必须向前后两端深挖根因——明确甄别缺陷来自**上游光学设计源头**（如 Zemax `DIAM`/`MEMA` 机械余量不足、边缘厚度过薄、公差光线漂移未预算）还是**下游核心工具与光机模型**（如凸面误削“破面”、90° 刀口支撑、变径隔圈未校核 3D 光线包络、轴向公差台阶“挂台”）。
+2. **核心工具与自动化门禁升级 (Core Tool & Gate Upgrade)**：严禁只在单个项目的 `output/` 一次性脚本中“就事论事”打补丁。所有通用性物理/几何/工艺教训必须**直接回写升级核心仓库代码**（如 `domain/zemax_rules.py`, `tools/solidworks_assembly_tools.py`, `tools/cad_export_tools.py`, `tools/mechanical_tools.py`），并将人工踩坑经验固化为程序级强报错/预警门禁。
+3. **离线自动化回归测试锁定 (Offline Regression Test Lock)**：每次修复实际案例漏洞后，必须在 `tests/` 中新增对应的可重复离线单元测试用例（覆盖故障复现边界与清零断言），确保后续任意代码重构都不会让同类缺陷死灰复燃。
+4. **工程规范与专家手册同步 (Spec & Expert Manual Synchronization)**：同步更新 `AGENTS.md` 与 `domain/optical_expert_manual.md`（及 MCP 资源指南），将实战结论固化为全工作区后续所有智能体与设计任务的强制默认规范。
 
 ---
 

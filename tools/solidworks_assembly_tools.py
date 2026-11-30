@@ -16,11 +16,13 @@ or sequential prescriptions:
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import math
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -68,6 +70,12 @@ GLASS_FDC_CATALOG: Dict[str, Tuple[float, float, float]] = {
     "N-SK16": (1.627550, 1.620410, 1.617270),
     "N-F2": (1.632080, 1.620040, 1.615030),
     "F2": (1.632080, 1.620040, 1.615030),
+    "H-ZF10": (1.704619, 1.688930, 1.682510),
+    "H-ZPK1A": (1.624786, 1.618000, 1.615037),
+    "H-ZK9B": (1.627555, 1.620410, 1.617273),
+    "S-NBH58": (1.808503, 1.788800, 1.780757),
+    "H-ZF12": (1.782224, 1.761820, 1.753593),
+    "H-BAK4": (1.558524, 1.552480, 1.549805),
     "SF11": (1.806450, 1.784720, 1.775990),
     "LASFN30": (1.815900, 1.803180, 1.797720),
     "N-LASF31": (1.894080, 1.880670, 1.874950),
@@ -109,6 +117,27 @@ def eval_surf_z(z_v: float, curv: float, r_mm: float, r_polish_cap: Optional[flo
     """Evaluate axial coordinate z(r), clamped at flat-land polish boundary `r_polish_cap` if set."""
     r_eval = min(r_mm, r_polish_cap) if r_polish_cap is not None else r_mm
     return z_v + sph_sag(r_eval, curv)
+
+
+def _resolve_concave_flat_land(
+    curv: float,
+    side: str,
+    sd_clear: float,
+    ca_eff: float,
+    r_od: float,
+    min_step_mm: float = 0.12,
+    require_stepped_sd: bool = True,
+) -> Optional[float]:
+    """Return validated Flat Land polish radius on concave faces with manufacturable sag step."""
+    is_concave = (curv < -1e-9) if side == "front" else (curv > 1e-9)
+    if not is_concave or ca_eff >= r_od - 0.02:
+        return None
+    if require_stepped_sd and sd_clear >= r_od - 0.20:
+        return None
+    if abs(curv * r_od) >= 0.995:
+        return ca_eff
+    step_depth = abs(sph_sag(r_od, curv) - sph_sag(ca_eff, curv))
+    return ca_eff if step_depth >= min_step_mm else None
 
 
 def pappus_revolution_volume_mm3(poly_zr: List[Tuple[float, float]]) -> float:
@@ -158,6 +187,218 @@ def ensure_ccw(poly: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
     if s_area < 0:
         cleaned.reverse()
     return cleaned
+
+
+def _point_to_seg_dist(
+    p: Tuple[float, float], a: Tuple[float, float], b: Tuple[float, float]
+) -> float:
+    """Minimum Euclidean distance from 2D point `p` to segment `a-b`."""
+    ab_x, ab_y = b[0] - a[0], b[1] - a[1]
+    l2 = ab_x * ab_x + ab_y * ab_y
+    if l2 <= 1e-24:
+        return math.hypot(p[0] - a[0], p[1] - a[1])
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * ab_x + (p[1] - a[1]) * ab_y) / l2))
+    proj_x = a[0] + t * ab_x
+    proj_y = a[1] + t * ab_y
+    return math.hypot(p[0] - proj_x, p[1] - proj_y)
+
+
+def _segments_intersect_2d(
+    a: Tuple[float, float],
+    b: Tuple[float, float],
+    c: Tuple[float, float],
+    d: Tuple[float, float],
+    eps: float = 1e-9,
+) -> bool:
+    """Return True if closed 2D segments `a-b` and `c-d` intersect or overlap."""
+    def _orient(p: Tuple[float, float], q: Tuple[float, float], r: Tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    def _on_seg(p: Tuple[float, float], q: Tuple[float, float], r: Tuple[float, float]) -> bool:
+        return (
+            min(p[0], r[0]) - eps <= q[0] <= max(p[0], r[0]) + eps
+            and min(p[1], r[1]) - eps <= q[1] <= max(p[1], r[1]) + eps
+        )
+
+    if max(a[0], b[0]) < min(c[0], d[0]) - eps or max(c[0], d[0]) < min(a[0], b[0]) - eps:
+        return False
+    if max(a[1], b[1]) < min(c[1], d[1]) - eps or max(c[1], d[1]) < min(a[1], b[1]) - eps:
+        return False
+
+    o1 = _orient(a, b, c)
+    o2 = _orient(a, b, d)
+    o3 = _orient(c, d, a)
+    o4 = _orient(c, d, b)
+    scale_ab = max(1.0, math.hypot(b[0] - a[0], b[1] - a[1]))
+    scale_cd = max(1.0, math.hypot(d[0] - c[0], d[1] - c[1]))
+    tol12 = eps * scale_ab
+    tol34 = eps * scale_cd
+
+    if ((o1 > tol12 and o2 < -tol12) or (o1 < -tol12 and o2 > tol12)) and (
+        (o3 > tol34 and o4 < -tol34) or (o3 < -tol34 and o4 > tol34)
+    ):
+        return True
+    if abs(o1) <= tol12 and _on_seg(a, c, b):
+        return True
+    if abs(o2) <= tol12 and _on_seg(a, d, b):
+        return True
+    if abs(o3) <= tol34 and _on_seg(c, a, d):
+        return True
+    if abs(o4) <= tol34 and _on_seg(c, b, d):
+        return True
+    return False
+
+
+def _seg_to_seg_dist_2d(
+    a: Tuple[float, float],
+    b: Tuple[float, float],
+    c: Tuple[float, float],
+    d: Tuple[float, float],
+) -> float:
+    """Minimum Euclidean distance between two closed 2D segments `a-b` and `c-d`."""
+    if _segments_intersect_2d(a, b, c, d):
+        return 0.0
+    return min(
+        _point_to_seg_dist(a, c, d),
+        _point_to_seg_dist(b, c, d),
+        _point_to_seg_dist(c, a, b),
+        _point_to_seg_dist(d, a, b),
+    )
+
+
+def simplify_collinear_vertices(
+    poly_zr: List[Tuple[float, float]],
+    tol_mm: float = 1e-7,
+) -> List[Tuple[float, float]]:
+    """Remove redundant interior collinear vertices from a closed 2D polygon while preserving area."""
+    pts = [(float(p[0]), float(p[1])) for p in poly_zr]
+    if len(pts) <= 3:
+        return pts
+    changed = True
+    while changed and len(pts) > 3:
+        changed = False
+        n = len(pts)
+        for i in range(n):
+            a = pts[(i - 1) % n]
+            b = pts[i]
+            c = pts[(i + 1) % n]
+            ac_x, ac_y = c[0] - a[0], c[1] - a[1]
+            ac_len = math.hypot(ac_x, ac_y)
+            if ac_len <= tol_mm:
+                continue
+            cross = abs((b[0] - a[0]) * ac_y - (b[1] - a[1]) * ac_x) / ac_len
+            dot1 = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1])
+            if cross <= tol_mm and dot1 > 0.0:
+                pts.pop(i)
+                changed = True
+                break
+    return pts
+
+
+def validate_meridional_polygon(
+    poly_zr: List[Tuple[float, float]],
+    name: str = "polygon",
+    min_clearance_mm: float = 1e-3,
+    min_edge_mm: float = 1e-4,
+) -> Dict[str, Any]:
+    """
+    Pre-flight geometric check for axisymmetric SolidWorks FeatureRevolve2 profiles:
+    rejects negative radii, degenerate area, micro-edges, self-intersections, and
+    zero-thickness pinches where non-adjacent edges touch or approach within `min_clearance_mm`.
+    """
+    pts = [(float(p[0]), float(p[1])) for p in (poly_zr or [])]
+    issues: List[Dict[str, Any]] = []
+    if len(pts) < 3:
+        issues.append({"type": "too_few_vertices", "vertex_count": len(pts)})
+        return {"valid": False, "name": name, "vertex_count": len(pts), "area_mm2": 0.0, "collinear_vertex_indices": [], "issues": issues}
+
+    for idx, (zv, rv) in enumerate(pts):
+        if not (math.isfinite(zv) and math.isfinite(rv)):
+            issues.append({"type": "non_finite_coord", "vertex": idx, "coord": [zv, rv]})
+        elif rv < -1e-9:
+            issues.append({"type": "negative_radius", "vertex": idx, "r_mm": round(rv, 6), "coord": [zv, rv]})
+
+    if any(it["type"] == "non_finite_coord" for it in issues):
+        return {"valid": False, "name": name, "vertex_count": len(pts), "area_mm2": 0.0, "collinear_vertex_indices": [], "issues": issues}
+
+    n = len(pts)
+    signed_area = 0.5 * sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
+    if abs(signed_area) <= 1e-6:
+        issues.append({"type": "degenerate_area", "area_mm2": round(abs(signed_area), 9)})
+
+    collinear_indices: List[int] = []
+    for i in range(n):
+        a = pts[(i - 1) % n]
+        b = pts[i]
+        c = pts[(i + 1) % n]
+        edge_len = math.hypot(c[0] - b[0], c[1] - b[1])
+        if edge_len < float(min_edge_mm):
+            issues.append({
+                "type": "micro_edge",
+                "edge_index": i,
+                "length_mm": round(edge_len, 8),
+                "p1": [round(b[0], 5), round(b[1], 5)],
+                "p2": [round(c[0], 5), round(c[1], 5)],
+            })
+        ac_len = math.hypot(c[0] - a[0], c[1] - a[1])
+        if ac_len > 1e-9:
+            cross = abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / ac_len
+            dot1 = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1])
+            if cross <= 1e-7 and dot1 > 0.0:
+                collinear_indices.append(i)
+
+    for i in range(n):
+        a, b = pts[i], pts[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            c, d = pts[j], pts[(j + 1) % n]
+            if _segments_intersect_2d(a, b, c, d):
+                issues.append({
+                    "type": "self_intersection",
+                    "edge_a": i,
+                    "edge_b": j,
+                    "seg_a": [[round(a[0], 4), round(a[1], 4)], [round(b[0], 4), round(b[1], 4)]],
+                    "seg_b": [[round(c[0], 4), round(c[1], 4)], [round(d[0], 4), round(d[1], 4)]],
+                })
+            else:
+                dist = _seg_to_seg_dist_2d(a, b, c, d)
+                if dist < float(min_clearance_mm):
+                    issues.append({
+                        "type": "zero_thickness_pinch",
+                        "edge_a": i,
+                        "edge_b": j,
+                        "clearance_mm": round(dist, 6),
+                        "seg_a": [[round(a[0], 4), round(a[1], 4)], [round(b[0], 4), round(b[1], 4)]],
+                        "seg_b": [[round(c[0], 4), round(c[1], 4)], [round(d[0], 4), round(d[1], 4)]],
+                    })
+
+    return {
+        "valid": len(issues) == 0,
+        "name": name,
+        "vertex_count": n,
+        "area_mm2": round(abs(signed_area), 6),
+        "collinear_vertex_indices": collinear_indices,
+        "issues": issues,
+    }
+
+
+def assert_valid_meridional_polygon(
+    poly_zr: List[Tuple[float, float]],
+    name: str = "polygon",
+    min_clearance_mm: float = 1e-3,
+    min_edge_mm: float = 1e-4,
+) -> Dict[str, Any]:
+    """Validate a meridional (z, r) profile and raise ValueError on self-intersection or pinch."""
+    res = validate_meridional_polygon(
+        poly_zr,
+        name=name,
+        min_clearance_mm=min_clearance_mm,
+        min_edge_mm=min_edge_mm,
+    )
+    if not res["valid"]:
+        raise ValueError(f"Invalid meridional polygon '{name}': {res['issues']}")
+    return res
 
 
 def rasterize_polygon_mask(
@@ -228,6 +469,205 @@ def append_iso_thread_teeth(
     pts.extend(seq)
 
 
+COTS_SET_SCREW_CATALOG: Dict[str, Dict[str, Any]] = {
+    "M2": {
+        "standard": "GB/T 77 / DIN 913 / ISO 4026",
+        "d_maj_mm": 2.000,
+        "pitch_mm": 0.400,
+        "d_p_flat_mm": 1.000,
+        "hex_s_mm": 0.900,
+        "hex_t_min_mm": 0.800,
+        "tap_drill_mm": 1.60,
+        "std_lengths_mm": (2.5, 3.0, 4.0, 5.0, 6.0, 8.0),
+        "r_base_male": 0.770,
+        "r_peak_male": 0.985,
+        "r_base_female": 0.795,
+        "r_peak_female": 1.010,
+    },
+    "M2.5": {
+        "standard": "GB/T 77 / DIN 913 / ISO 4026",
+        "d_maj_mm": 2.500,
+        "pitch_mm": 0.450,
+        "d_p_flat_mm": 1.500,
+        "hex_s_mm": 1.300,
+        "hex_t_min_mm": 1.200,
+        "tap_drill_mm": 2.05,
+        "std_lengths_mm": (3.0, 4.0, 5.0, 6.0, 8.0, 10.0),
+        "r_base_male": 0.980,
+        "r_peak_male": 1.235,
+        "r_base_female": 1.005,
+        "r_peak_female": 1.260,
+    },
+    "M3": {
+        "standard": "GB/T 77 / DIN 913 / ISO 4026",
+        "d_maj_mm": 3.000,
+        "pitch_mm": 0.500,
+        "d_p_flat_mm": 2.000,
+        "hex_s_mm": 1.500,
+        "hex_t_min_mm": 1.200,
+        "tap_drill_mm": 2.50,
+        "std_lengths_mm": (3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0),
+        "r_base_male": 1.190,
+        "r_peak_male": 1.485,
+        "r_base_female": 1.215,
+        "r_peak_female": 1.510,
+    },
+    "M4": {
+        "standard": "GB/T 77 / DIN 913 / ISO 4026",
+        "d_maj_mm": 4.000,
+        "pitch_mm": 0.700,
+        "d_p_flat_mm": 2.500,
+        "hex_s_mm": 2.000,
+        "hex_t_min_mm": 1.500,
+        "tap_drill_mm": 3.30,
+        "std_lengths_mm": (4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0),
+        "r_base_male": 1.595,
+        "r_peak_male": 1.985,
+        "r_base_female": 1.620,
+        "r_peak_female": 2.010,
+    },
+}
+
+
+def build_cots_set_screw_profiles(
+    size: str,
+    length_mm: float,
+    r_in_mm: float,
+    barrel_r_in_mm: float,
+    barrel_r_out_mm: float,
+    clearance_mm: float = 0.025,
+    allow_custom_length: bool = False,
+) -> Dict[str, Any]:
+    """
+    Build phase-locked COTS flat-point hex-socket set-screw (GB/T 77 / DIN 913)
+    3D meridional solid & barrel-tap cut profiles in `(u_radial_mm, r_local_mm)`.
+
+    Guarantees COTS catalog availability (no custom non-standard pitch/length),
+    full OD recess check, and >= `clearance_mm` radial/axial clearance between
+    male ISO threads and female tapped barrel bore.
+    """
+    key = str(size).strip().upper()
+    if key not in COTS_SET_SCREW_CATALOG:
+        raise ValueError(
+            f"Unsupported COTS set-screw size {size!r}; choose from {sorted(COTS_SET_SCREW_CATALOG.keys())}."
+        )
+    cat = COTS_SET_SCREW_CATALOG[key]
+    L = float(length_mm)
+    if not allow_custom_length and all(abs(L - sl) > 1e-6 for sl in cat["std_lengths_mm"]):
+        raise ValueError(
+            f"Non-COTS length {L} mm for {key} ({cat['standard']}); "
+            f"standard stocked lengths are {cat['std_lengths_mm']}."
+        )
+    if clearance_mm < 0.015:
+        raise ValueError(f"Thread clearance_mm={clearance_mm} too tight (< 0.015 mm).")
+
+    pitch = float(cat["pitch_mm"])
+    r_flat = 0.5 * float(cat["d_p_flat_mm"])
+    r_hex = 0.5 * float(cat["hex_s_mm"])
+    hex_t = float(cat["hex_t_min_mm"])
+    r_base_m = float(cat["r_base_male"])
+    r_peak_m = float(cat["r_peak_male"])
+    r_base_f = round(r_base_m + float(clearance_mm), 4)
+    r_peak_f = round(r_peak_m + float(clearance_mm), 4)
+
+    u_in = float(r_in_mm)
+    u_out = round(u_in + L, 4)
+    recess_mm = round(float(barrel_r_out_mm) - u_out, 4)
+    protrudes = recess_mm < -1e-6
+
+    # Tip chamfer -> cylindrical lead -> male ISO 68-1 teeth -> rear chamfer -> hex socket
+    u_tip_cham = round(u_in + max(0.08, r_base_m - r_flat), 4)
+    u_th_start = round(max(u_tip_cham + 0.10, float(barrel_r_in_mm) + 0.20), 4)
+    n_p_male = int(math.floor((u_out - 0.20 - u_th_start) / pitch))
+    if n_p_male < 2:
+        raise ValueError(f"Set screw {key}x{L:g} too short for >=2 engaged threads.")
+    u_th_end = round(u_th_start + n_p_male * pitch, 4)
+
+    u_hex_bot = round(u_out - hex_t, 4)
+    u_hex_tip = round(u_hex_bot - r_hex * math.tan(math.radians(30.0)), 4)
+    if u_hex_tip <= u_in + 0.50:
+        raise ValueError(f"Hex socket depth penetrates screw tip core ({u_hex_tip} <= {u_in}).")
+
+    screw_pts: List[Tuple[float, float]] = [
+        (u_in, 0.0),
+        (u_in, r_flat),
+        (u_tip_cham, r_base_m),
+        (u_th_start, r_base_m),
+    ]
+    append_iso_thread_teeth(screw_pts, u_th_start, n_p_male, pitch, r_base_m, r_peak_m, mode="male", reverse_z=False)
+    screw_pts.extend([
+        (round(u_out - 0.12, 4), r_base_m),
+        (u_out, round(max(r_hex + 0.10, r_base_m - 0.12), 4)),
+        (u_out, r_hex),
+        (u_hex_bot, r_hex),
+        (u_hex_tip, 0.0),
+    ])
+    screw_poly_ur = ensure_ccw(screw_pts)
+
+    # Phase-locked female cut-revolve polygon across barrel wall [barrel_r_in_mm, barrel_r_out_mm]
+    u_cut_lo = round(float(barrel_r_in_mm) - 0.25, 4)
+    u_cut_hi = round(float(barrel_r_out_mm) + 0.25, 4)
+    k_pre = max(0, int(math.ceil((u_th_start - (u_cut_lo + 0.08)) / pitch)))
+    u_hole_start = round(u_th_start - k_pre * pitch, 4)
+    n_p_hole = int(math.ceil((u_cut_hi - 0.08 - u_hole_start) / pitch))
+    hole_pts: List[Tuple[float, float]] = [
+        (u_cut_lo, 0.0),
+        (u_cut_lo, r_base_f),
+        (round(u_hole_start + 0.04 * pitch, 4), r_base_f),
+    ]
+    append_iso_thread_teeth(hole_pts, u_hole_start, n_p_hole, pitch, r_base_f, r_peak_f, mode="female", reverse_z=False)
+    u_hole_end = round(u_hole_start + n_p_hole * pitch + 0.04 * pitch, 4)
+    hole_pts.extend([
+        (max(u_cut_hi, u_hole_end), r_base_f),
+        (max(u_cut_hi, u_hole_end), 0.0),
+    ])
+    hole_cut_poly_ur = ensure_ccw(hole_pts)
+
+    # Compute exact hole volume clipped to [barrel_r_in_mm, barrel_r_out_mm] via radial integration
+    u_samples = np.linspace(float(barrel_r_in_mm), float(barrel_r_out_mm), 401)
+    r_env_hole = np.full_like(u_samples, r_base_f)
+    for idx_e in range(len(hole_cut_poly_ur)):
+        ua, ra = hole_cut_poly_ur[idx_e]
+        ub, rb = hole_cut_poly_ur[(idx_e + 1) % len(hole_cut_poly_ur)]
+        if abs(ub - ua) < 1e-8 or (ra <= 1e-8 and rb <= 1e-8):
+            continue
+        ulo, uhi = min(ua, ub), max(ua, ub)
+        msk = (u_samples >= ulo - 1e-9) & (u_samples <= uhi + 1e-9)
+        if np.any(msk):
+            t_seg = (u_samples[msk] - ua) / (ub - ua)
+            r_env_hole[msk] = np.maximum(r_env_hole[msk], ra + t_seg * (rb - ra))
+    hole_vol_mm3 = float(np.trapezoid(math.pi * (r_env_hole ** 2), u_samples))
+    screw_vol_mm3 = float(pappus_revolution_volume_mm3(screw_poly_ur))
+
+    return {
+        "designation": f"GB/T 77 {key}×{L:g}",
+        "standard": cat["standard"],
+        "size": key,
+        "pitch_mm": pitch,
+        "length_mm": L,
+        "d_maj_mm": float(cat["d_maj_mm"]),
+        "d_p_flat_mm": float(cat["d_p_flat_mm"]),
+        "hex_s_mm": float(cat["hex_s_mm"]),
+        "hex_t_min_mm": hex_t,
+        "tap_drill_mm": float(cat["tap_drill_mm"]),
+        "r_in_mm": round(u_in, 4),
+        "r_out_mm": u_out,
+        "recess_mm": recess_mm,
+        "protrudes_past_od": protrudes,
+        "resolution_um_per_deg": round(pitch * 1000.0 / 360.0, 3),
+        "r_base_male": r_base_m,
+        "r_peak_male": r_peak_m,
+        "r_base_female": r_base_f,
+        "r_peak_female": r_peak_f,
+        "u_th_start": u_th_start,
+        "u_th_end": u_th_end,
+        "screw_poly_ur": [[round(u, 4), round(r, 4)] for u, r in screw_poly_ur],
+        "hole_cut_poly_ur": [[round(u, 4), round(r, 4)] for u, r in hole_cut_poly_ur],
+        "analytic_screw_vol_mm3": round(screw_vol_mm3, 4),
+        "analytic_hole_vol_mm3": round(hole_vol_mm3, 4),
+    }
+
+
 def _lookup_glass_index(
     glass_name: str,
     wavelength_um: float = 0.58756,
@@ -284,6 +724,8 @@ def _parse_zmx_raw_tables(text: str) -> Dict[str, Any]:
     yfln: List[float] = []
     wavs: Dict[int, float] = {}
     ftyp_mode: int = 0
+    num_fields: Optional[int] = None
+    num_waves: Optional[int] = None
     surfs: List[Dict[str, Any]] = []
     cur: Optional[Dict[str, Any]] = None
 
@@ -297,6 +739,14 @@ def _parse_zmx_raw_tables(text: str) -> Dict[str, Any]:
             parts = s.split()
             if len(parts) >= 2:
                 ftyp_mode = int(float(parts[1]))
+            if len(parts) >= 4:
+                nf = int(float(parts[3]))
+                if nf > 0:
+                    num_fields = nf
+            if len(parts) >= 5:
+                nw = int(float(parts[4]))
+                if nw > 0:
+                    num_waves = nw
         elif s.startswith("XFLN "):
             xfln = [float(x) for x in s.split()[1:]]
         elif s.startswith("YFLN "):
@@ -354,6 +804,12 @@ def _parse_zmx_raw_tables(text: str) -> Dict[str, Any]:
     if cur is not None:
         surfs.append(cur)
 
+    if num_fields is not None:
+        xfln = xfln[:num_fields]
+        yfln = yfln[:num_fields]
+    if num_waves is not None:
+        wavs = {k: v for k, v in wavs.items() if k <= num_waves}
+
     return {
         "epd": epd,
         "ftyp_mode": ftyp_mode,
@@ -405,21 +861,37 @@ def trace_sequential_ray_envelope(
     wavelengths_um: Optional[List[float]] = None,
     n_pupil_ring: int = 16,
     n_meridional: int = 25,
+    first_surface: Optional[int] = None,
+    last_surface: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Trace exact 3D skew & meridional rays through sequential surfaces to determine:
       - `surface_max_ray_r`: exact peak radial footprint on each surface index;
-      - `z_lut`, `r_lut`: dense air-space 3D ray envelope radius r_ray(z);
+      - `z_lut`, `r_lut`: dense air-space 3D ray envelope radius r_ray(z) (with z=0 at the first
+        refractive glass surface within `[first_surface, last_surface]`);
       - `sample_rays`: representative meridional marginal/chief ray trajectories for 2D/3D overlay.
+    Excludes trailing dummy / PARAXIAL surfaces after the last refractive glass exit surface.
     """
     if len(surfs) < 4:
         return {"source": "none", "surface_max_ray_r": {}, "z_lut": [], "r_lut": [], "sample_rays": []}
 
-    first_glass_idx = next(
+    lo_surf = max(1, int(first_surface)) if first_surface is not None else 1
+    hi_surf = min(len(surfs) - 2, int(last_surface)) if last_surface is not None else (len(surfs) - 2)
+
+    global_first_glass = next(
         (i for i, sf in enumerate(surfs[1:-1], start=1) if sf.get("glass") and str(sf["glass"]).upper() != "MIRROR"),
         1,
     )
-    last_surf_before_img = len(surfs) - 2
+    first_glass_idx = next(
+        (i for i in range(lo_surf, hi_surf + 1) if surfs[i].get("glass") and str(surfs[i]["glass"]).upper() != "MIRROR"),
+        lo_surf,
+    )
+    last_surf_before_img = max(
+        (i + 1 for i in range(first_glass_idx, min(hi_surf + 1, len(surfs) - 1))
+         if surfs[i].get("glass") and str(surfs[i]["glass"]).upper() != "MIRROR"),
+        default=hi_surf,
+    )
+    last_surf_before_img = min(last_surf_before_img, len(surfs) - 2)
     stop_idx = next((i for i, sf in enumerate(surfs) if sf.get("is_stop")), 1)
 
     # Check if system has valid finite-radius/collimated ray-trace parameters
@@ -430,17 +902,19 @@ def trace_sequential_ray_envelope(
             eff_epd = 2.0 * stop_sd
     has_nonstandard = any(
         str(sf.get("type", "STANDARD")).upper() != "STANDARD" or abs(float(sf.get("conic", 0.0))) > 1e-6
-        for sf in surfs[first_glass_idx : last_surf_before_img + 1]
+        for sf in surfs[global_first_glass : last_surf_before_img + 1]
     )
 
-    # Vertex z coordinates with z=0 at first_glass_idx
-    zv: Dict[int, float] = {first_glass_idx: 0.0}
+    # Vertex z coordinates relative to global_first_glass, then shift so zv[first_glass_idx] == 0.0
+    zv_abs: Dict[int, float] = {}
     cur_z = 0.0
-    for i in range(first_glass_idx, len(surfs) - 1):
-        zv[i] = cur_z
+    for i in range(global_first_glass, len(surfs) - 1):
+        zv_abs[i] = cur_z
         t_val = float(surfs[i]["thick"])
         cur_z += t_val if math.isfinite(t_val) and abs(t_val) < 1e9 else 0.0
-    zv[len(surfs) - 1] = cur_z
+    zv_abs[len(surfs) - 1] = cur_z
+    z_shift = zv_abs.get(first_glass_idx, 0.0)
+    zv: Dict[int, float] = {k: v - z_shift for k, v in zv_abs.items()}
 
     if eff_epd is None or eff_epd <= 0 or has_nonstandard:
         return _synthesize_diam_ray_envelope(surfs, zv, first_glass_idx, last_surf_before_img)
@@ -458,13 +932,17 @@ def trace_sequential_ray_envelope(
     py_norm = np.concatenate([py_mer, py_ring])
     r_pup = 0.5 * float(eff_epd)
 
-    z_ep, _ = _find_entrance_pupil_z(surfs, first_glass_idx, stop_idx)
+    z_ep, _ = _find_entrance_pupil_z(surfs, global_first_glass, stop_idx)
     surf_max_r: Dict[int, float] = {i: 0.0 for i in range(first_glass_idx, last_surf_before_img + 1)}
 
     air_z1, air_x1, air_y1, air_z2, air_x2, air_y2 = [], [], [], [], [], []
     sample_rays: List[Dict[str, Any]] = []
 
-    pre_span = min(max(abs(z_ep), 5.0), 12.0)
+    if first_glass_idx > global_first_glass:
+        prev_air_t = float(surfs[first_glass_idx - 1]["thick"])
+        pre_span = min(prev_air_t if (math.isfinite(prev_air_t) and prev_air_t > 0.5) else 8.0, 12.0)
+    else:
+        pre_span = min(max(abs(z_ep), 5.0), 12.0)
     z_pre = -pre_span
     last_air_t = float(surfs[last_surf_before_img]["thick"])
     post_span = min(last_air_t if (math.isfinite(last_air_t) and last_air_t > 0.5) else 5.0, 10.0)
@@ -480,7 +958,7 @@ def trace_sequential_ray_envelope(
         for wi, lam in enumerate(waves):
             x = px_norm * r_pup
             y = py_norm * r_pup
-            # Propagate from entrance pupil z_ep to first_glass vertex z=0
+            # Propagate from entrance pupil z_ep to global_first_glass vertex
             dt0 = (0.0 - z_ep) / n0
             x = x + dt0 * l0
             y = y + dt0 * m0
@@ -491,8 +969,9 @@ def trace_sequential_ray_envelope(
             n_prev = 1.0
 
             pts_x, pts_y, pts_z = [], [], []
+            L_hist, M_hist, N_hist = [], [], []
             valid_all = np.ones_like(x, dtype=bool)
-            for idx in range(first_glass_idx, last_surf_before_img + 1):
+            for idx in range(global_first_glass, last_surf_before_img + 1):
                 sf = surfs[idx]
                 c = float(sf["curv"])
                 if abs(c) < 1e-12:
@@ -507,12 +986,16 @@ def trace_sequential_ray_envelope(
                 x = x + s * L
                 y = y + s * M
                 z = z + s * N
-                r_hit = np.hypot(x, y)
-                if np.any(valid_all):
-                    surf_max_r[idx] = max(surf_max_r[idx], float(np.max(r_hit[valid_all])))
-                pts_x.append(x.copy())
-                pts_y.append(y.copy())
-                pts_z.append(zv[idx] + z.copy())
+                if idx >= first_glass_idx:
+                    r_hit = np.hypot(x, y)
+                    if np.any(valid_all):
+                        surf_max_r[idx] = max(surf_max_r[idx], float(np.max(r_hit[valid_all])))
+                    pts_x.append(x.copy())
+                    pts_y.append(y.copy())
+                    pts_z.append(zv[idx] + z.copy())
+                    L_hist.append(L.copy())
+                    M_hist.append(M.copy())
+                    N_hist.append(N.copy())
 
                 # Refract
                 nx, ny, nz = -c * x, -c * y, 1.0 - c * z
@@ -543,13 +1026,14 @@ def trace_sequential_ray_envelope(
                     t_step = 0.0
                 z = z - t_step
 
-            if not np.any(valid_all):
+            if not np.any(valid_all) or not pts_z:
                 continue
 
-            # Pre-first-glass air rays
-            dt_pre = (z_pre - pts_z[0]) / n0
-            x_pre = pts_x[0] + dt_pre * l0
-            y_pre = pts_y[0] + dt_pre * m0
+            # Pre-first-glass air rays (along incoming ray direction at first_glass_idx)
+            L_in, M_in, N_in = L_hist[0], M_hist[0], N_hist[0]
+            dt_pre = (z_pre - pts_z[0]) / N_in
+            x_pre = pts_x[0] + dt_pre * L_in
+            y_pre = pts_y[0] + dt_pre * M_in
             vm = valid_all
             air_z1.append(np.full(int(np.sum(vm)), z_pre))
             air_x1.append(x_pre[vm])
@@ -952,19 +1436,31 @@ def build_optomech_assembly_profiles(
     check_grid_res_mm: float = 0.025,
     ray_envelope: Optional[Dict[str, Any]] = None,
     min_ray_clearance_mm: float = 0.15,
+    rear_retainer_mode: str = "auto",
 ) -> Dict[str, Any]:
     """
-    Build all 2*N + 2 calibrated closed meridional profiles from a sequential element specification:
+    Build calibrated closed meridional profiles from a sequential element specification:
       - N Lenses with analytic spherical spec + strictly concave-only flat lands
       - N-1 Uniform or stepped full-wall matte-black spacers with convex tangent-conical seats and
         ray-envelope-clearing inner bores
-      - 2 Front/Rear ISO-threaded retaining rings (the ONLY threaded interfaces) with convex tangent-conical
-        or concave flat-land seats
+      - Front ISO-threaded retaining ring (RR1), plus rear retention selected via `rear_retainer_mode`:
+          * "auto" (default): uses an integral machined rear barrel datum shoulder + DIN 509 corner
+            relief undercut when element ODs are monotonically non-increasing front-to-rear (2*N + 1 bodies),
+            falling back to a rear threaded retaining ring (RR2, 2*N + 2 bodies) for bi-directional stacks;
+          * "integral_shoulder": enforces single-setup integral rear datum shoulder (requires monotonic ODs);
+          * "threaded_retainer": forces dual front/rear threaded retaining rings (RR1 + RR2).
       - 1 Monolithic stepped barrel with smooth h6 exterior (zero external threads) and tolerance-safe steps
     Performs thermal radial clearance audit, 3D ray-bundle clearance audit, and 2D fine-grid interference verification.
     """
     if not elements_spec:
         raise ValueError("elements_spec must contain at least one optical element.")
+
+    mode_norm = str(rear_retainer_mode or "auto").strip().lower()
+    if mode_norm not in ("auto", "integral_shoulder", "integral_front_shoulder", "threaded_retainer"):
+        raise ValueError(
+            f"Unsupported rear_retainer_mode: {rear_retainer_mode!r}. "
+            "Choose from 'auto', 'integral_shoulder', 'integral_front_shoulder', or 'threaded_retainer'."
+        )
 
     comp_list: List[Dict[str, Any]] = []
     norm_elems: List[Dict[str, Any]] = []
@@ -987,8 +1483,8 @@ def build_optomech_assembly_profiles(
         glass = str(raw_e.get("glass", f"GLASS{idx_e + 1}")).strip() or f"GLASS{idx_e + 1}"
         name = str(raw_e.get("name") or f"L{idx_e + 1:02d}_{glass}")
 
-        cap1_eff = float(cap1) if (cap1 is not None and c1 < -1e-9 and float(cap1) < r_od - 0.02) else None
-        cap2_eff = float(cap2) if (cap2 is not None and c2 > 1e-9 and float(cap2) < r_od - 0.02) else None
+        cap1_eff = _resolve_concave_flat_land(c1, "front", r_ca1, float(cap1), r_od, require_stepped_sd=False) if cap1 is not None else None
+        cap2_eff = _resolve_concave_flat_land(c2, "rear", r_ca2, float(cap2), r_od, require_stepped_sd=False) if cap2 is not None else None
         r1_cap = min(cap1_eff, r_od) if cap1_eff is not None else r_od
         r2_cap = min(cap2_eff, r_od) if cap2_eff is not None else r_od
 
@@ -1024,6 +1520,7 @@ def build_optomech_assembly_profiles(
             "r_ray2": r_ray2,
             "cap2": cap2_eff,
             "r_od": r_od,
+            "cemented_after": bool(raw_e.get("cemented_after", False)),
             "thermal_clearance": thermal,
         }
         norm_elems.append(e_norm)
@@ -1053,69 +1550,118 @@ def build_optomech_assembly_profiles(
         target_clr = max(0.35, float(min_ray_clearance_mm) + 0.10)
         if cap is not None:
             r_s = max(r_ca + 0.08, r_ray + target_clr, cap + 0.05)
+            return min(r_od - 0.35, max(0.5, r_s))
+        r_ca_opt = r_ca if r_ca < r_od - 0.40 else min(r_od - 0.85, r_ray + 0.70)
+        r_s = max(r_ca_opt + 0.05, r_ray + target_clr, r_od - 1.20)
+        r_ceil = (r_od - 0.65) if (r_od - r_ray) >= 1.20 else (r_od - 0.35)
+        return min(r_ceil, max(0.5, r_s))
+
+    is_monotonic_front_dropin = all(
+        norm_elems[k]["r_od"] >= norm_elems[k + 1]["r_od"] - 1e-4 for k in range(len(norm_elems) - 1)
+    )
+    is_monotonic_rear_dropin = (
+        all(norm_elems[k]["r_od"] <= norm_elems[k + 1]["r_od"] + 1e-4 for k in range(len(norm_elems) - 1))
+        and (norm_elems[-1]["r_od"] > norm_elems[0]["r_od"] + 1e-4)
+    )
+    if mode_norm == "auto":
+        if is_monotonic_front_dropin:
+            effective_rear_mode = "integral_shoulder"
+        elif is_monotonic_rear_dropin:
+            effective_rear_mode = "integral_front_shoulder"
         else:
-            r_s = max(r_ca + 0.08, r_ray + target_clr, r_od - 0.85)
-        return min(r_od - 0.35, max(0.5, r_s))
+            effective_rear_mode = "threaded_retainer"
+    elif mode_norm == "integral_shoulder":
+        if not is_monotonic_front_dropin:
+            raise ValueError(
+                "integral_shoulder requires monotonically non-increasing element ODs from front to rear "
+                "for front drop-in assembly; use 'threaded_retainer' or 'auto'."
+            )
+        effective_rear_mode = "integral_shoulder"
+    elif mode_norm == "integral_front_shoulder":
+        if not all(norm_elems[k]["r_od"] <= norm_elems[k + 1]["r_od"] + 1e-4 for k in range(len(norm_elems) - 1)):
+            raise ValueError(
+                "integral_front_shoulder requires monotonically non-decreasing element ODs from front to rear "
+                "for rear drop-in assembly; use 'threaded_retainer' or 'auto'."
+            )
+        effective_rear_mode = "integral_front_shoulder"
+    else:
+        effective_rear_mode = "threaded_retainer"
 
-    # 2. Front Retaining Ring (RR1)
-    e_first = norm_elems[0]
-    r_rr1_in = _seat_radius(e_first["r_ca1"], e_first["r_ray1"], e_first["cap1"], e_first["r_od"])
-    seat_rr1 = _seat_profile_points(
-        e_first["zv1"], e_first["c1"], e_first["cap1"], r_rr1_in, e_first["r_od"], side="front"
-    )
-    z_rr1_seat_in = seat_rr1["z_in"]
-    z_rr1_seat_od = seat_rr1["z_od"]
-    z_rr1_ref = min(z_rr1_seat_in, z_rr1_seat_od)
+    has_front_rr = effective_rear_mode in ("integral_shoulder", "threaded_retainer")
+    has_rear_rr = effective_rear_mode in ("integral_front_shoulder", "threaded_retainer")
     pitch = float(retaining_ring_pitch_mm)
-    n_p_front = 4
     tooth_h = round(0.56 * pitch, 4)
-    z_th1_start = round(z_rr1_ref - n_p_front * pitch - 0.15, 4)
-    z_th1_end = round(z_th1_start + n_p_front * pitch, 4)
-    z_rr1_front = round(min(z_rr1_ref - 2.5, z_th1_start - 0.30), 4)
-    r_rr1_root = round(e_first["r_od"] + 0.20, 4)
-    r_rr1_peak = round(r_rr1_root + tooth_h, 4)
-    r_b1_root = round(r_rr1_root + 0.025, 4)
-    r_b1_peak = round(r_rr1_peak + 0.025, 4)
+    e_first = norm_elems[0]
+    e_last = norm_elems[-1]
 
-    r_rr1_front_in = max(
-        r_rr1_in,
-        float(eval_ray_envelope_r(z_rr1_front, eff_ray_env)[0]) + float(min_ray_clearance_mm),
-    )
-    r_rr1_front_in = min(r_rr1_front_in, r_rr1_root - 0.40)
+    # 2. Front Retaining Ring (RR1, omitted for rear drop-in integral_front_shoulder)
+    m_front_nom = 0
+    z_rr1_front = e_first["zv1"]
+    z_th1_start = z_th1_end = z_rr1_seat_od = e_first["zv1"]
+    r_b1_root = r_b1_peak = r_b1_wall = e_first["r_od"]
+    front_thread_undercut_info: Optional[Dict[str, Any]] = None
+    if has_front_rr:
+        r_rr1_in = _seat_radius(e_first["r_ca1"], e_first["r_ray1"], e_first["cap1"], e_first["r_od"])
+        seat_rr1 = _seat_profile_points(
+            e_first["zv1"], e_first["c1"], e_first["cap1"], r_rr1_in, e_first["r_od"], side="front"
+        )
+        z_rr1_seat_in = seat_rr1["z_in"]
+        z_rr1_seat_od = seat_rr1["z_od"]
+        z_rr1_ref = min(z_rr1_seat_in, z_rr1_seat_od)
+        n_p_front = 4
+        uc_w1 = round(max(1.30, 2.6 * pitch), 4)
+        z_th1_end = round(z_rr1_ref - uc_w1, 4)
+        z_th1_start = round(z_th1_end - n_p_front * pitch, 4)
+        z_rr1_front = round(min(z_rr1_ref - 2.5, z_th1_start - 0.30), 4)
+        r_rr1_root = round(e_first["r_od"] + 0.20, 4)
+        r_rr1_peak = round(r_rr1_root + tooth_h, 4)
+        r_b1_root = round(r_rr1_root + 0.025, 4)
+        r_b1_peak = round(r_rr1_peak + 0.025, 4)
+        r_b1_wall = round(r_b1_peak + 0.005, 4)
 
-    rr1_pts: List[Tuple[float, float]] = [
-        (z_rr1_front, r_rr1_front_in),
-        (z_rr1_seat_in, r_rr1_in),
-        (z_rr1_seat_od, e_first["r_od"]),
-        (z_th1_end, e_first["r_od"]),
-        (z_th1_end, r_rr1_root),
-    ]
-    append_iso_thread_teeth(
-        rr1_pts, z_start=z_th1_start, n_pitches=n_p_front, pitch=pitch,
-        r_base=r_rr1_root, r_peak=r_rr1_peak, mode="male", reverse_z=True,
-    )
-    rr1_pts.extend([(z_th1_start, r_rr1_root), (z_rr1_front, r_rr1_root)])
-    rr1_poly = ensure_ccw(rr1_pts)
-    m_front_nom = round(2.0 * r_b1_peak)
-    comp_list.append({
-        "name": f"RR1_M{m_front_nom}x{str(pitch).replace('.', 'p')}",
-        "category": "retainer",
-        "role": f"Front Threaded Retaining Ring M{m_front_nom}x{pitch:g} ({n_p_front}x 60 deg ISO Teeth, {seat_rr1['seat_type']})",
-        "poly_zr": rr1_poly,
-        "seat_type": seat_rr1["seat_type"],
-        "color_rgba": RETAINER_RGBA,
-        "analytic_vol_mm3": round(pappus_revolution_volume_mm3(rr1_poly), 4),
-        "z_min_mm": round(min(p[0] for p in rr1_poly), 4),
-        "z_max_mm": round(max(p[0] for p in rr1_poly), 4),
-        "r_min_mm": round(min(p[1] for p in rr1_poly), 4),
-        "r_max_mm": round(max(p[1] for p in rr1_poly), 4),
-    })
+        r_rr1_front_in = max(
+            r_rr1_in,
+            float(eval_ray_envelope_r(z_rr1_front, eff_ray_env)[0]) + float(min_ray_clearance_mm),
+        )
+        r_rr1_front_in = min(r_rr1_front_in, r_rr1_root - 0.40)
 
-    # 3. Inter-Element Spacers (SP1..SP_{N-1})
+        rr1_pts: List[Tuple[float, float]] = [
+            (z_rr1_front, r_rr1_front_in),
+            (z_rr1_seat_in, r_rr1_in),
+            (z_rr1_seat_od, e_first["r_od"]),
+            (z_th1_end, e_first["r_od"]),
+            (z_th1_end, r_rr1_root),
+        ]
+        append_iso_thread_teeth(
+            rr1_pts, z_start=z_th1_start, n_pitches=n_p_front, pitch=pitch,
+            r_base=r_rr1_root, r_peak=r_rr1_peak, mode="male", reverse_z=True,
+        )
+        rr1_pts.extend([(z_th1_start, r_rr1_root), (z_rr1_front, r_rr1_root)])
+        rr1_poly = ensure_ccw(rr1_pts)
+        m_front_nom = round(2.0 * r_b1_peak)
+        comp_list.append({
+            "name": f"RR1_M{m_front_nom}x{str(pitch).replace('.', 'p')}",
+            "category": "retainer",
+            "role": f"Front Threaded Retaining Ring M{m_front_nom}x{pitch:g} ({n_p_front}x 60 deg ISO Teeth, {seat_rr1['seat_type']})",
+            "poly_zr": rr1_poly,
+            "seat_type": seat_rr1["seat_type"],
+            "color_rgba": RETAINER_RGBA,
+            "analytic_vol_mm3": round(pappus_revolution_volume_mm3(rr1_poly), 4),
+            "z_min_mm": round(min(p[0] for p in rr1_poly), 4),
+            "z_max_mm": round(max(p[0] for p in rr1_poly), 4),
+            "r_min_mm": round(min(p[1] for p in rr1_poly), 4),
+            "r_max_mm": round(max(p[1] for p in rr1_poly), 4),
+        })
+
+    # 3. Inter-Element Spacers (SP1..SP_{N-1}, skipping cemented interfaces)
     spacer_steps: List[Dict[str, Any]] = []
+    spacer_counter = 0
     for k in range(len(norm_elems) - 1):
         e1 = norm_elems[k]
         e2 = norm_elems[k + 1]
+        if e1.get("cemented_after") or (abs(e2["zv1"] - e1["zv2"]) <= 1e-5 and abs(e2["c1"] - e1["c2"]) <= 1e-6):
+            continue
+        spacer_counter += 1
         r_in_f = _seat_radius(e1["r_ca2"], e1["r_ray2"], e1["cap2"], e1["r_od"])
         r_in_r = _seat_radius(e2["r_ca1"], e2["r_ray1"], e2["cap1"], e2["r_od"])
         seat_f = _seat_profile_points(e1["zv2"], e1["c2"], e1["cap2"], r_in_f, e1["r_od"], side="rear")
@@ -1126,7 +1672,7 @@ def build_optomech_assembly_profiles(
             ray_envelope=eff_ray_env,
             min_ray_clearance_mm=float(min_ray_clearance_mm),
         )
-        sp_col = SPACER_PALETTE_RGBA[k % len(SPACER_PALETTE_RGBA)]
+        sp_col = SPACER_PALETTE_RGBA[(spacer_counter - 1) % len(SPACER_PALETTE_RGBA)]
         spacer_steps.append({
             "z_f": seat_f["z_od"],
             "z_r": seat_r["z_od"],
@@ -1137,9 +1683,9 @@ def build_optomech_assembly_profiles(
             "seat_rear_type": seat_r["seat_type"],
         })
         comp_list.append({
-            "name": f"SP{k + 1}_Spacer_L{k + 1}L{k + 2}",
+            "name": f"SP{spacer_counter}_Spacer_L{k + 1}L{k + 2}",
             "category": "spacer",
-            "role": f"Matte-Black Full-Wall Spacer SP{k + 1} (OD {2*e1['r_od']:.1f}->{2*e2['r_od']:.1f} mm)",
+            "role": f"Matte-Black Full-Wall Spacer SP{spacer_counter} (OD {2*e1['r_od']:.1f}->{2*e2['r_od']:.1f} mm)",
             "poly_zr": sp_poly,
             "color_rgba": sp_col,
             "analytic_vol_mm3": round(pappus_revolution_volume_mm3(sp_poly), 4),
@@ -1149,92 +1695,172 @@ def build_optomech_assembly_profiles(
             "r_max_mm": round(max(p[1] for p in sp_poly), 4),
         })
 
-    # 4. Rear Retaining Ring (RR2)
-    e_last = norm_elems[-1]
-    r_rr2_in = _seat_radius(e_last["r_ca2"], e_last["r_ray2"], e_last["cap2"], e_last["r_od"])
-    seat_rr2 = _seat_profile_points(
-        e_last["zv2"], e_last["c2"], e_last["cap2"], r_rr2_in, e_last["r_od"], side="rear"
-    )
-    z_rr2_seat_in = seat_rr2["z_in"]
-    z_rr2_seat_od = seat_rr2["z_od"]
-    z_rr2_ref = max(z_rr2_seat_in, z_rr2_seat_od)
-    n_p_rear = 3
-    z_th2_start = round(z_rr2_ref + 0.24, 4)
-    z_th2_end = round(z_th2_start + n_p_rear * pitch, 4)
-    z_rr2_rear = round(max(z_rr2_ref + 2.0, z_th2_end + 0.25), 4)
-    r_rr2_root = round(e_last["r_od"] + 0.20, 4)
-    r_rr2_peak = round(r_rr2_root + tooth_h, 4)
-    r_b2_root = round(r_rr2_root + 0.025, 4)
-    r_b2_peak = round(r_rr2_peak + 0.025, 4)
+    rear_datum_shoulder_info: Optional[Dict[str, Any]] = None
+    front_datum_shoulder_info: Optional[Dict[str, Any]] = None
+    rear_thread_undercut_info: Optional[Dict[str, Any]] = None
 
-    r_rr2_rear_in = max(
-        r_rr2_in,
-        float(eval_ray_envelope_r(z_rr2_rear, eff_ray_env)[0]) + float(min_ray_clearance_mm),
-    )
-    r_rr2_rear_in = min(r_rr2_rear_in, r_rr2_root - 0.40)
+    # 4. Rear Retention (Threaded RR2 for bi-directional/rear-drop-in stacks OR Integral Barrel Datum Shoulder)
+    m_rear_nom = 0
+    z_rr2_rear = e_last["zv2"]
+    z_th2_start = z_th2_end = z_rr2_seat_od = e_last["zv2"]
+    r_b2_root = r_b2_peak = r_b2_wall = e_last["r_od"]
+    if has_rear_rr:
+        r_rr2_in = _seat_radius(e_last["r_ca2"], e_last["r_ray2"], e_last["cap2"], e_last["r_od"])
+        seat_rr2 = _seat_profile_points(
+            e_last["zv2"], e_last["c2"], e_last["cap2"], r_rr2_in, e_last["r_od"], side="rear"
+        )
+        z_rr2_seat_in = seat_rr2["z_in"]
+        z_rr2_seat_od = seat_rr2["z_od"]
+        z_rr2_ref = max(z_rr2_seat_in, z_rr2_seat_od)
+        n_p_rear = 3
+        uc_w2 = round(max(1.30, 2.6 * pitch), 4)
+        z_th2_start = round(z_rr2_ref + uc_w2, 4)
+        z_th2_end = round(z_th2_start + n_p_rear * pitch, 4)
+        z_rr2_rear = round(max(z_rr2_ref + 2.0, z_th2_end + 0.25), 4)
+        r_rr2_root = round(e_last["r_od"] + 0.20, 4)
+        r_rr2_peak = round(r_rr2_root + tooth_h, 4)
+        r_b2_root = round(r_rr2_root + 0.025, 4)
+        r_b2_peak = round(r_rr2_peak + 0.025, 4)
+        r_b2_wall = round(r_b2_peak + 0.005, 4)
 
-    rr2_pts: List[Tuple[float, float]] = [
-        (z_rr2_seat_in, r_rr2_in),
-        (z_rr2_rear, r_rr2_rear_in),
-        (z_rr2_rear, r_rr2_root),
-        (z_th2_end, r_rr2_root),
-    ]
-    append_iso_thread_teeth(
-        rr2_pts, z_start=z_th2_start, n_pitches=n_p_rear, pitch=pitch,
-        r_base=r_rr2_root, r_peak=r_rr2_peak, mode="male", reverse_z=True,
-    )
-    rr2_pts.extend([
-        (z_th2_start, r_rr2_root),
-        (z_th2_start, e_last["r_od"]),
-        (z_rr2_seat_od, e_last["r_od"]),
-    ])
-    rr2_poly = ensure_ccw(rr2_pts)
-    m_rear_nom = round(2.0 * r_b2_peak)
-    comp_list.append({
-        "name": f"RR2_M{m_rear_nom}x{str(pitch).replace('.', 'p')}",
-        "category": "retainer",
-        "role": f"Rear Threaded Retaining Ring M{m_rear_nom}x{pitch:g} ({n_p_rear}x 60 deg ISO Teeth, {seat_rr2['seat_type']})",
-        "poly_zr": rr2_poly,
-        "seat_type": seat_rr2["seat_type"],
-        "color_rgba": RETAINER_RGBA,
-        "analytic_vol_mm3": round(pappus_revolution_volume_mm3(rr2_poly), 4),
-        "z_min_mm": round(min(p[0] for p in rr2_poly), 4),
-        "z_max_mm": round(max(p[0] for p in rr2_poly), 4),
-        "r_min_mm": round(min(p[1] for p in rr2_poly), 4),
-        "r_max_mm": round(max(p[1] for p in rr2_poly), 4),
-    })
+        r_rr2_rear_in = max(
+            r_rr2_in,
+            float(eval_ray_envelope_r(z_rr2_rear, eff_ray_env)[0]) + float(min_ray_clearance_mm),
+        )
+        r_rr2_rear_in = min(r_rr2_rear_in, r_rr2_root - 0.40)
 
-    # 5. Monolithic Stepped Barrel Housing (smooth h6 external clamping cylinder; ONLY internal retainer threads)
-    z_b_front = round(min(-2.0, z_rr1_front - 3.0), 4)
-    z_b_rear = round(z_rr2_rear + 1.10, 4)
-    r_b1_wall = round(r_b1_peak + 0.005, 4)
-    r_b2_wall = round(r_b2_peak + 0.005, 4)
-    r_barrel_outer = round(
-        max(max(e["r_od"] for e in norm_elems) + float(barrel_wall_mm), r_b1_wall + 1.5, r_b2_wall + 1.5),
-        3,
-    )
-    chamfer = min(0.5, 0.25 * (r_barrel_outer - r_b1_wall))
+        rr2_pts: List[Tuple[float, float]] = [
+            (z_rr2_seat_in, r_rr2_in),
+            (z_rr2_rear, r_rr2_rear_in),
+            (z_rr2_rear, r_rr2_root),
+            (z_th2_end, r_rr2_root),
+        ]
+        append_iso_thread_teeth(
+            rr2_pts, z_start=z_th2_start, n_pitches=n_p_rear, pitch=pitch,
+            r_base=r_rr2_root, r_peak=r_rr2_peak, mode="male", reverse_z=True,
+        )
+        rr2_pts.extend([
+            (z_th2_start, r_rr2_root),
+            (z_th2_start, e_last["r_od"]),
+            (z_rr2_seat_od, e_last["r_od"]),
+        ])
+        rr2_poly = ensure_ccw(rr2_pts)
+        m_rear_nom = round(2.0 * r_b2_peak)
+        comp_list.append({
+            "name": f"RR2_M{m_rear_nom}x{str(pitch).replace('.', 'p')}",
+            "category": "retainer",
+            "role": f"Rear Threaded Retaining Ring M{m_rear_nom}x{pitch:g} ({n_p_rear}x 60 deg ISO Teeth, {seat_rr2['seat_type']})",
+            "poly_zr": rr2_poly,
+            "seat_type": seat_rr2["seat_type"],
+            "color_rgba": RETAINER_RGBA,
+            "analytic_vol_mm3": round(pappus_revolution_volume_mm3(rr2_poly), 4),
+            "z_min_mm": round(min(p[0] for p in rr2_poly), 4),
+            "z_max_mm": round(max(p[0] for p in rr2_poly), 4),
+            "r_min_mm": round(min(p[1] for p in rr2_poly), 4),
+            "r_max_mm": round(max(p[1] for p in rr2_poly), 4),
+        })
 
-    barrel_pts: List[Tuple[float, float]] = [
-        (z_b_front, r_b1_wall),
-        (z_th1_start, r_b1_wall),
-    ]
-    append_iso_thread_teeth(
-        barrel_pts, z_start=z_th1_start, n_pitches=n_p_front, pitch=pitch,
-        r_base=r_b1_root, r_peak=r_b1_peak, mode="female", reverse_z=False,
-    )
+    # 5. Monolithic Stepped Barrel Housing (smooth h6 external clamping cylinder; ONLY retaining ring thread(s))
     r_bore_0 = round(e_first["r_od"] + float(bore_radial_clearance_mm), 4)
-    z_step_1 = round(max(z_th1_end + max(0.23, 0.46 * pitch), z_rr1_seat_od + 0.04), 4)
-    barrel_pts.extend([
-        (round(z_th1_end + 0.04 * pitch, 4), r_b1_wall),
-        (z_step_1, r_b1_wall),
-        (z_step_1, r_bore_0),
-    ])
+    if has_front_rr:
+        z_b_front = round(min(-2.0, z_rr1_front - 3.0), 4)
+        barrel_pts: List[Tuple[float, float]] = [
+            (z_b_front, r_b1_wall),
+            (z_th1_start, r_b1_wall),
+        ]
+        append_iso_thread_teeth(
+            barrel_pts, z_start=z_th1_start, n_pitches=n_p_front, pitch=pitch,
+            r_base=r_b1_root, r_peak=r_b1_peak, mode="female", reverse_z=False,
+        )
+        r_th1_uc = round(r_b1_wall + 0.15, 4)
+        z_uc1_s = round(z_th1_end + 0.04 * pitch, 4)
+        z_step_1 = round(max(z_th1_end + uc_w1, z_rr1_seat_od + 0.04), 4)
+        barrel_pts.extend([
+            (z_uc1_s, r_b1_wall),
+            (z_uc1_s, r_th1_uc),
+            (z_step_1, r_th1_uc),
+            (z_step_1, r_bore_0),
+        ])
+        r_front_req = r_th1_uc + 1.5
+        front_thread_undercut_info = {
+            "standard": "GB/T 3",
+            "width_mm": round(z_step_1 - z_uc1_s, 3),
+            "od_mm": round(2.0 * r_th1_uc, 3),
+        }
+    else:
+        r_front_id = _seat_radius(e_first["r_ca1"], e_first["r_ray1"], e_first["cap1"], e_first["r_od"])
+        r_seat_top_f = round(min(e_first["r_od"] - 0.05, max(r_front_id + 0.20, e_first["r_od"] - 0.35)), 4)
+        if e_first["c1"] > 1e-9:
+            seat_sh_f = _seat_profile_points(
+                e_first["zv1"], e_first["c1"], None, r_front_id, r_seat_top_f, side="front", tangent_offset_mm=0.004
+            )
+            z_seat_in_f = float(seat_sh_f["z_in"])
+            z_seat_top_f = float(seat_sh_f["z_od"])
+            front_sh_seat_type = "integral_shoulder_tangent_cone"
+        elif e_first["cap1"] is not None or abs(e_first["c1"]) <= 1e-9:
+            z_flat_f = eval_surf_z(e_first["zv1"], e_first["c1"], r_seat_top_f, e_first["cap1"]) - 0.004
+            z_seat_in_f = z_flat_f
+            z_seat_top_f = z_flat_f
+            front_sh_seat_type = "integral_shoulder_flat_land" if e_first["cap1"] is not None else "integral_shoulder_plano"
+        else:
+            z_seat_in_f = eval_surf_z(e_first["zv1"], e_first["c1"], r_front_id, None) - 0.004
+            z_seat_top_f = eval_surf_z(e_first["zv1"], e_first["c1"], r_seat_top_f, None) - 0.004
+            front_sh_seat_type = "integral_shoulder_matched_cone"
+
+        z_rim_min_f = min(
+            eval_surf_z(e_first["zv1"], e_first["c1"], e_first["r_od"], e_first["cap1"]),
+            eval_surf_z(e_first["zv1"], e_first["c1"], r_seat_top_f, e_first["cap1"]),
+        )
+        r_uc_outer_f = round(r_bore_0 + 0.20, 4)
+        if front_sh_seat_type == "integral_shoulder_tangent_cone":
+            z_uc_front_f = round(z_seat_top_f, 5)
+            z_uc_back_f = round(max(z_seat_top_f, z_rim_min_f) + 0.55, 4)
+            z_land_start_f = round(z_seat_in_f - 0.35, 4)
+            z_b_front = round(z_seat_in_f - 1.75, 4)
+            uc_form_f = "DIN_509_Form_E_radial"
+        else:
+            z_uc_front_f = round(min(z_seat_top_f, z_rim_min_f) - 0.18, 4)
+            z_uc_back_f = round(max(z_seat_top_f, z_rim_min_f) + 0.45, 4)
+            z_land_start_f = round(z_uc_front_f - 0.22, 4)
+            z_b_front = round(min(z_uc_front_f - 1.52, z_seat_in_f - 1.75), 4)
+            uc_form_f = "DIN_509_Form_F_combined"
+
+        ray_at_land_f = float(np.max(eval_ray_envelope_r(np.linspace(z_land_start_f, z_seat_in_f, 12), eff_ray_env)))
+        ray_to_entry = float(np.max(eval_ray_envelope_r(np.linspace(z_b_front, z_seat_in_f, 24), eff_ray_env)))
+        r_front_entry = round(max(r_front_id + 0.55, ray_to_entry + float(min_ray_clearance_mm) + 0.15), 4)
+
+        barrel_pts = [(z_b_front, r_front_entry)]
+        if ray_at_land_f + float(min_ray_clearance_mm) + 0.05 <= r_front_id:
+            barrel_pts.append((z_land_start_f, round(r_front_id, 4)))
+        barrel_pts.extend([
+            (round(z_seat_in_f, 5), round(r_front_id, 4)),
+            (round(z_seat_top_f, 5), r_seat_top_f),
+            (z_uc_front_f, r_seat_top_f),
+            (z_uc_front_f, r_uc_outer_f),
+        ])
+        if z_uc_back_f - 0.15 > max(z_seat_top_f, z_rim_min_f) + 0.02:
+            barrel_pts.append((round(z_uc_back_f - 0.15, 4), r_uc_outer_f))
+        else:
+            barrel_pts.append((z_uc_back_f, r_uc_outer_f))
+        barrel_pts.append((z_uc_back_f, r_bore_0))
+        r_front_req = r_uc_outer_f + 1.8
+        front_datum_shoulder_info = {
+            "seat_type": front_sh_seat_type,
+            "undercut_form": uc_form_f,
+            "axial_reentrant_hook": False,
+            "id_mm": round(2.0 * r_front_id, 2),
+            "seat_od_mm": round(2.0 * r_seat_top_f, 2),
+            "z_seat_in_mm": round(z_seat_in_f, 4),
+            "z_seat_od_mm": round(z_seat_top_f, 4),
+            "undercut_od_mm": round(2.0 * r_uc_outer_f, 3),
+            "undercut_z_span_mm": [round(z_uc_front_f, 4), round(z_uc_back_f, 4)],
+            "front_entry_dia_mm": round(2.0 * r_front_entry, 2),
+        }
 
     axial_tolerance_audit: List[Dict[str, Any]] = []
     for k, st in enumerate(spacer_steps):
-        r_bore_cur = round(norm_elems[k]["r_od"] + float(bore_radial_clearance_mm), 4)
-        r_bore_next = round(norm_elems[k + 1]["r_od"] + float(bore_radial_clearance_mm), 4)
+        r_bore_cur = round(st["r_od1"] + float(bore_radial_clearance_mm), 4)
+        r_bore_next = round(st["r_od2"] + float(bore_radial_clearance_mm), 4)
         if abs(r_bore_next - r_bore_cur) <= 1e-4:
             continue
         gap = st["z_r"] - st["z_f"]
@@ -1255,28 +1881,135 @@ def build_optomech_assembly_profiles(
         barrel_pts.extend([(z_b_step, r_bore_cur), (z_b_step, r_bore_next)])
 
     r_bore_last = round(e_last["r_od"] + float(bore_radial_clearance_mm), 4)
-    z_rear_step = round(z_th2_start - 0.10, 4)
+    if has_rear_rr:
+        z_b_rear = round(z_rr2_rear + 1.10, 4)
+        r_th2_uc = round(r_b2_wall + 0.15, 4)
+        r_barrel_outer = round(
+            max(max(e["r_od"] for e in norm_elems) + float(barrel_wall_mm), r_front_req, r_th2_uc + 1.5),
+            3,
+        )
+        chamfer = min(0.5, 0.25 * (r_barrel_outer - max(r_b1_wall, r_th2_uc)))
+        z_rear_step = round(max(barrel_pts[-1][0] + 0.05, min(z_th2_start - uc_w2, z_rr2_seat_od - 0.04)), 4)
+        z_uc2_e = round(z_th2_start - 0.04 * pitch, 4)
+        barrel_pts.extend([
+            (z_rear_step, r_bore_last),
+            (z_rear_step, r_th2_uc),
+            (z_uc2_e, r_th2_uc),
+            (z_th2_start, r_b2_wall),
+        ])
+        append_iso_thread_teeth(
+            barrel_pts, z_start=z_th2_start, n_pitches=n_p_rear, pitch=pitch,
+            r_base=r_b2_root, r_peak=r_b2_peak, mode="female", reverse_z=False,
+        )
+        barrel_pts.extend([
+            (round(z_th2_end + 0.04 * pitch, 4), r_b2_wall),
+            (z_b_rear, r_b2_wall),
+        ])
+        rear_thread_undercut_info = {
+            "standard": "GB/T 3",
+            "width_mm": round(z_uc2_e - z_rear_step, 3),
+            "od_mm": round(2.0 * r_th2_uc, 3),
+        }
+    else:
+        r_rear_id = _seat_radius(e_last["r_ca2"], e_last["r_ray2"], e_last["cap2"], e_last["r_od"])
+        r_seat_top = round(min(e_last["r_od"] - 0.05, max(r_rear_id + 0.20, e_last["r_od"] - 0.35)), 4)
+        if e_last["c2"] < -1e-9:
+            seat_sh = _seat_profile_points(
+                e_last["zv2"], e_last["c2"], None, r_rear_id, r_seat_top, side="rear", tangent_offset_mm=0.004
+            )
+            z_seat_in = float(seat_sh["z_in"])
+            z_seat_top = float(seat_sh["z_od"])
+            rear_sh_seat_type = "integral_shoulder_tangent_cone"
+        elif e_last["cap2"] is not None or abs(e_last["c2"]) <= 1e-9:
+            z_flat = eval_surf_z(e_last["zv2"], e_last["c2"], r_seat_top, e_last["cap2"]) + 0.004
+            z_seat_in = z_flat
+            z_seat_top = z_flat
+            rear_sh_seat_type = "integral_shoulder_flat_land" if e_last["cap2"] is not None else "integral_shoulder_plano"
+        else:
+            z_seat_in = eval_surf_z(e_last["zv2"], e_last["c2"], r_rear_id, None) + 0.004
+            z_seat_top = eval_surf_z(e_last["zv2"], e_last["c2"], r_seat_top, None) + 0.004
+            rear_sh_seat_type = "integral_shoulder_matched_cone"
+
+        z_rim_max = max(
+            eval_surf_z(e_last["zv2"], e_last["c2"], e_last["r_od"], e_last["cap2"]),
+            eval_surf_z(e_last["zv2"], e_last["c2"], r_seat_top, e_last["cap2"]),
+        )
+        prev_z = barrel_pts[-1][0]
+        r_uc_outer = round(r_bore_last + 0.20, 4)
+        if rear_sh_seat_type == "integral_shoulder_tangent_cone":
+            z_uc_front = round(max(prev_z + 0.12, min(z_seat_top, z_rim_max) - 0.55), 4)
+            z_uc_back = round(z_seat_top, 5)
+            z_land_end = round(z_seat_in + 0.35, 4)
+            z_b_rear = round(z_seat_in + 1.75, 4)
+            uc_form_r = "DIN_509_Form_E_radial"
+        else:
+            z_uc_front = round(max(prev_z + 0.12, min(z_seat_top, z_rim_max) - 0.45), 4)
+            z_uc_back = round(max(z_seat_top, z_rim_max) + 0.18, 4)
+            z_land_end = round(z_uc_back + 0.22, 4)
+            z_b_rear = round(max(z_uc_back + 1.52, z_seat_in + 1.75), 4)
+            uc_form_r = "DIN_509_Form_F_combined"
+
+        r_barrel_outer = round(
+            max(max(e["r_od"] for e in norm_elems) + float(barrel_wall_mm), r_front_req, r_uc_outer + 1.8),
+            3,
+        )
+        chamfer = min(0.5, 0.25 * (r_barrel_outer - r_b1_wall))
+
+        ray_at_land = float(np.max(eval_ray_envelope_r(np.linspace(z_seat_in, z_land_end, 12), eff_ray_env)))
+        ray_to_exit = float(np.max(eval_ray_envelope_r(np.linspace(z_seat_in, z_b_rear, 24), eff_ray_env)))
+        r_rear_exit = round(
+            min(r_barrel_outer - 1.8, max(r_rear_id + 0.55, ray_to_exit + float(min_ray_clearance_mm) + 0.15)),
+            4,
+        )
+
+        barrel_pts.append((z_uc_front, r_bore_last))
+        if z_uc_front + 0.15 < min(z_seat_top, z_rim_max) - 0.02:
+            barrel_pts.append((round(z_uc_front + 0.15, 4), r_uc_outer))
+        else:
+            barrel_pts.append((z_uc_front, r_uc_outer))
+        barrel_pts.extend([
+            (z_uc_back, r_uc_outer),
+            (z_uc_back, r_seat_top),
+            (round(z_seat_top, 5), r_seat_top),
+            (round(z_seat_in, 5), round(r_rear_id, 4)),
+        ])
+        if ray_at_land + float(min_ray_clearance_mm) + 0.05 <= r_rear_id:
+            barrel_pts.append((z_land_end, round(r_rear_id, 4)))
+            barrel_pts.append((z_b_rear, r_rear_exit))
+        else:
+            r_rear_exit = max(r_rear_exit, round(r_rear_id + 0.65, 4))
+            barrel_pts.append((z_b_rear, r_rear_exit))
+
+        rear_datum_shoulder_info = {
+            "seat_type": rear_sh_seat_type,
+            "undercut_form": uc_form_r,
+            "axial_reentrant_hook": False,
+            "id_mm": round(2.0 * r_rear_id, 2),
+            "seat_od_mm": round(2.0 * r_seat_top, 2),
+            "z_seat_in_mm": round(z_seat_in, 4),
+            "z_seat_od_mm": round(z_seat_top, 4),
+            "undercut_od_mm": round(2.0 * r_uc_outer, 3),
+            "undercut_z_span_mm": [round(z_uc_front, 4), round(z_uc_back, 4)],
+            "rear_exit_dia_mm": round(2.0 * r_rear_exit, 2),
+        }
+
     barrel_pts.extend([
-        (z_rear_step, r_bore_last),
-        (z_th2_start, r_b2_wall),
-    ])
-    append_iso_thread_teeth(
-        barrel_pts, z_start=z_th2_start, n_pitches=n_p_rear, pitch=pitch,
-        r_base=r_b2_root, r_peak=r_b2_peak, mode="female", reverse_z=False,
-    )
-    barrel_pts.extend([
-        (round(z_th2_end + 0.04 * pitch, 4), r_b2_wall),
-        (z_b_rear, r_b2_wall),
         (z_b_rear, round(r_barrel_outer - chamfer, 4)),
         (round(z_b_rear - chamfer, 4), r_barrel_outer),
         (round(z_b_front + chamfer, 4), r_barrel_outer),
         (z_b_front, round(r_barrel_outer - chamfer, 4)),
     ])
     barrel_poly = ensure_ccw(barrel_pts)
+    if effective_rear_mode == "threaded_retainer":
+        barrel_thread_desc = f"Int M{m_front_nom}/M{m_rear_nom} Retainer Threads Only"
+    elif effective_rear_mode == "integral_front_shoulder":
+        barrel_thread_desc = f"Single Rear M{m_rear_nom} Retainer Thread + Integral Front Datum Shoulder"
+    else:
+        barrel_thread_desc = f"Single Front M{m_front_nom} Retainer Thread + Integral Rear Datum Shoulder"
     comp_list.append({
         "name": f"BARREL_{barrel_material.replace('-', '_')}",
         "category": "barrel",
-        "role": f"{barrel_material} Stepped Barrel (Smooth OD {2*r_barrel_outer:.1f} h6, Retainer Threads Only)",
+        "role": f"{barrel_material} Stepped Barrel (Smooth OD {2*r_barrel_outer:.1f} h6, {barrel_thread_desc})",
         "poly_zr": barrel_poly,
         "color_rgba": BARREL_RGBA,
         "analytic_vol_mm3": round(pappus_revolution_volume_mm3(barrel_poly), 4),
@@ -1285,6 +2018,11 @@ def build_optomech_assembly_profiles(
         "r_min_mm": round(min(p[1] for p in barrel_poly), 4),
         "r_max_mm": round(max(p[1] for p in barrel_poly), 4),
     })
+
+    # 5b. Pre-Flight Meridional Polygon Self-Intersection & Zero-Thickness Pinch Gate
+    for c in comp_list:
+        if c.get("category") != "lens" and c.get("poly_zr"):
+            assert_valid_meridional_polygon(c["poly_zr"], name=c["name"])
 
     # 6. Bounding-Box Accelerated 2D Fine-Grid Meridional Interference Verification
     res_mm = float(check_grid_res_mm)
@@ -1390,6 +2128,14 @@ def build_optomech_assembly_profiles(
             "ld_ratio": round((z_b_rear - z_b_front) / (2.0 * r_barrel_outer), 3),
             "external_threads": [],
             "retaining_ring_threads_only": True,
+            "radial_set_screws_on_glass": False,
+            "rear_retention_recommendation": "integral_rear_shoulder" if effective_rear_mode == "integral_shoulder" else effective_rear_mode,
+            "rear_retention_mode": effective_rear_mode,
+            "retaining_ring_count": 1 if effective_rear_mode in ("integral_shoulder", "integral_front_shoulder") else 2,
+            "rear_datum_shoulder": rear_datum_shoulder_info,
+            "front_datum_shoulder": front_datum_shoulder_info,
+            "front_thread_undercut": front_thread_undercut_info,
+            "rear_thread_undercut": rear_thread_undercut_info,
         },
         "thermal_clearance_audit": [
             {"element": e["name"], **e["thermal_clearance"]} for e in norm_elems
@@ -1397,7 +2143,12 @@ def build_optomech_assembly_profiles(
     }
 
 
-def parse_zmx_sequential_spec(zmx_filepath: str) -> Dict[str, Any]:
+def parse_zmx_sequential_spec(
+    zmx_filepath: str,
+    first_surface: Optional[int] = None,
+    last_surface: Optional[int] = None,
+    split_cemented: bool = False,
+) -> Dict[str, Any]:
     """
     Parse a sequential `.zmx` lens file (UTF-16LE/BE or UTF-8) into elements_spec
     plus exact traced 3D ray envelope compatible with `build_optomech_assembly_profiles`,
@@ -1411,9 +2162,12 @@ def parse_zmx_sequential_spec(zmx_filepath: str) -> Dict[str, Any]:
     if len(surfs) < 4:
         raise ValueError(f"Sequential ZMX {p.name} has too few surfaces ({len(surfs)}).")
 
+    lo_surf = max(1, int(first_surface)) if first_surface is not None else 1
+    hi_surf = min(len(surfs) - 2, int(last_surface)) if last_surface is not None else (len(surfs) - 2)
+
     first_glass_idx = next(
-        (i for i, sf in enumerate(surfs[1:-1], start=1) if sf["glass"] and sf["glass"].upper() != "MIRROR"),
-        1,
+        (i for i in range(lo_surf, hi_surf + 1) if surfs[i]["glass"] and surfs[i]["glass"].upper() != "MIRROR"),
+        lo_surf,
     )
     zv = [0.0] * len(surfs)
     for i in range(first_glass_idx, len(surfs) - 1):
@@ -1433,50 +2187,78 @@ def parse_zmx_sequential_spec(zmx_filepath: str) -> Dict[str, Any]:
         epd=parsed_hdr["epd"] if parsed_hdr["ftyp_mode"] == 0 else None,
         fields_xy_deg=fields_xy if parsed_hdr["ftyp_mode"] == 0 else None,
         wavelengths_um=parsed_hdr["wavelengths_um"],
+        first_surface=first_surface,
+        last_surface=last_surface,
     )
     surf_ray_r = ray_envelope.get("surface_max_ray_r") or {}
 
     elements_spec: List[Dict[str, Any]] = []
     i = first_glass_idx
     elem_no = 1
-    while i < len(surfs) - 1:
+    while i <= hi_surf:
         sf = surfs[i]
         g = sf["glass"]
         if not g or g.upper() == "MIRROR":
             i += 1
             continue
-        j = i
-        while j + 1 < len(surfs) - 1 and surfs[j + 1]["glass"] and surfs[j + 1]["glass"].upper() != "MIRROR":
-            j += 1
+        if split_cemented:
+            j = i
+            has_next_glass = (
+                j + 1 <= hi_surf
+                and bool(surfs[j + 1]["glass"])
+                and surfs[j + 1]["glass"].upper() != "MIRROR"
+            )
+            cemented_after = has_next_glass
+        else:
+            j = i
+            while j + 1 <= hi_surf and surfs[j + 1]["glass"] and surfs[j + 1]["glass"].upper() != "MIRROR":
+                j += 1
+            cemented_after = False
         s_front, s_rear = surfs[i], surfs[j + 1]
         r_ray_f = float(surf_ray_r.get(i, s_front["sd"]))
         r_ray_r = float(surf_ray_r.get(j + 1, s_rear["sd"]))
+        max_ray = max(
+            max(float(surf_ray_r.get(k, surfs[k]["sd"])), float(surf_ray_r.get(k + 1, surfs[k + 1]["sd"])))
+            for k in range(i, j + 1)
+        )
         max_sd = max(
             max(surfs[k]["sd"], surfs[k + 1]["sd"], float(surf_ray_r.get(k, 0.0)), float(surf_ray_r.get(k + 1, 0.0)))
             for k in range(i, j + 1)
         )
-        mech_candidates = [m for k in range(i, j + 2) for m in (surfs[k]["msd"],) if m is not None and m > max_sd]
+        explicit_msds = [surfs[k]["msd"] for k in range(i, j + 2) if surfs[k]["msd"] is not None]
+        mech_candidates = [m for m in explicit_msds if m >= max_sd - 1e-4 and (m > max_sd + 0.02 or m - max_ray >= 0.85)]
         r_od = max(mech_candidates) if mech_candidates else math.ceil(max_sd + 1.0)
-        ca_front_eff = max(s_front["sd"], r_ray_f)
-        ca_rear_eff = max(s_rear["sd"], r_ray_r)
-        # Strictly concave-only Flat Land polish boundaries
-        cap1 = ca_front_eff if (s_front["curv"] < -1e-9 and ca_front_eff < r_od - 0.05) else None
-        cap2 = ca_rear_eff if (s_rear["curv"] > 1e-9 and ca_rear_eff < r_od - 0.05) else None
+        r_ca1 = (
+            round(min(r_od - 0.85, r_ray_f + 0.70), 2)
+            if (s_front["sd"] >= r_od - 0.15 and r_ray_f > 0.0 and r_od - r_ray_f >= 1.20)
+            else s_front["sd"]
+        )
+        r_ca2 = (
+            round(min(r_od - 0.85, r_ray_r + 0.70), 2)
+            if (s_rear["sd"] >= r_od - 0.15 and r_ray_r > 0.0 and r_od - r_ray_r >= 1.20)
+            else s_rear["sd"]
+        )
+        ca_front_eff = max(r_ca1, r_ray_f)
+        ca_rear_eff = max(r_ca2, r_ray_r)
+        # Strictly concave-only Flat Land polish boundaries with manufacturable sag step >= 0.12 mm
+        cap1 = _resolve_concave_flat_land(s_front["curv"], "front", s_front["sd"], ca_front_eff, r_od)
+        cap2 = _resolve_concave_flat_land(s_rear["curv"], "rear", s_rear["sd"], ca_rear_eff, r_od)
         glass_label = "+".join(surfs[k]["glass"] for k in range(i, j + 1))
         elements_spec.append({
             "name": f"L{elem_no:02d}_{glass_label}",
             "glass": glass_label,
             "zv1": zv[i],
             "c1": s_front["curv"],
-            "r_ca1": s_front["sd"],
+            "r_ca1": r_ca1,
             "r_ray1": r_ray_f,
             "cap1": cap1,
             "zv2": zv[j + 1],
             "c2": s_rear["curv"],
-            "r_ca2": s_rear["sd"],
+            "r_ca2": r_ca2,
             "r_ray2": r_ray_r,
             "cap2": cap2,
             "r_od": r_od,
+            "cemented_after": cemented_after,
         })
         elem_no += 1
         i = j + 1
@@ -1484,16 +2266,25 @@ def parse_zmx_sequential_spec(zmx_filepath: str) -> Dict[str, Any]:
     return {"system_name": p.stem, "elements_spec": elements_spec, "ray_envelope": ray_envelope}
 
 
-def _extract_spec_from_active_zos(session) -> Dict[str, Any]:
+def _extract_spec_from_active_zos(
+    session,
+    first_surface: Optional[int] = None,
+    last_surface: Optional[int] = None,
+    split_cemented: bool = False,
+) -> Dict[str, Any]:
     """Extract `elements_spec` and ray envelope directly from the live OpticStudio session."""
     sys_obj = session.system
     elements = _extract_lens_elements(sys_obj)
+    n_surf = int(sys_obj.LDE.NumberOfSurfaces)
+    lo_surf = max(1, int(first_surface)) if first_surface is not None else 1
+    hi_surf = min(n_surf - 2, int(last_surface)) if last_surface is not None else (n_surf - 2)
+    if first_surface is not None or last_surface is not None:
+        elements = [e for e in elements if e["surface_start"] >= lo_surf and e["surface_end"] <= hi_surf + 1]
     if not elements:
         raise ValueError("No refractive optical lens elements found in the active OpticStudio system.")
 
     first_s = elements[0]["surface_start"]
     last_s = elements[-1]["surface_end"]
-    n_surf = int(sys_obj.LDE.NumberOfSurfaces)
     zv = {first_s: 0.0}
     cur_z = 0.0
     for s_idx in range(first_s, min(n_surf - 1, last_s + 1)):
@@ -1539,49 +2330,76 @@ def _extract_spec_from_active_zos(session) -> Dict[str, Any]:
     except Exception:
         pass
     ray_envelope = trace_sequential_ray_envelope(
-        surfs_raw, epd=epd_val, fields_xy_deg=fields_xy, wavelengths_um=waves_um
+        surfs_raw,
+        epd=epd_val,
+        fields_xy_deg=fields_xy,
+        wavelengths_um=waves_um,
+        first_surface=first_surface,
+        last_surface=last_surface,
     )
     surf_ray_r = ray_envelope.get("surface_max_ray_r") or {}
 
     elements_spec: List[Dict[str, Any]] = []
+    piece_idx = 1
     for e in elements:
         comps = e["components"]
-        c_f, c_r = comps[0], comps[-1]
-        r_front = float(c_f["radius_front"])
-        r_rear = float(c_r["radius_rear"])
-        curv1 = 0.0 if (r_front == 0.0 or math.isinf(r_front) or abs(r_front) > 1e9) else 1.0 / r_front
-        curv2 = 0.0 if (r_rear == 0.0 or math.isinf(r_rear) or abs(r_rear) > 1e9) else 1.0 / r_rear
-        mech_max = max(
-            max(c["mech_semi_diameter_front"], c["mech_semi_diameter_rear"]) for c in comps
-        )
-        r_ray_f = float(surf_ray_r.get(e["surface_start"], c_f["semi_diameter_front"]))
-        r_ray_r = float(surf_ray_r.get(e["surface_end"], c_r["semi_diameter_rear"]))
-        max_sd = max(float(e["max_semi_diameter"]), r_ray_f, r_ray_r)
-        r_od = mech_max if mech_max > max_sd + 0.05 else math.ceil(max_sd + 1.0)
-        fl_f = _flat_land_polish_diameters(c_f).get("polish_dia_front")
-        fl_r = _flat_land_polish_diameters(c_r).get("polish_dia_rear")
-        cap1 = 0.5 * fl_f if (fl_f and curv1 < -1e-9) else None
-        cap2 = 0.5 * fl_r if (fl_r and curv2 > 1e-9) else None
-        if cap1 is not None:
-            cap1 = max(cap1, r_ray_f)
-        if cap2 is not None:
-            cap2 = max(cap2, r_ray_r)
-        glass_label = "+".join(c["material"] for c in comps)
-        elements_spec.append({
-            "name": f"L{e['element_index']:02d}_{glass_label}",
-            "glass": glass_label,
-            "zv1": zv[e["surface_start"]],
-            "c1": curv1,
-            "r_ca1": float(c_f["semi_diameter_front"]),
-            "r_ray1": r_ray_f,
-            "cap1": cap1,
-            "zv2": zv[e["surface_end"]],
-            "c2": curv2,
-            "r_ca2": float(c_r["semi_diameter_rear"]),
-            "r_ray2": r_ray_r,
-            "cap2": cap2,
-            "r_od": r_od,
-        })
+        groups = [[c] for c in comps] if split_cemented else [comps]
+        for g_i, grp in enumerate(groups):
+            c_f, c_r = grp[0], grp[-1]
+            s_start_g = c_f["surface_front"]
+            s_end_g = c_r["surface_rear"]
+            r_front = float(c_f["radius_front"])
+            r_rear = float(c_r["radius_rear"])
+            curv1 = 0.0 if (r_front == 0.0 or math.isinf(r_front) or abs(r_front) > 1e9) else 1.0 / r_front
+            curv2 = 0.0 if (r_rear == 0.0 or math.isinf(r_rear) or abs(r_rear) > 1e9) else 1.0 / r_rear
+            mech_max = max(
+                max(c["mech_semi_diameter_front"], c["mech_semi_diameter_rear"]) for c in grp
+            )
+            r_ray_f = float(surf_ray_r.get(s_start_g, c_f["semi_diameter_front"]))
+            r_ray_r = float(surf_ray_r.get(s_end_g, c_r["semi_diameter_rear"]))
+            r_ray_max = max(r_ray_f, r_ray_r)
+            max_sd_g = max(
+                max(c["semi_diameter_front"], c["semi_diameter_rear"]) for c in grp
+            )
+            max_sd = max(float(max_sd_g), r_ray_f, r_ray_r)
+            if mech_max > max_sd + 0.05 or (mech_max >= max_sd - 1e-4 and mech_max - r_ray_max >= 0.85):
+                r_od = mech_max
+            else:
+                r_od = math.ceil(max_sd + 1.0)
+            sd_f_val = float(c_f["semi_diameter_front"])
+            sd_r_val = float(c_r["semi_diameter_rear"])
+            r_ca1 = (
+                round(min(r_od - 0.85, r_ray_f + 0.70), 2)
+                if (sd_f_val >= r_od - 0.15 and r_ray_f > 0.0 and r_od - r_ray_f >= 1.20)
+                else sd_f_val
+            )
+            r_ca2 = (
+                round(min(r_od - 0.85, r_ray_r + 0.70), 2)
+                if (sd_r_val >= r_od - 0.15 and r_ray_r > 0.0 and r_od - r_ray_r >= 1.20)
+                else sd_r_val
+            )
+            fl_f = _flat_land_polish_diameters(c_f).get("polish_dia_front")
+            fl_r = _flat_land_polish_diameters(c_r).get("polish_dia_rear")
+            cap1 = _resolve_concave_flat_land(curv1, "front", sd_f_val, max(0.5 * fl_f, r_ray_f), r_od) if fl_f else None
+            cap2 = _resolve_concave_flat_land(curv2, "rear", sd_r_val, max(0.5 * fl_r, r_ray_r), r_od) if fl_r else None
+            glass_label = "+".join(c["material"] for c in grp)
+            elements_spec.append({
+                "name": f"L{piece_idx:02d}_{glass_label}",
+                "glass": glass_label,
+                "zv1": zv[s_start_g],
+                "c1": curv1,
+                "r_ca1": r_ca1,
+                "r_ray1": r_ray_f,
+                "cap1": cap1,
+                "zv2": zv[s_end_g],
+                "c2": curv2,
+                "r_ca2": r_ca2,
+                "r_ray2": r_ray_r,
+                "cap2": cap2,
+                "r_od": r_od,
+                "cemented_after": (split_cemented and g_i < len(groups) - 1),
+            })
+            piece_idx += 1
 
     base_name = get_active_project_name()
     if getattr(session, "current_filepath", None):
@@ -1589,11 +2407,260 @@ def _extract_spec_from_active_zos(session) -> Dict[str, Any]:
     return {"system_name": base_name, "elements_spec": elements_spec, "ray_envelope": ray_envelope}
 
 
+def _wait_and_terminate_pid(pid: int, timeout_ms: int = 5000) -> None:
+    """Wait for a COM-launched SolidWorks process to exit, terminating only if stuck."""
+    if not pid or pid <= 0:
+        return
+    SYNCHRONIZE = 0x00100000
+    PROCESS_TERMINATE = 0x0001
+    WAIT_TIMEOUT = 0x00000102
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, False, int(pid))
+    if not handle:
+        return
+    try:
+        wait_res = kernel32.WaitForSingleObject(handle, int(timeout_ms))
+        if wait_res == WAIT_TIMEOUT:
+            kernel32.TerminateProcess(handle, 1)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+# SolidWorks 2025 RefPlane constraint constants (IFeatureManager.InsertRefPlane)
+# Note: 2 is Parallel (NOT Flip); Flip offset direction is 256 (0x100).
+SW_REFPLANE_PERPENDICULAR = 1
+SW_REFPLANE_PARALLEL = 2
+SW_REFPLANE_COINCIDENT = 4
+SW_REFPLANE_DISTANCE = 8
+SW_REFPLANE_ANGLE = 16
+SW_REFPLANE_OPTION_FLIP = 256
+
+
+def decode_sw_math_transform(array_data: Sequence[float]) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Decode SolidWorks IMathTransform.ArrayData (16 floats) into (R_3x3, T_3, scale)."""
+    a = [float(v) for v in array_data]
+    if len(a) < 12:
+        raise ValueError(f"Expected >= 12 floats in IMathTransform.ArrayData, got {len(a)}")
+    R = np.array([
+        [a[0], a[3], a[6]],
+        [a[1], a[4], a[7]],
+        [a[2], a[5], a[8]],
+    ], dtype=float)
+    T = np.array([a[9], a[10], a[11]], dtype=float)
+    s = float(a[12]) if len(a) > 12 and abs(float(a[12])) > 1e-12 else 1.0
+    return R, T, s
+
+
+def model_mm_to_sketch_m(
+    array_data: Sequence[float],
+    xm_mm: float,
+    ym_mm: float,
+    zm_mm: float,
+) -> Tuple[float, float, float]:
+    """Transform a 3D model-space point (mm) into active SolidWorks sketch coordinates (m)."""
+    R, T, s = decode_sw_math_transform(array_data)
+    p = s * (R @ np.array([xm_mm * 1e-3, ym_mm * 1e-3, zm_mm * 1e-3], dtype=float) + T)
+    return float(p[0]), float(p[1]), float(p[2])
+
+
+def sketch_normal_in_model(array_data: Sequence[float]) -> np.ndarray:
+    """Return unit normal vector in 3D model space for sketch +Z (extrude Dir=False)."""
+    R, _, _ = decode_sw_math_transform(array_data)
+    v = R[2, :].copy()
+    n = float(np.linalg.norm(v))
+    return v / n if n > 1e-12 else v
+
+
+def resolve_sw_feature_flip_dir(
+    sketch_normal: Sequence[float],
+    desired_dir_model: Sequence[float],
+    feature_kind: str = "extrude",
+) -> bool:
+    """
+    Resolve SolidWorks Dir flag for FeatureExtrusion2 vs FeatureCut4.
+    FeatureExtrusion2 extrudes along +n_sk when Dir=False (flip if dot < 0).
+    FeatureCut4 cuts along -n_sk when Dir=False (flip if dot > 0).
+    """
+    kind = str(feature_kind).strip().lower()
+    if kind not in ("extrude", "cut"):
+        raise ValueError(f"Unsupported feature_kind {feature_kind!r}; expected 'extrude' or 'cut'.")
+    n = np.asarray(sketch_normal, dtype=float)
+    d = np.asarray(desired_dir_model, dtype=float)
+    dot = float(np.dot(n, d))
+    if abs(dot) < 1e-9:
+        raise ValueError(
+            f"Desired direction {tuple(desired_dir_model)} is perpendicular to sketch normal {tuple(sketch_normal)}."
+        )
+    return (dot < 0.0) if kind == "extrude" else (dot > 0.0)
+
+
+def create_sw_offset_ref_plane(
+    doc: Any,
+    fm: Any,
+    base_plane: Any,
+    offset_mm: float,
+    target_pt_mm: Tuple[float, float, float],
+    name: str,
+) -> Any:
+    """
+    Create a parallel RefPlane at `offset_mm` verified against `target_pt_mm` via ArrayData.
+    Uses SW_REFPLANE_OPTION_FLIP (256) and guards against SolidWorks auto-deleting empty sketches.
+    """
+    if abs(offset_mm) < 1e-6:
+        return base_plane
+    sm = doc.SketchManager
+    for flip_flag in (0, SW_REFPLANE_OPTION_FLIP):
+        doc.ClearSelection2(True)
+        base_plane.Select2(False, 0)
+        rp = fm.InsertRefPlane(SW_REFPLANE_DISTANCE | flip_flag, abs(offset_mm) * 1e-3, 0, 0, 0, 0)
+        if rp is None:
+            continue
+        rp_feat = doc.FeatureByPositionReverse(0)
+        doc.ClearSelection2(True)
+        rp_feat.Select2(False, 0)
+        sm.InsertSketch(True)
+        sk = sm.ActiveSketch
+        arr = list(sk.ModelToSketchTransform.ArrayData)
+        _, _, sz = model_mm_to_sketch_m(arr, *target_pt_mm)
+        sm.InsertSketch(True)
+        last_f = doc.FeatureByPositionReverse(0)
+        if last_f is not None and str(last_f.GetTypeName2) == "ProfileFeature":
+            doc.ClearSelection2(True)
+            last_f.Select2(False, 0)
+            doc.EditDelete()
+        if abs(sz) < 1e-5:
+            try:
+                rp_feat.Name = name
+            except Exception:
+                pass
+            return rp_feat
+        doc.ClearSelection2(True)
+        rp_feat.Select2(False, 0)
+        doc.EditDelete()
+    raise RuntimeError(f"Failed to create offset RefPlane {name} at {target_pt_mm}")
+
+
+def create_sw_angled_ref_plane(
+    doc: Any,
+    base_plane: Any,
+    ref_axis: Any,
+    angle_deg: float,
+    flip_dir: bool,
+    name: str,
+    verify_pt_mm: Optional[Tuple[float, float, float]] = None,
+) -> Any:
+    """Create an angled RefPlane via 3-arg CreatePlaneAtAngle3 and optionally verify a point on the plane."""
+    sm = doc.SketchManager
+    doc.ClearSelection2(True)
+    base_plane.Select2(False, 0)
+    ref_axis.Select2(True, 0)
+    rp_raw = doc.CreatePlaneAtAngle3(math.radians(angle_deg), bool(flip_dir), True)
+    if rp_raw is None:
+        raise RuntimeError(f"CreatePlaneAtAngle3 failed for {name} (angle={angle_deg}, flip={flip_dir})")
+    rp_feat = doc.FeatureByPositionReverse(0)
+    if verify_pt_mm is not None:
+        doc.ClearSelection2(True)
+        rp_feat.Select2(False, 0)
+        sm.InsertSketch(True)
+        arr = list(sm.ActiveSketch.ModelToSketchTransform.ArrayData)
+        _, _, sz = model_mm_to_sketch_m(arr, *verify_pt_mm)
+        sm.InsertSketch(True)
+        last_f = doc.FeatureByPositionReverse(0)
+        if last_f is not None and str(last_f.GetTypeName2) == "ProfileFeature":
+            doc.ClearSelection2(True)
+            last_f.Select2(False, 0)
+            doc.EditDelete()
+        if abs(sz) >= 1e-5:
+            raise RuntimeError(
+                f"Angled RefPlane {name} missed verify point {verify_pt_mm}: residual sz={sz:.6f} m"
+            )
+    try:
+        rp_feat.Name = name
+    except Exception:
+        pass
+    return rp_feat
+
+
+def verify_sw_part_opendoc6(
+    sw: Any,
+    part_path: Path,
+    expected_bodies: int,
+    expected_vol_mm3: float,
+    opened_titles: List[str],
+    vol_tol_pct: float = 0.01,
+) -> Dict[str, Any]:
+    """Re-open a saved .SLDPRT (including Unicode/Chinese filenames) via OpenDoc6 and audit bodies/Check3/volume."""
+    import pythoncom
+    from win32com.client import VARIANT
+
+    err_v = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+    warn_v = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+    odoc = sw.OpenDoc6(str(part_path), 1, 1, "", err_v, warn_v)
+    ec = int(err_v.value)
+    wc = int(warn_v.value)
+    if odoc is None or ec != 0:
+        raise RuntimeError(f"OpenDoc6 failed for {part_path}: err={ec}, warn={wc}")
+    otitle = str(odoc.GetTitle)
+    opened_titles.append(otitle)
+    try:
+        sb = odoc.GetBodies2(0, False) or []
+        faults = sum(int(b.Check3.Count) for b in sb if b.Check3 is not None)
+        vol = round(sum(float(b.GetMassProperties(0)[3]) * 1e9 for b in sb), 4)
+        vol_diff_pct = abs(vol - expected_vol_mm3) / max(1e-9, expected_vol_mm3) * 100.0
+        if len(sb) != expected_bodies or faults != 0 or vol_diff_pct >= vol_tol_pct:
+            raise RuntimeError(
+                f"OpenDoc6 audit mismatch on {part_path.name}: bodies={len(sb)}/{expected_bodies}, faults={faults}, vol={vol}/{expected_vol_mm3}"
+            )
+        return {
+            "path": str(part_path),
+            "bytes": part_path.stat().st_size,
+            "open_err": ec,
+            "open_warn": wc,
+            "solid_bodies": len(sb),
+            "check3_faults": faults,
+            "total_vol_mm3": vol,
+            "vol_diff_pct": round(vol_diff_pct, 6),
+        }
+    finally:
+        try:
+            sw.CloseDoc(otitle)
+        except Exception:
+            pass
+        if otitle in opened_titles:
+            opened_titles.remove(otitle)
+
+
+def extract_body_axis_bounds_mm(box_m: Sequence[float], revolution_axis: str = "x") -> Tuple[List[float], float]:
+    """Convert SolidWorks GetBodyBox() (m) into optical axial bounds [z_min, z_max] and outer radius (mm)."""
+    axis = str(revolution_axis or "x").strip().lower()
+    if axis == "y":
+        z_bounds = [round(-float(box_m[4]) * 1e3, 3), round(-float(box_m[1]) * 1e3, 3)]
+        r_outer = round(0.5 * max(float(box_m[3]) - float(box_m[0]), float(box_m[5]) - float(box_m[2])) * 1e3, 3)
+        return z_bounds, r_outer
+    if axis == "x":
+        z_bounds = [round(float(box_m[0]) * 1e3, 3), round(float(box_m[3]) * 1e3, 3)]
+        r_outer = round(0.5 * max(float(box_m[4]) - float(box_m[1]), float(box_m[5]) - float(box_m[2])) * 1e3, 3)
+        return z_bounds, r_outer
+    raise ValueError(f"Unsupported revolution_axis {revolution_axis!r}; choose 'x' or 'y'.")
+
+
+def aabb_boxes_overlap(b1: Sequence[float], b2: Sequence[float], tol_m: float = 1e-6) -> bool:
+    """Return True iff two SolidWorks 3D bounding boxes overlap across all three axes within tol_m."""
+    if float(b1[3]) < float(b2[0]) - tol_m or float(b2[3]) < float(b1[0]) - tol_m:
+        return False
+    if float(b1[4]) < float(b2[1]) - tol_m or float(b2[4]) < float(b1[1]) - tol_m:
+        return False
+    if float(b1[5]) < float(b2[2]) - tol_m or float(b2[5]) < float(b1[2]) - tol_m:
+        return False
+    return True
+
+
 def build_solidworks_assembly_files(
     components: List[Dict[str, Any]],
     sldprt_path: Path,
     step_path: Path,
     sw_template_path: Optional[str] = None,
+    revolution_axis: str = "x",
 ) -> Dict[str, Any]:
     """
     Construct all revolved B-Rep solid bodies in SolidWorks 2025 via COM, assign distinct
@@ -1601,6 +2668,15 @@ def build_solidworks_assembly_files(
     export colored .SLDPRT + STEP AP214, run pure-ASCII + non-white color checks, verify live
     dual-mode LoadFile4 round-trip import, and cleanly shut down COM if launched here.
     """
+    axis_norm = str(revolution_axis or "x").strip().lower()
+    if axis_norm not in ("x", "y"):
+        raise ValueError(f"Unsupported revolution_axis {revolution_axis!r}; choose 'x' or 'y'.")
+
+    # Pre-flight offline meridional profile gate before starting SolidWorks COM
+    for c in components:
+        if c.get("poly_zr") and c.get("sw_lens_spec") is None:
+            assert_valid_meridional_polygon(c["poly_zr"], name=str(c.get("name", "component")))
+
     try:
         import pythoncom
         import win32com.client
@@ -1621,67 +2697,112 @@ def build_solidworks_assembly_files(
     SW_STEP_EXPORT_APPEARANCES = 787
     SW_MULTICAD_ENABLE_3D_INTERCONNECT = 691
 
+    co_inited = False
     try:
-        sw = win32com.client.GetActiveObject("SldWorks.Application")
-        launched_by_us = False
+        pythoncom.CoInitialize()
+        co_inited = True
     except Exception:
-        sw = win32com.client.Dispatch("SldWorks.Application")
-        sw.Visible = False
-        launched_by_us = True
+        co_inited = False
 
-    rev_num = str(sw.RevisionNumber)
-    orig_step_ap = sw.GetUserPreferenceIntegerValue(SW_STEP_AP)
-    orig_appearances = sw.GetUserPreferenceToggle(SW_STEP_EXPORT_APPEARANCES)
-    orig_face_edge = sw.GetUserPreferenceToggle(SW_STEP_EXPORT_FACE_EDGE_PROPS)
-    orig_split_periodic = sw.GetUserPreferenceToggle(SW_STEP_EXPORT_SPLIT_PERIODIC)
-    orig_interconnect = sw.GetUserPreferenceToggle(SW_MULTICAD_ENABLE_3D_INTERCONNECT)
-
+    sw = None
+    launched_by_us = False
+    launched_pid: Optional[int] = None
+    orig_visible: Optional[bool] = None
+    orig_user_control: Optional[bool] = None
+    orig_step_ap = None
+    orig_appearances = None
+    orig_face_edge = None
+    orig_split_periodic = None
+    orig_interconnect = None
     opened_titles: List[str] = []
+    doc = None
+    front_plane = None
+    sm = None
+    fm = None
+    bound_pairs: Optional[List[Tuple[Dict[str, Any], Any]]] = []
+    bodies: Optional[List[Any]] = []
 
-    def _roundtrip_load(fpath: Path, interconnect: bool) -> Dict[str, Any]:
-        sw.SetUserPreferenceToggle(SW_MULTICAD_ENABLE_3D_INTERCONNECT, interconnect)
-        imp_data = sw.GetImportFileData(str(fpath))
-        err_var = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-        imp_doc = sw.LoadFile4(str(fpath), "r", imp_data, err_var)
-        err_code = int(err_var.value)
-        mode_name = "3D_INTERCONNECT_ON" if interconnect else "3D_INTERCONNECT_OFF"
-        if imp_doc is None or err_code != 0:
-            raise RuntimeError(
-                f"STEP LoadFile4 failed for {fpath.name} ({mode_name}): doc={imp_doc is not None}, err={err_code}"
-            )
-        imp_title = str(imp_doc.GetTitle)
-        opened_titles.append(imp_title)
+    try:
         try:
-            dtype = int(imp_doc.GetType)
-            if dtype != 1:
-                raise RuntimeError(f"Expected multi-body Part import for {fpath.name}, got Type={dtype}")
-            sb = imp_doc.GetBodies2(0, False) or []
-            fb = imp_doc.GetBodies2(1, False) or []
-            faults_total = 0
-            tot_vol_mm3 = 0.0
-            for rb in sb:
-                flt = rb.Check3
-                if flt is not None:
-                    faults_total += int(flt.Count)
-                tot_vol_mm3 += float(rb.GetMassProperties(0)[3]) * 1e9
-            return {
-                "mode": mode_name,
-                "err": err_code,
-                "doc_type": dtype,
-                "solid_bodies": len(sb),
-                "surface_bodies": len(fb),
-                "check3_faults": faults_total,
-                "total_vol_mm3": round(tot_vol_mm3, 4),
-            }
-        finally:
+            sw = win32com.client.GetActiveObject("SldWorks.Application")
+            launched_by_us = False
+        except Exception:
+            sw = win32com.client.DispatchEx("SldWorks.Application")
+            launched_by_us = True
+
+        if launched_by_us:
             try:
-                sw.CloseDoc(imp_title)
+                sw.UserControl = False
             except Exception:
                 pass
-            if imp_title in opened_titles:
-                opened_titles.remove(imp_title)
+            sw.Visible = False
+            try:
+                pid_attr = getattr(sw, "GetProcessID", None)
+                pid_val = pid_attr() if callable(pid_attr) else pid_attr
+                if pid_val is not None:
+                    launched_pid = int(pid_val)
+            except Exception:
+                launched_pid = None
+        else:
+            try:
+                orig_visible = bool(sw.Visible)
+            except Exception:
+                orig_visible = None
+            try:
+                orig_user_control = bool(sw.UserControl)
+            except Exception:
+                orig_user_control = None
 
-    try:
+        rev_num = str(sw.RevisionNumber)
+        orig_step_ap = sw.GetUserPreferenceIntegerValue(SW_STEP_AP)
+        orig_appearances = sw.GetUserPreferenceToggle(SW_STEP_EXPORT_APPEARANCES)
+        orig_face_edge = sw.GetUserPreferenceToggle(SW_STEP_EXPORT_FACE_EDGE_PROPS)
+        orig_split_periodic = sw.GetUserPreferenceToggle(SW_STEP_EXPORT_SPLIT_PERIODIC)
+        orig_interconnect = sw.GetUserPreferenceToggle(SW_MULTICAD_ENABLE_3D_INTERCONNECT)
+
+        def _roundtrip_load(fpath: Path, interconnect: bool) -> Dict[str, Any]:
+            sw.SetUserPreferenceToggle(SW_MULTICAD_ENABLE_3D_INTERCONNECT, interconnect)
+            imp_data = sw.GetImportFileData(str(fpath))
+            err_var = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+            imp_doc = sw.LoadFile4(str(fpath), "r", imp_data, err_var)
+            err_code = int(err_var.value)
+            mode_name = "3D_INTERCONNECT_ON" if interconnect else "3D_INTERCONNECT_OFF"
+            if imp_doc is None or err_code != 0:
+                raise RuntimeError(
+                    f"STEP LoadFile4 failed for {fpath.name} ({mode_name}): doc={imp_doc is not None}, err={err_code}"
+                )
+            imp_title = str(imp_doc.GetTitle)
+            opened_titles.append(imp_title)
+            try:
+                dtype = int(imp_doc.GetType)
+                if dtype != 1:
+                    raise RuntimeError(f"Expected multi-body Part import for {fpath.name}, got Type={dtype}")
+                sb = imp_doc.GetBodies2(0, False) or []
+                fb = imp_doc.GetBodies2(1, False) or []
+                faults_total = 0
+                tot_vol_mm3 = 0.0
+                for rb in sb:
+                    flt = rb.Check3
+                    if flt is not None:
+                        faults_total += int(flt.Count)
+                    tot_vol_mm3 += float(rb.GetMassProperties(0)[3]) * 1e9
+                return {
+                    "mode": mode_name,
+                    "err": err_code,
+                    "doc_type": dtype,
+                    "solid_bodies": len(sb),
+                    "surface_bodies": len(fb),
+                    "check3_faults": faults_total,
+                    "total_vol_mm3": round(tot_vol_mm3, 4),
+                }
+            finally:
+                try:
+                    sw.CloseDoc(imp_title)
+                except Exception:
+                    pass
+                if imp_title in opened_titles:
+                    opened_titles.remove(imp_title)
+
         doc = sw.NewDocument(template, 0, 0, 0)
         if doc is None:
             raise RuntimeError(f"Failed to create SolidWorks document from template: {template}")
@@ -1690,7 +2811,6 @@ def build_solidworks_assembly_files(
         opened_titles.append(title)
 
         feat = doc.FirstFeature
-        front_plane = None
         while feat is not None:
             if feat.GetTypeName2 == "RefPlane":
                 front_plane = feat
@@ -1703,16 +2823,23 @@ def build_solidworks_assembly_files(
         fm = doc.FeatureManager
         sm.AddToDB = True
 
-        z_lo = min(c["z_min_mm"] for c in components) * 1e-3 - 0.005
-        z_hi = max(c["z_max_mm"] for c in components) * 1e-3 + 0.005
+        z_lo = min(c["z_min_mm"] if "z_min_mm" in c else min(p[0] for p in c["poly_zr"]) for c in components) * 1e-3 - 0.005
+        z_hi = max(c["z_max_mm"] if "z_max_mm" in c else max(p[0] for p in c["poly_zr"]) for c in components) * 1e-3 + 0.005
         seen_names = set()
-        bound_pairs: List[Tuple[Dict[str, Any], Any]] = []
+
+        def _sk_xy(z_mm: float, r_mm: float) -> Tuple[float, float, float]:
+            if axis_norm == "y":
+                return (r_mm * 1e-3, -z_mm * 1e-3, 0.0)
+            return (z_mm * 1e-3, r_mm * 1e-3, 0.0)
 
         for c in components:
             doc.ClearSelection2(True)
             front_plane.Select2(False, 0)
             sm.InsertSketch(True)
-            cl = sm.CreateCenterLine(z_lo, 0.0, 0.0, z_hi, 0.0, 0.0)
+            if axis_norm == "y":
+                cl = sm.CreateCenterLine(0.0, -z_lo, 0.0, 0.0, -z_hi, 0.0)
+            else:
+                cl = sm.CreateCenterLine(z_lo, 0.0, 0.0, z_hi, 0.0, 0.0)
 
             lens_spec = c.get("sw_lens_spec")
             if lens_spec is not None:
@@ -1724,40 +2851,32 @@ def build_solidworks_assembly_files(
 
                 if abs(c1) > 1e-9:
                     z1_mid = eval_surf_z(zv1, c1, 0.5 * r1_cap)
-                    sm.Create3PointArc(
-                        zv1 * 1e-3, 0.0, 0.0,
-                        z1_cap * 1e-3, r1_cap * 1e-3, 0.0,
-                        z1_mid * 1e-3, 0.5 * r1_cap * 1e-3, 0.0,
-                    )
+                    sm.Create3PointArc(*_sk_xy(zv1, 0.0), *_sk_xy(z1_cap, r1_cap), *_sk_xy(z1_mid, 0.5 * r1_cap))
                 else:
-                    sm.CreateLine(zv1 * 1e-3, 0.0, 0.0, z1_cap * 1e-3, r1_cap * 1e-3, 0.0)
+                    sm.CreateLine(*_sk_xy(zv1, 0.0), *_sk_xy(z1_cap, r1_cap))
 
                 if r1_cap < r_od - 1e-7:
-                    sm.CreateLine(z1_cap * 1e-3, r1_cap * 1e-3, 0.0, z1_cap * 1e-3, r_od * 1e-3, 0.0)
+                    sm.CreateLine(*_sk_xy(z1_cap, r1_cap), *_sk_xy(z1_cap, r_od))
 
-                sm.CreateLine(z1_cap * 1e-3, r_od * 1e-3, 0.0, z2_cap * 1e-3, r_od * 1e-3, 0.0)
+                sm.CreateLine(*_sk_xy(z1_cap, r_od), *_sk_xy(z2_cap, r_od))
 
                 if r2_cap < r_od - 1e-7:
-                    sm.CreateLine(z2_cap * 1e-3, r_od * 1e-3, 0.0, z2_cap * 1e-3, r2_cap * 1e-3, 0.0)
+                    sm.CreateLine(*_sk_xy(z2_cap, r_od), *_sk_xy(z2_cap, r2_cap))
 
                 if abs(c2) > 1e-9:
                     z2_mid = eval_surf_z(zv2, c2, 0.5 * r2_cap)
-                    sm.Create3PointArc(
-                        z2_cap * 1e-3, r2_cap * 1e-3, 0.0,
-                        zv2 * 1e-3, 0.0, 0.0,
-                        z2_mid * 1e-3, 0.5 * r2_cap * 1e-3, 0.0,
-                    )
+                    sm.Create3PointArc(*_sk_xy(z2_cap, r2_cap), *_sk_xy(zv2, 0.0), *_sk_xy(z2_mid, 0.5 * r2_cap))
                 else:
-                    sm.CreateLine(z2_cap * 1e-3, r2_cap * 1e-3, 0.0, zv2 * 1e-3, 0.0, 0.0)
+                    sm.CreateLine(*_sk_xy(z2_cap, r2_cap), *_sk_xy(zv2, 0.0))
 
-                sm.CreateLine(zv2 * 1e-3, 0.0, 0.0, zv1 * 1e-3, 0.0, 0.0)
+                sm.CreateLine(*_sk_xy(zv2, 0.0), *_sk_xy(zv1, 0.0))
             else:
                 poly = c["poly_zr"]
                 n_pts = len(poly)
                 for k in range(n_pts):
                     z1, r1 = poly[k]
                     z2, r2 = poly[(k + 1) % n_pts]
-                    sm.CreateLine(z1 * 1e-3, r1 * 1e-3, 0.0, z2 * 1e-3, r2 * 1e-3, 0.0)
+                    sm.CreateLine(*_sk_xy(z1, r1), *_sk_xy(z2, r2))
 
             sm.InsertSketch(True)
             sk_feat = doc.FeatureByPositionReverse(0)
@@ -1774,7 +2893,7 @@ def build_solidworks_assembly_files(
             if rev_feat is None:
                 raise RuntimeError(f"SolidWorks FeatureRevolve2 failed on {c['name']}")
             try:
-                rev_feat.Name = c["name"]
+                rev_feat.Name = f"Feat_{c['name']}"
             except Exception:
                 pass
 
@@ -1787,6 +2906,13 @@ def build_solidworks_assembly_files(
             seen_names.add(body.Name)
             bound_pairs.append((c, body))
 
+        live_map = {b.Name: b for b in (doc.GetBodies2(0, False) or [])}
+        bound_pairs = [(c, live_map.get(c["name"]) or b_saved) for (c, b_saved) in bound_pairs]
+        for c, b in bound_pairs:
+            try:
+                b.Name = c["name"]
+            except Exception:
+                pass
         bodies = [b for (_, b) in bound_pairs]
         body_audit: List[Dict[str, Any]] = []
         total_check3_faults = 0
@@ -1808,6 +2934,7 @@ def build_solidworks_assembly_files(
             box = b.GetBodyBox()
             vol_mm3 = float(mp[3]) * 1e9
             rel_err_pct = abs(vol_mm3 - c["analytic_vol_mm3"]) / max(1e-9, c["analytic_vol_mm3"]) * 100.0
+            z_bounds_mm, r_outer_mm = extract_body_axis_bounds_mm(box, revolution_axis=axis_norm)
             body_audit.append({
                 "index": idx + 1,
                 "name": c["name"],
@@ -1815,8 +2942,8 @@ def build_solidworks_assembly_files(
                 "analytic_vol_mm3": c["analytic_vol_mm3"],
                 "sw_brep_vol_mm3": round(vol_mm3, 4),
                 "vol_diff_pct": round(rel_err_pct, 4),
-                "sw_z_bounds_mm": [round(float(box[0]) * 1e3, 3), round(float(box[3]) * 1e3, 3)],
-                "sw_r_outer_mm": round(0.5 * max(float(box[4]) - float(box[1]), float(box[5]) - float(box[2])) * 1e3, 3),
+                "sw_z_bounds_mm": z_bounds_mm,
+                "sw_r_outer_mm": r_outer_mm,
                 "check3_faults": c3_cnt,
             })
 
@@ -1829,7 +2956,7 @@ def build_solidworks_assembly_files(
             b1_box = bodies[i].GetBodyBox()
             for j in range(i + 1, len(bodies)):
                 b2_box = bodies[j].GetBodyBox()
-                if b1_box[3] < b2_box[0] - 1e-6 or b2_box[3] < b1_box[0] - 1e-6:
+                if not aabb_boxes_overlap(b1_box, b2_box, tol_m=1e-6):
                     continue
                 try:
                     c1_b = bodies[i].Copy()
@@ -1918,22 +3045,63 @@ def build_solidworks_assembly_files(
             "bodies": body_audit,
         }
     finally:
-        for t in list(opened_titles):
+        if sm is not None:
             try:
-                sw.CloseDoc(t)
+                sm.AddToDB = False
             except Exception:
                 pass
-        try:
-            sw.SetUserPreferenceIntegerValue(SW_STEP_AP, orig_step_ap)
-            sw.SetUserPreferenceToggle(SW_STEP_EXPORT_APPEARANCES, orig_appearances)
-            sw.SetUserPreferenceToggle(SW_STEP_EXPORT_FACE_EDGE_PROPS, orig_face_edge)
-            sw.SetUserPreferenceToggle(SW_STEP_EXPORT_SPLIT_PERIODIC, orig_split_periodic)
-            sw.SetUserPreferenceToggle(SW_MULTICAD_ENABLE_3D_INTERCONNECT, orig_interconnect)
-        except Exception:
-            pass
-        if launched_by_us:
+        if sw is not None:
+            for t in list(opened_titles):
+                try:
+                    sw.CloseDoc(t)
+                except Exception:
+                    pass
+            try:
+                if orig_step_ap is not None:
+                    sw.SetUserPreferenceIntegerValue(SW_STEP_AP, orig_step_ap)
+                if orig_appearances is not None:
+                    sw.SetUserPreferenceToggle(SW_STEP_EXPORT_APPEARANCES, orig_appearances)
+                if orig_face_edge is not None:
+                    sw.SetUserPreferenceToggle(SW_STEP_EXPORT_FACE_EDGE_PROPS, orig_face_edge)
+                if orig_split_periodic is not None:
+                    sw.SetUserPreferenceToggle(SW_STEP_EXPORT_SPLIT_PERIODIC, orig_split_periodic)
+                if orig_interconnect is not None:
+                    sw.SetUserPreferenceToggle(SW_MULTICAD_ENABLE_3D_INTERCONNECT, orig_interconnect)
+            except Exception:
+                pass
+            if not launched_by_us:
+                if orig_visible is not None:
+                    try:
+                        sw.Visible = orig_visible
+                    except Exception:
+                        pass
+                if orig_user_control is not None:
+                    try:
+                        sw.UserControl = orig_user_control
+                    except Exception:
+                        pass
+        bodies = None
+        bound_pairs = None
+        front_plane = None
+        fm = None
+        sm = None
+        doc = None
+        gc.collect()
+        if launched_by_us and sw is not None:
             try:
                 sw.ExitApp()
+            except Exception:
+                pass
+            sw = None
+            gc.collect()
+            if launched_pid:
+                _wait_and_terminate_pid(launched_pid, timeout_ms=5000)
+        else:
+            sw = None
+            gc.collect()
+        if co_inited:
+            try:
+                pythoncom.CoUninitialize()
             except Exception:
                 pass
 
@@ -1947,6 +3115,10 @@ def zemax_export_solidworks_assembly(
     retaining_ring_pitch_mm: float = 0.5,
     dry_run: bool = False,
     sw_template_path: Optional[str] = None,
+    rear_retainer_mode: str = "auto",
+    first_surface: Optional[int] = None,
+    last_surface: Optional[int] = None,
+    split_cemented: bool = False,
 ) -> Dict[str, Any]:
     """
     Generate a clean 2-file color-coded 3D optomechanical assembly (.SLDPRT + STEP AP214)
@@ -1954,16 +3126,30 @@ def zemax_export_solidworks_assembly(
 
     Enforces engineering best practices:
       - Preserves full spacer walls (no chatter-prone thin baffle grooves);
-      - Emits ONLY front/rear internal retaining-ring ISO 68-1 threads (smooth h6 barrel exterior);
+      - Automatically uses an integral machined rear/front barrel datum shoulder + DIN 509 relief
+        undercut for monotonic front/rear drop-in stacks (`rear_retainer_mode="auto"`), or dual
+        front/rear retaining-ring ISO 68-1 threads for bi-directional stacks (smooth h6 exterior);
+      - Supports optional subgroup surface ranges (`first_surface`, `last_surface`) and
+        `split_cemented=True` (individual glass bodies with zero spacer across cemented interfaces);
       - Sketches spherical lens surfaces with Create3PointArc (analytic SPHERICAL_SURFACE);
       - Writes 9 distinct non-white RGB colors via MaterialPropertyValues2;
       - Validates strict ISO-10303-21 7-bit ASCII and dual-mode LoadFile4 round-trip import.
     """
     if zmx_filepath:
-        parsed = parse_zmx_sequential_spec(zmx_filepath)
+        parsed = parse_zmx_sequential_spec(
+            zmx_filepath,
+            first_surface=first_surface,
+            last_surface=last_surface,
+            split_cemented=split_cemented,
+        )
     else:
         session = ZOSSession.get_instance()
-        parsed = _extract_spec_from_active_zos(session)
+        parsed = _extract_spec_from_active_zos(
+            session,
+            first_surface=first_surface,
+            last_surface=last_surface,
+            split_cemented=split_cemented,
+        )
 
     if project_name:
         set_active_project(project_name)
@@ -1975,6 +3161,7 @@ def zemax_export_solidworks_assembly(
         bore_radial_clearance_mm=float(bore_radial_clearance_mm),
         retaining_ring_pitch_mm=float(retaining_ring_pitch_mm),
         ray_envelope=parsed.get("ray_envelope"),
+        rear_retainer_mode=rear_retainer_mode,
     )
 
     if output_dir:

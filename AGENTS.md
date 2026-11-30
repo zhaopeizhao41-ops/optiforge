@@ -201,7 +201,8 @@
 2. **单标准纯净光学零件与装配图纸输出 (`zemax_export_optical_drawing`)**：
    - **单标准纯净隔离**：每次出图仅允许选择单一标准——`drawing_standard="GB/T 13323"`（纯国标 GB/T 13323-2009 / 14689-2008 / 10609.1-2008 / 2831 / 1185）或 `drawing_standard="ISO 10110"`（纯国际标准 ISO 10110-1/-5/-6/-7/-8/-10），**严禁跨体系杂糅**（不得在同一图纸或单次输出中混用 GB/T、ISO 与 US MIL-PRF-13830B 指标）；
    - **动态语言跟随**：`language` 参数必须根据用户当前对话语言设置为 `"zh"`（中文图纸）或 `"en"`（英文图纸），保持现有 A4 横版模板布局与标题栏“单位 / Company”数值格留空规范，生成 CAD 矢量 DXF、PNG 预览与单标准 Markdown 规格书；
-   - **真实加工口径与凹面台阶**：混合外径与凹面避让结构可传 `od_source="model"`，同步按外径分级倒角并避免粗糙度、倒角引线与中心/边缘厚标注碰撞。
+   - **真实加工口径与凹面台阶**：混合外径与凹面避让结构可传 `od_source="model"`，同步按外径分级倒角并避免粗糙度、倒角引线与中心/边缘厚标注碰撞；
+   - **2D 工程图零碰撞与国标制图清晰度门禁 (`audit_dxf_drawing_collisions` & TrueType 原生绕向渲染)**：引出线横肩必须基于 `ezdxf.bbox.extents` 实测中文/混合文本宽度动态包络，小跨度竖直孔/外径尺寸须将极限偏差移至上箭头外侧防压线，左侧技术要求避开 `X=28.5, Y=105.0` 对中线，水平 `3_AXIS` 中心线须在尺寸文字处打断，倾斜 `R*` 标注不得接触箭头/轮廓且不同 `R*` 尺寸线不得交叉（`radius_leader_crossing`），混径总装左右片须各自绑定对应外径公差；装配图序号球标必须上下水平对齐且引线零交叉、严禁穿越尺寸线；`ANSI31` 剖面线须经 `_draw_dxf_metal_hatch`（`angle=(target-45)%180`）确保真实 `45°`/`135°` 交替并拉大相邻零件疏密间距、跳过径向通孔与紧固件，`A-A` 剖面须标注标准剖切符号且环形截面对齐剖切；机械零件与装配图纸必须传入 `drawing_kind="mechanical"`，使右上角其余粗糙度为 `3.2`、标题栏表头为 `材料`（`mechanical_optical_roughness` 门禁禁止机械图混用光学 `0.05`/`光学材料`），同时严禁引出线与线性尺寸/局部粗糙度符号碰撞（`callout_dim_crossing` / `roughness_leader_collision`）；DXF 转 PNG 必须通过 `_TrueTypeSafeMatplotlibBackend` 对文字实体关闭 `detect_holes` 防止“配/图”等封闭腔字形内框染黑；**工程图技术要求与参数表严禁出现已取消特征、历史改版说明、“做法 A/B”或自辩式备注（仅写最终正向制造/装配/检验要求，由 `unprofessional_note_chatter` 门禁强制拦截）**。
 3. **SolidWorks MCP 一键建模数据桥接 (`zemax_export_prescription_for_cad`)**：
    - 自动生成完全兼容 SolidWorks MCP `build_system_from_prescription` 的参数；
    - 自动计算隔圈内外径与长度（直接对接 `create_3d_lens_spacer`）；
@@ -209,13 +210,22 @@
    - 自动生成镜筒阶梯沉孔尺寸（直接对接 `create_3d_lens_barrel`），实现光机一体化端到端落地；
    - 混合外径与凹面避让结构必须显式开启 `allow_stepped_spacers=True` 与 `od_source="model"`，同时输出前后隔圈台阶、凹面平直支撑台（Flat Land）及前后压圈规格，且默认 `external_threads=[]`。
 4. **SolidWorks 2025 分色光机总成直接生成 (`zemax_export_solidworks_assembly`)**：
-   - **仅保留功能必需的双端压圈细牙螺纹**（前压圈 + 后压圈 ISO 68-1 细牙），外镜筒保持平滑 `h6` 夹持外圆（严禁生成无意义的外部装饰/装配螺纹及薄壁切槽螺纹，隔圈保持实体整壁以杜绝振刀）；
+   - **单向递减/递增叠层一体止口优先 + 精简螺纹原则（`rear_retainer_mode="auto"`）**：当镜片外径从前向后单调不增（前端落入式装配，如 `Ø39 → Ø38.5 → Ø38 → Ø31 → Ø22`）时，**严禁冗余设置后压圈 `RR2`**，必须直接采用单次装夹车削而成的**镜筒一体后止口基准肩**承靠末片透镜，全镜筒仅在前端保留唯一功能性 `RR1` 压圈细牙螺纹；对称地，当镜片外径从前向后单调不减（后端落入式装配，如 `Ø13 → Ø18.5 → Ø18.5`）时自动采用**一体前止口基准肩 + 唯一后压圈 `RR2`**（零件数均减为 `2N+1`），并支持按子镜组区间（`first_surface`/`last_surface`）与 `split_cemented=True` 独立建模；仅当中间片外径大于前后片必须双向装入时才退回前后双压圈（`2N+2`）；外镜筒始终保持平滑 `h6` 夹持外圆（严禁外部装饰/装配螺纹，隔圈保持实体整壁以杜绝振刀）；
+   - **可车削退刀槽选型与禁设盲凹倒扣（DIN 509 Form E vs Form F & GB/T 3）**：对平面或凹面平直支撑台阶采用 `DIN 509 Form F` 退刀槽；而**凡属凸球面相切锥面基准肩，仅允许使用纯径向清根退刀槽（`DIN 509 Form E`）**，**严禁在窄孔底反向向后车削轴向盲凹倒扣钩（Reverse Re-entrant Hook）** 导致内孔镗刀无法入槽；所有内螺纹盲端（`M0.5` 等）须遵循 **`GB/T 3` 退刀槽宽度 $\ge 2.5 \sim 3P$（`P=0.5 mm` 时 $\ge 1.3 \sim 1.4\,\text{mm}$）**，杜绝 `0.1~0.25 mm` 极窄不可车削沟槽；
+   - **禁止无用径向孔 / 裸玻璃顶丝（Active vs Passive Radial Holes）**：严禁对已由定心锥面固定、无须调心的光学元件或裸玻璃外圆设置无用径向注胶孔或顶丝孔（易引发边缘碎裂）；灵敏定心元件的径向微调顶丝应**优先选用市售成品标准件（如 `GB/T 77 / DIN 913` 平端紧定螺钉 `M2.5×4` 或 `M3×4`，黄铜/铜头/尼龙平端现货，禁止自造非标细牙微丝要求打样定制）**，仅允许顶推**独立金属定心内框（Spacer Cell）**，并在三维 CAD/Blender/工程图中按真实公制螺牙与内六角沉孔结构建模；
+   - **多供应商询价中立性与示意图完整性**：面向多厂家的外包询价书（RFQ）**禁止绑定单一供应商内部样板库编号**，须以标准光圈公差（如 `N=3, ΔN=0.5`）并声明允许按各厂自有现货样板微调复核；所有光学与光机原理图须清晰标注透镜代号（`L1..Ln`）、完整轴向中心厚与空气间隔尺寸链，并通过 `audit_matplotlib_figure_text_bounds` / `fit_annotations_inside_axes` 校验零边界溢字；
    - **凹凸面真实支撑匹配**：仅凹面磨制平直安装台阶（Flat Land），凸面保持连续完整球面弧（严禁截断产生“破面”）并采用相切圆锥支撑面贴合（移离玻璃边缘 $\ge 2.5\,\mu\text{m}$）；禁止子午截面零重合与多段硬碰穿；
    - **实追迹 3D 光线包络协同与硬门禁（3D Ray-Envelope Clearance Gate）**：机械设计及优化必须直接基于含真实光线包络的 `.zmx`/ZOS 模型展开，对前/后压圈、多级变径隔圈台阶及镜筒内孔执行全轴向/全视场光线净空校核（要求最小径向净空 $\ge +0.25 \sim 0.40\,\text{mm}$），出现负净空/切光立即报错拦截；
    - **轴向装配公差防“挂台”校核**：隔圈外换径台阶与镜筒沉孔台阶之间必须满足 $\text{stack-up clearance} \ge 0.25 \sim 0.30\,\text{mm}$，防止中心厚/隔圈长度/沉孔公差叠加引发轴向顶死或无法压紧；
    - **高低温热膨胀间隙校核**：`zemax_generate_barrel_assembly` 须校核铝合金镜筒（如 `6061-T6`，`23.1 ppm/K`）与低膨胀光学玻璃（如 `H-ZLAF50D`、`H-FK61`）在 $-10^\circ\text{C} \sim +50^\circ\text{C}$ 下的冷捏死风险与径向装配间隙；
    - **真实解析球面与多色实体导出**：优先使用 `Create3PointArc` 旋转生成解析球面透镜实体，通过 `IBody2.MaterialPropertyValues2` 为光学件、隔圈、压圈与镜筒赋予区分色（禁止纯白实体导致背景不可见）；
+   - **子午轮廓前置几何门禁与 SolidWorks COM 命名隔离**：所有旋转草图须先通过 `validate_meridional_polygon` / `assert_valid_meridional_polygon` 离线拦截自交、负半径与非相邻边零壁厚顶穿（如锥面内角碰触外锥边）；SolidWorks 旋转特征须以 `Feat_` 前缀与 `IBody2.Name` 隔离并在末尾经 `GetBodies2` 重绑（支持 `"x"`/`"y"` 旋转轴与 `DispatchEx` 启动）；标准接口库涵盖 `M32x0.75`（Nikon CFI75 物镜）；Matplotlib 默认优先 `Microsoft YaHei` 以消除 `STSong` 粗体缺失告警，且 `audit_matplotlib_figure_text_bounds` 同步核验 `ax.tables` 单元格文字零溢框；
+   - **SolidWorks 2025 基准面与布尔特征 COM 规范**：禁止使用 `InsertRefPlane(8 | 2, ...)` 或负距离创建反向偏置基准面（`2` 为平行约束而非反转，必须使用 `SW_REFPLANE_OPTION_FLIP = 256` 并经 `create_sw_offset_ref_plane` 通过 `ModelToSketchTransform.ArrayData` 实测残差 `< 1e-5 m`，关闭空草图后仅在 `GetTypeName2 == "ProfileFeature"` 时删除以防误删新建 `RefPlane`）；斜基准面统一使用 3 参数 `CreatePlaneAtAngle3`（`create_sw_angled_ref_plane`）；优先用纯 NumPy `decode_sw_math_transform` 替代易触发 COM 异常的 `GetMathUtility()`；`FeatureExtrusion2`（`Dir=False` 沿 `+n_sk`）与 `FeatureCut4`（`Dir=False` 沿 `-n_sk`）极性相反，必须经 `resolve_sw_feature_flip_dir` 解析，且中文路径 `.SLDPRT` 须经 `verify_sw_part_opendoc6` 回读验收；
    - **纯 7-bit ASCII STEP AP214 与双模式回读门禁**：`cad/` 目录收敛为 `.SLDPRT` + 纯 ASCII `STEP AP214` 双文件交付，自动清洗 GBK/UTF-8 编码残留、`-16:00` 异常时区与临时路径，并通过 SolidWorks `LoadFile4`（关闭/开启 `3D Interconnect`）双模式回读零故障验收后 `ExitApp()` 清理 COM 进程。
+   - **ISO 286-2 / GB/T 1182 / GB/T 4458.4 机械工程图强门禁**：
+     - **ISO 286-2:2010 / GB/T 1800.2 动态查表与强校核**：外圆/内孔公差与热膨胀间隙须调用 `lookup_iso286_deviations_mm` / `format_iso286_deviation_str`（如 `>30~50 mm` 轴配 `g5` 严格为 `-0.009/-0.020`，严禁混用 `g6` `-0.009/-0.025`），阶梯/双阶零件前后配合外径均须显式标注尺寸与公差；
+     - **GB/T 1182 纯矢量形位公差框格与基准纪律**：统一调用 `_draw_dxf_gdt_frame` 与 `_draw_dxf_datum_flag` 绘制（禁止直接输出 Windows CAD 字体缺失的 Unicode `⌭`/`⌖` 造成方框乱码）；同轴度/垂直度/跳动等有基准公差必带有效基准，轴线基准（外圆/内孔/螺纹中径）须共线附着在直径或螺纹尺寸线延长线上，严禁基准字母一字多用或形状公差（如圆柱度）加注基准；精密圆柱配合机械单件图必标圆柱度，参数表所列形位公差须与视图 1:1 对账；
+     - **GB/T 4458.4 轴向尺寸链闭环与参考尺寸纪律**：多段串联轴向尺寸加和须与总长闭环相等，且必须将其中一段或总长用圆括号 `( )` 标为参考尺寸（严禁过约束或漏段），由 `audit_dxf_drawing_collisions` 新增 6 项机械审核门禁自动拦截。
 
 ---
 

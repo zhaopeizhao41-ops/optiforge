@@ -19,12 +19,17 @@ import matplotlib.patches as patches
 import numpy as np
 
 # Configure Chinese/English typography for optical drawings
-plt.rcParams["font.sans-serif"] = ["STSong", "Microsoft YaHei", "Arial", "SimHei", "sans-serif"]
+plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "STSong", "Arial", "sans-serif"]
 plt.rcParams["axes.unicode_minus"] = False
 
 from core.zos_session import ZOSSession
 from core.operation_guard import serialized_operation
 from core.analysis_runner import close_tool, run_tool_bounded
+from tools.mechanical_tools import (
+    format_iso286_deviation_str,
+    lookup_iso286_deviations_mm,
+    validate_iso286_fit_notation,
+)
 from tools.project_manager import (
     get_project_dir,
     resolve_project_directory_path,
@@ -35,18 +40,25 @@ from tools.project_manager import (
 
 try:
     import ezdxf
+    from ezdxf import bbox as ezdxf_bbox
     from ezdxf import units
     from ezdxf.enums import TextEntityAlignment
     from ezdxf.addons.drawing import RenderContext, Frontend
-    from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
+    from ezdxf.addons.drawing.matplotlib import MatplotlibBackend, to_matplotlib_path
     from ezdxf.addons.drawing.config import (
         Configuration,
         BackgroundPolicy,
         ColorPolicy,
         LineweightPolicy,
     )
+    from matplotlib.patches import PathPatch
     EZDXF_AVAILABLE = True
 except ImportError:
+    ezdxf = None  # type: ignore[assignment]
+    ezdxf_bbox = None  # type: ignore[assignment]
+    MatplotlibBackend = object  # type: ignore[assignment,misc]
+    to_matplotlib_path = None  # type: ignore[assignment]
+    PathPatch = None  # type: ignore[assignment,misc]
     EZDXF_AVAILABLE = False
 
 
@@ -54,12 +66,45 @@ except ImportError:
 _CAD_EXPORT_TIMEOUT_S = 600.0
 
 
+class _TrueTypeSafeMatplotlibBackend(MatplotlibBackend):
+    """Disable detect_holes heuristics on TrueType text paths so nested CJK counters never fill solid black."""
+
+    def __init__(self, ax: Any, *, adjust_figure: bool = True):
+        super().__init__(ax, adjust_figure=adjust_figure)
+        self._entity_stack: List[str] = []
+
+    def enter_entity(self, entity: Any, properties: Any) -> None:
+        self._entity_stack.append(str(entity.dxftype()))
+        super().enter_entity(entity, properties)
+
+    def exit_entity(self, entity: Any) -> None:
+        super().exit_entity(entity)
+        if self._entity_stack:
+            self._entity_stack.pop()
+
+    def draw_filled_paths(self, paths: Any, properties: Any) -> None:
+        cur_type = self._entity_stack[-1] if self._entity_stack else ""
+        use_detect_holes = cur_type not in ("TEXT", "MTEXT", "ATTRIB", "ATTDEF")
+        try:
+            patch = PathPatch(
+                to_matplotlib_path(paths, detect_holes=use_detect_holes),
+                color=properties.color,
+                linewidth=0,
+                fill=True,
+                zorder=self._get_z(),
+            )
+        except ValueError:
+            pass
+        else:
+            self.ax.add_patch(patch)
+
+
 def _render_dxf_to_png(dxf_filepath: str, png_filepath: str, dpi: int = 300) -> bool:
     """
     Render a high-contrast monochrome CAD drawing preview from DXF modelspace
     using ezdxf's matplotlib backend, ensuring 1:1 fidelity with native DXF.
     """
-    if not EZDXF_AVAILABLE:
+    if not EZDXF_AVAILABLE or PathPatch is None or to_matplotlib_path is None:
         return False
     try:
         doc = ezdxf.readfile(dxf_filepath)
@@ -74,7 +119,7 @@ def _render_dxf_to_png(dxf_filepath: str, png_filepath: str, dpi: int = 300) -> 
             min_lineweight=0.14,
             lineweight_scaling=1.85,
         )
-        out = MatplotlibBackend(ax, adjust_figure=False)
+        out = _TrueTypeSafeMatplotlibBackend(ax, adjust_figure=False)
         frontend = Frontend(ctx, out, config=cfg)
         frontend.draw_layout(msp, finalize=True)
         ax.set_xlim(-1.5, 298.5)
@@ -870,6 +915,7 @@ _DRAWING_I18N: Dict[str, Dict[str, Any]] = {
         "mfg": "工艺",
         "approved": "批准",
         "mat_hdr": "光学材料",
+        "mat_hdr_mech": "材料",
         "asm_cat_hdr": "系统类别",
         "asm_cat_val": "光学系统总装",
         "stage": "阶段标记",
@@ -933,6 +979,7 @@ _DRAWING_I18N: Dict[str, Dict[str, Any]] = {
         "mfg": "Process",
         "approved": "Appr.",
         "mat_hdr": "Material",
+        "mat_hdr_mech": "Material",
         "asm_cat_hdr": "Assembly",
         "asm_cat_val": "Optical Assembly",
         "stage": "Stage",
@@ -2053,10 +2100,14 @@ def _fit_cell_text_height(s: str, max_w_mm: float, default_h: float, min_h: floa
     return max(min_h, min(default_h, max_w_mm / units))
 
 
-def _setup_gbt13323_dxf_document(language: str = "zh") -> Tuple[Any, Any]:
+def _setup_gbt13323_dxf_document(
+    language: str = "zh",
+    default_roughness: Optional[str] = None,
+    drawing_kind: str = "optical",
+) -> Tuple[Any, Any]:
     """
     Create an ISO A4 Landscape (297x210mm) DXF document formatted to the
-    GB/T 13323 / GB/T 14689 optical engineering drawing layout in 'zh' or 'en'.
+    GB/T 13323 / GB/T 14689 optical or mechanical engineering drawing layout in 'zh' or 'en'.
     """
     lang = _normalize_drawing_language(language)
     tr = _DRAWING_I18N[lang]
@@ -2129,10 +2180,15 @@ def _setup_gbt13323_dxf_document(language: str = "zh") -> Tuple[Any, Any]:
             (10.5, 0.5 * (y_a + y_b)), align=TextEntityAlignment.MIDDLE_CENTER
         )
 
-    # 5. Top-Right General Surface Roughness ("其余 / OTHERS ▽ 0.05")
+    # 5. Top-Right General Surface Roughness ("其余 / OTHERS ▽ 0.05" for optical, "3.2" for mechanical)
+    rough_val = (
+        str(default_roughness)
+        if default_roughness is not None
+        else ("3.2" if str(drawing_kind).lower() == "mechanical" else "0.05")
+    )
     txt_qy = msp.add_text(tr["others"], dxfattribs={"height": 3.4 if lang == "zh" else 2.8, "style": "GB_SONG", "layer": "6_TEXT"})
     txt_qy.set_placement((275.5, 193.5), align=TextEntityAlignment.MIDDLE_RIGHT)
-    _draw_dxf_roughness_symbol(msp, tip=(279.5, 191.2), value_text="0.05", scale=1.25, style="GB_NUM")
+    _draw_dxf_roughness_symbol(msp, tip=(279.5, 191.2), value_text=rough_val, scale=1.25, style="GB_NUM")
 
     return doc, msp
 
@@ -2220,7 +2276,14 @@ def _draw_dxf_title_block(msp: Any, data: Dict[str, Any], is_assembly: bool = Fa
     for y_line in (12.0, 19.0, 26.0):
         msp.add_line((x_mid_blk, y_line), (x_right_blk, y_line), dxfattribs={"layer": "1_TABLE"})
 
-    mat_hdr = tr["asm_cat_hdr"] if is_assembly else tr["mat_hdr"]
+    if data.get("mat_hdr_override"):
+        mat_hdr = str(data["mat_hdr_override"])
+    elif is_assembly:
+        mat_hdr = tr["asm_cat_hdr"]
+    elif str(data.get("drawing_kind", "optical")).lower() == "mechanical":
+        mat_hdr = tr.get("mat_hdr_mech", tr["mat_hdr"])
+    else:
+        mat_hdr = tr["mat_hdr"]
     cx_mid = 0.5 * (x_mid_blk + x_right_blk)
     msp.add_text(
         mat_hdr,
@@ -2384,7 +2447,9 @@ def _layout_technical_notes(notes: List[str], x: float = 28.5, y_top: float = 95
 
 
 def _draw_dxf_technical_notes(msp: Any, notes: List[str], x: float = 28.5, y_top: float = 95.0):
-    """Draw Chinese GB/T 13323 numbered technical notes in the bottom-left zone."""
+    """Draw Chinese GB/T 13323 numbered technical notes in the bottom-left zone, clearing left centering tick."""
+    if x < 30.5 and y_top >= 101.0:
+        x = 30.7
     height, wrapped = _layout_technical_notes(notes, x=x, y_top=y_top)
     cur_y = y_top
     for lines in wrapped:
@@ -2435,25 +2500,45 @@ def _draw_dxf_leader(
     text_lower: Optional[str] = None,
     arrow_size: float = 2.4,
 ):
-    """Draw standard optical radius/chamfer leader with hollow CAD arrowhead and shoulder text."""
+    """Draw optical/mechanical leader with ezdxf-bbox-sized shoulder so text never overhangs."""
     rad = math.radians(angle_deg)
     p2 = (tip[0] + length * math.cos(rad), tip[1] + length * math.sin(rad))
     shoulder_sign = 1.0 if math.cos(rad) >= 0 else -1.0
-    p3 = (p2[0] + shoulder_sign * shoulder_len, p2[1])
+
+    t_u = msp.add_text(text_upper, dxfattribs={"height": 2.4, "style": "HZ_STYLE", "layer": "6_TEXT"})
+    t_u.set_placement((0.0, 0.0), align=TextEntityAlignment.BOTTOM_LEFT)
+    if ezdxf_bbox is not None:
+        eb_u = ezdxf_bbox.extents([t_u], fast=False)
+        w_u = (eb_u.extmax.x - eb_u.extmin.x) if eb_u.has_data else _measure_dxf_text_width(text_upper, 2.4, "HZ_STYLE")
+    else:
+        w_u = _measure_dxf_text_width(text_upper, 2.4, "HZ_STYLE")
+
+    t_l = None
+    w_l = 0.0
+    if text_lower:
+        t_l = msp.add_text(text_lower, dxfattribs={"height": 2.0, "style": "HZ_STYLE", "layer": "6_TEXT"})
+        t_l.set_placement((0.0, 0.0), align=TextEntityAlignment.BOTTOM_LEFT)
+        if ezdxf_bbox is not None:
+            eb_l = ezdxf_bbox.extents([t_l], fast=False)
+            w_l = (eb_l.extmax.x - eb_l.extmin.x) if eb_l.has_data else _measure_dxf_text_width(text_lower, 2.0, "HZ_STYLE")
+        else:
+            w_l = _measure_dxf_text_width(text_lower, 2.0, "HZ_STYLE")
+
+    sh_len = max(float(shoulder_len), 1.2 + max(w_u, w_l) + 1.6)
+    p3 = (p2[0] + shoulder_sign * sh_len, p2[1])
 
     p_base = _draw_dxf_arrow(msp, tip, (-math.cos(rad), -math.sin(rad)), size=arrow_size)
     msp.add_line(p_base, p2, dxfattribs={"layer": "5_DIMENSION", "color": 3})
     msp.add_line(p2, p3, dxfattribs={"layer": "5_DIMENSION", "color": 3})
 
-    align_u = TextEntityAlignment.BOTTOM_LEFT if shoulder_sign > 0 else TextEntityAlignment.BOTTOM_RIGHT
-    t_u = msp.add_text(text_upper, dxfattribs={"height": 2.4, "style": "HZ_STYLE", "layer": "6_TEXT"})
-    tx = p2[0] + (1.0 if shoulder_sign > 0 else -1.0)
-    t_u.set_placement((tx, p2[1] + 0.6), align=align_u)
-
-    if text_lower:
-        align_l = TextEntityAlignment.TOP_LEFT if shoulder_sign > 0 else TextEntityAlignment.TOP_RIGHT
-        t_l = msp.add_text(text_lower, dxfattribs={"height": 2.0, "style": "HZ_STYLE", "layer": "6_TEXT"})
-        t_l.set_placement((tx, p2[1] - 0.6), align=align_l)
+    if shoulder_sign > 0:
+        t_u.set_placement((p2[0] + 1.2, p2[1] + 0.70), align=TextEntityAlignment.BOTTOM_LEFT)
+        if t_l is not None:
+            t_l.set_placement((p2[0] + 1.2, p2[1] - 0.70), align=TextEntityAlignment.TOP_LEFT)
+    else:
+        t_u.set_placement((p2[0] - 1.2 - w_u, p2[1] + 0.70), align=TextEntityAlignment.BOTTOM_LEFT)
+        if t_l is not None:
+            t_l.set_placement((p2[0] - 1.2 - w_l, p2[1] - 0.70), align=TextEntityAlignment.TOP_LEFT)
 
 
 def _draw_dxf_balloon(msp: Any, center: Tuple[float, float], number: int, start_pt: Tuple[float, float]):
@@ -3085,27 +3170,1392 @@ def _draw_dxf_vertical_od_dim(
     pt = _draw_dxf_arrow(msp, (x_dim, y_top), (0.0, 1.0), size=3.4)
     msp.add_line(pb, pt, dxfattribs={"layer": "5_DIMENSION", "color": 3})
 
-    y_mid = 0.5 * (y_bot + y_top)
+    y_lo, y_hi = min(y_bot, y_top), max(y_bot, y_top)
+    span = y_hi - y_lo
+    y_mid = 0.5 * (y_lo + y_hi)
     if od_tol:
         h_main = 2.85
         h_tol = 1.85
-        msp.add_text(
-            od_main,
-            dxfattribs={"height": h_main, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
-        ).set_placement((x_dim - 0.9, y_mid - 1.0), align=TextEntityAlignment.BOTTOM_RIGHT)
-        # "upper/lower" (e.g. "0/-0.02") is drawn as two stacked limit deviations
+        w_main = _measure_dxf_text_width(od_main, h_main, "GB_NUM")
         devs = [d.strip() for d in str(od_tol).split("/")] if "/" in str(od_tol) else [str(od_tol)]
-        for d_i, dev in enumerate(devs[:2]):
-            x_dev = x_dim - 0.65 - (2.35 * (len(devs[:2]) - 1 - d_i))
+        w_tol = max(_measure_dxf_text_width(dv, h_tol, "GB_NUM") for dv in devs[:2])
+        if (
+            span >= w_main + w_tol + 6.5
+            and (y_mid - 1.0 - w_main >= y_lo + 0.8)
+            and (y_mid + 1.0 + w_tol <= y_hi - 0.8)
+        ):
             msp.add_text(
-                dev,
-                dxfattribs={"height": h_tol, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
-            ).set_placement((x_dev, y_mid + 1.0), align=TextEntityAlignment.BOTTOM_LEFT)
+                od_main,
+                dxfattribs={"height": h_main, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
+            ).set_placement((x_dim - 0.9, y_mid - 1.0), align=TextEntityAlignment.BOTTOM_RIGHT)
+            # "upper/lower" (e.g. "0/-0.02") is drawn as two stacked limit deviations
+            for d_i, dev in enumerate(devs[:2]):
+                x_dev = x_dim - 0.65 - (2.35 * (len(devs[:2]) - 1 - d_i))
+                msp.add_text(
+                    dev,
+                    dxfattribs={"height": h_tol, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
+                ).set_placement((x_dev, y_mid + 1.0), align=TextEntityAlignment.BOTTOM_LEFT)
+        else:
+            # Tight span: center main label cleanly inside extension lines, place limit deviations above top arrow
+            h_fit = 2.5 if span >= 22.0 else 2.3
+            t_main = msp.add_text(
+                od_main,
+                dxfattribs={"height": h_fit, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
+            )
+            t_main.set_placement((x_dim - 0.9, y_mid), align=TextEntityAlignment.BOTTOM_CENTER)
+            if ezdxf_bbox is not None:
+                eb_m = ezdxf_bbox.extents([t_main], fast=False)
+                h_text = (eb_m.extmax.y - eb_m.extmin.y) if eb_m.has_data else _measure_dxf_text_width(od_main, h_fit, "GB_NUM")
+            else:
+                h_text = _measure_dxf_text_width(od_main, h_fit, "GB_NUM")
+            max_inner = max(4.0, span - 1.4)
+            if h_text > max_inner and h_text > 1e-6:
+                t_main.dxf.height = max(1.60, h_fit * (max_inner / h_text))
+                t_main.set_placement((x_dim - 0.9, y_mid), align=TextEntityAlignment.BOTTOM_CENTER)
+            h_tol_tight = 1.80
+            w_tol_tight = max(_measure_dxf_text_width(dv, h_tol_tight, "GB_NUM") for dv in devs[:2])
+            msp.add_line((x_dim, y_hi), (x_dim, y_hi + w_tol_tight + 3.2), dxfattribs={"layer": "5_DIMENSION", "color": 3})
+            for d_i, dev in enumerate(devs[:2]):
+                x_dev = x_dim - 0.7 - (2.25 * (len(devs[:2]) - 1 - d_i))
+                msp.add_text(
+                    dev,
+                    dxfattribs={"height": h_tol_tight, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
+                ).set_placement((x_dev, y_hi + 1.8), align=TextEntityAlignment.BOTTOM_LEFT)
     else:
         msp.add_text(
             od_main,
             dxfattribs={"height": 2.6, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
         ).set_placement((x_dim - 0.8, y_mid), align=TextEntityAlignment.BOTTOM_CENTER)
+
+
+_GDT_SYMBOL_ALIASES: Dict[str, str] = {
+    "CONCENTRIC": "CONCENTRIC",
+    "COAXIAL": "CONCENTRIC",
+    "◎": "CONCENTRIC",
+    "⌖": "CONCENTRIC",
+    "CYLINDRICITY": "CYLINDRICITY",
+    "⌭": "CYLINDRICITY",
+    "PARALLEL": "PARALLEL",
+    "PARALLELISM": "PARALLEL",
+    "∥": "PARALLEL",
+    "PERPENDICULAR": "PERPENDICULAR",
+    "PERPENDICULARITY": "PERPENDICULAR",
+    "⊥": "PERPENDICULAR",
+    "RUNOUT": "RUNOUT",
+    "CIRCULAR_RUNOUT": "RUNOUT",
+    "↗": "RUNOUT",
+    "TOTAL_RUNOUT": "TOTAL_RUNOUT",
+    "↗↗": "TOTAL_RUNOUT",
+    "CIRCULARITY": "CIRCULARITY",
+    "○": "CIRCULARITY",
+    "FLATNESS": "FLATNESS",
+    "⏥": "FLATNESS",
+}
+_GDT_DATUM_REQUIRED = {"CONCENTRIC", "PARALLEL", "PERPENDICULAR", "RUNOUT", "TOTAL_RUNOUT"}
+_GDT_DATUM_FORBIDDEN = {"CYLINDRICITY", "CIRCULARITY", "FLATNESS"}
+
+
+def _draw_dxf_gdt_frame(
+    msp: Any,
+    x_left: float,
+    y_mid: float,
+    symbol: str,
+    tol: str,
+    datum: Optional[str] = None,
+    anchor_pt: Optional[Tuple[float, float]] = None,
+    arrow_tip: bool = True,
+    h: float = 4.8,
+    w_sym: float = 5.4,
+) -> Tuple[float, float, float, float]:
+    """
+    Draw GB/T 1182-2018 feature control frame with pure CAD vector characteristic symbols
+    (font-independent; never emits unsupported Unicode like U+232D / U+2316 into DXF TEXT).
+    Returns frame bounding box (x0, y0, x1, y1).
+    """
+    sym_key = _GDT_SYMBOL_ALIASES.get(str(symbol or "").strip().upper()) or _GDT_SYMBOL_ALIASES.get(
+        str(symbol or "").strip()
+    )
+    if sym_key is None:
+        raise ValueError(f"Unsupported GD&T symbol {symbol!r}.")
+    datum_clean = str(datum).strip().upper() if datum is not None else ""
+    if sym_key in _GDT_DATUM_REQUIRED and not datum_clean:
+        raise ValueError(f"GB/T 1182 requires a datum reference for {sym_key}.")
+    if sym_key in _GDT_DATUM_FORBIDDEN and datum_clean:
+        raise ValueError(f"GB/T 1182 forbids a datum reference on form tolerance {sym_key}.")
+
+    tol_clean = str(tol or "").replace("Ø", "Φ").strip()
+    w_tol = max(13.0, _measure_dxf_text_width(tol_clean, 2.25, "GB_NUM") + 3.2)
+    w_dat = 5.2 if datum_clean else 0.0
+    w_all = w_sym + w_tol + w_dat
+    y0, y1 = y_mid - 0.5 * h, y_mid + 0.5 * h
+
+    msp.add_lwpolyline(
+        [(x_left, y0), (x_left + w_all, y0), (x_left + w_all, y1), (x_left, y1)],
+        close=True,
+        dxfattribs={"layer": "5_DIMENSION", "color": 3},
+    )
+    msp.add_line((x_left + w_sym, y0), (x_left + w_sym, y1), dxfattribs={"layer": "5_DIMENSION", "color": 3})
+    if datum_clean:
+        msp.add_line(
+            (x_left + w_sym + w_tol, y0),
+            (x_left + w_sym + w_tol, y1),
+            dxfattribs={"layer": "5_DIMENSION", "color": 3},
+        )
+
+    cx, cy = x_left + 0.5 * w_sym, y_mid
+    slant_tan = math.tan(math.radians(60.0))
+
+    if sym_key == "CONCENTRIC":
+        msp.add_circle((cx, cy), 1.38, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+        msp.add_circle((cx, cy), 0.66, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+    elif sym_key == "CYLINDRICITY":
+        msp.add_circle((cx, cy), 0.88, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+        dy_c = 1.32
+        dx_c = dy_c / slant_tan
+        for sgn in (-1.0, 1.0):
+            x_off = sgn * 1.12
+            msp.add_line(
+                (cx + x_off - dx_c, cy - dy_c),
+                (cx + x_off + dx_c, cy + dy_c),
+                dxfattribs={"layer": "5_DIMENSION", "color": 3},
+            )
+    elif sym_key == "CIRCULARITY":
+        msp.add_circle((cx, cy), 1.25, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+    elif sym_key == "FLATNESS":
+        msp.add_lwpolyline(
+            [(cx - 1.45, cy - 0.85), (cx + 0.55, cy - 0.85), (cx + 1.45, cy + 0.85), (cx - 0.55, cy + 0.85)],
+            close=True,
+            dxfattribs={"layer": "5_DIMENSION", "color": 3},
+        )
+    elif sym_key == "PARALLEL":
+        dy_p = 1.32
+        dx_p = dy_p / slant_tan
+        for sgn in (-1.0, 1.0):
+            x_off = sgn * 0.68
+            msp.add_line(
+                (cx + x_off - dx_p, cy - dy_p),
+                (cx + x_off + dx_p, cy + dy_p),
+                dxfattribs={"layer": "5_DIMENSION", "color": 3},
+            )
+    elif sym_key == "PERPENDICULAR":
+        msp.add_line((cx - 1.35, cy - 1.20), (cx + 1.35, cy - 1.20), dxfattribs={"layer": "5_DIMENSION", "color": 3})
+        msp.add_line((cx, cy - 1.20), (cx, cy + 1.30), dxfattribs={"layer": "5_DIMENSION", "color": 3})
+    elif sym_key in ("RUNOUT", "TOTAL_RUNOUT"):
+        def _draw_runout_arrow(p_start: Tuple[float, float], p_end: Tuple[float, float]) -> None:
+            msp.add_line(p_start, p_end, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+            vx, vy = p_end[0] - p_start[0], p_end[1] - p_start[1]
+            ang_a = math.atan2(vy, vx)
+            barb_len = 0.85
+            for b_off in (math.radians(155.0), math.radians(-155.0)):
+                msp.add_line(
+                    p_end,
+                    (p_end[0] + barb_len * math.cos(ang_a + b_off), p_end[1] + barb_len * math.sin(ang_a + b_off)),
+                    dxfattribs={"layer": "5_DIMENSION", "color": 3},
+                )
+
+        if sym_key == "RUNOUT":
+            _draw_runout_arrow((cx - 0.80, cy - 1.25), (cx + 0.75, cy + 1.25))
+        else:
+            msp.add_line((cx - 1.35, cy - 1.25), (cx + 0.35, cy - 1.25), dxfattribs={"layer": "5_DIMENSION", "color": 3})
+            _draw_runout_arrow((cx - 1.35, cy - 1.25), (cx - 0.15, cy + 1.25))
+            _draw_runout_arrow((cx + 0.35, cy - 1.25), (cx + 1.55, cy + 1.25))
+
+    msp.add_text(tol_clean, dxfattribs={"height": 2.25, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+        (x_left + w_sym + 0.5 * w_tol, y_mid), align=TextEntityAlignment.MIDDLE_CENTER
+    )
+    if datum_clean:
+        msp.add_text(datum_clean, dxfattribs={"height": 2.25, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+            (x_left + w_sym + w_tol + 0.5 * w_dat, y_mid), align=TextEntityAlignment.MIDDLE_CENTER
+        )
+
+    if anchor_pt is not None:
+        ax, ay = float(anchor_pt[0]), float(anchor_pt[1])
+        if ax < x_left - 0.05:
+            p_conn = (x_left, y_mid)
+            p_elbow = (ax, y_mid)
+        elif ax > x_left + w_all + 0.05:
+            p_conn = (x_left + w_all, y_mid)
+            p_elbow = (ax, y_mid)
+        else:
+            p_conn = (0.5 * (x_left + x_left + w_all), y1 if ay >= y_mid else y0)
+            p_elbow = (p_conn[0], ay) if abs(ay - p_conn[1]) > 0.1 else p_conn
+
+        if math.hypot(p_elbow[0] - p_conn[0], p_elbow[1] - p_conn[1]) > 0.05:
+            msp.add_line(p_conn, p_elbow, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+            last_pt = p_elbow
+        else:
+            last_pt = p_conn
+        dx_a, dy_a = ax - last_pt[0], ay - last_pt[1]
+        if math.hypot(dx_a, dy_a) > 0.05:
+            end_pt = _draw_dxf_arrow(msp, (ax, ay), (dx_a, dy_a), size=2.4) if arrow_tip else (ax, ay)
+            msp.add_line(last_pt, end_pt, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+
+    return (x_left, y0, x_left + w_all, y1)
+
+
+def _draw_dxf_datum_flag(
+    msp: Any,
+    tip: Tuple[float, float],
+    letter: str,
+    direction: str = "down",
+    stem_len: float = 5.6,
+    box_size: float = 4.5,
+) -> Tuple[float, float, float, float]:
+    """
+    Draw GB/T 1182-2018 solid datum triangle + stem + square boxed letter in 4 directions
+    ('up', 'down', 'left', 'right'). Returns datum square bbox (bx0, by0, bx1, by1).
+    """
+    d_norm = str(direction or "down").strip().lower()
+    dirs = {"down": (0.0, -1.0), "up": (0.0, 1.0), "left": (-1.0, 0.0), "right": (1.0, 0.0)}
+    if d_norm not in dirs:
+        raise ValueError(f"Unsupported datum flag direction {direction!r}; expected one of {tuple(dirs)}.")
+    let = str(letter or "").strip().upper()
+    if not re.match(r"^[A-Z]$", let):
+        raise ValueError(f"Datum letter must be a single uppercase A-Z, got {letter!r}.")
+
+    ux, uy = dirs[d_norm]
+    px, py = -uy, ux
+    x, y = float(tip[0]), float(tip[1])
+    tri_h = 2.1
+    half_base = 1.3
+    tri = [
+        (x - px * half_base, y - py * half_base),
+        (x + px * half_base, y + py * half_base),
+        (x + ux * tri_h, y + uy * tri_h),
+    ]
+    h_t = msp.add_hatch(color=7, dxfattribs={"layer": "5_DIMENSION"})
+    h_t.set_solid_fill(color=7)
+    h_t.paths.add_polyline_path(tri, is_closed=True)
+
+    p_apex = (x + ux * tri_h, y + uy * tri_h)
+    p_stem_end = (x + ux * stem_len, y + uy * stem_len)
+    msp.add_line(p_apex, p_stem_end, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+
+    bcx = p_stem_end[0] + ux * (0.5 * box_size)
+    bcy = p_stem_end[1] + uy * (0.5 * box_size)
+    half_b = 0.5 * box_size
+    bx0, by0, bx1, by1 = bcx - half_b, bcy - half_b, bcx + half_b, bcy + half_b
+    msp.add_lwpolyline(
+        [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)],
+        close=True,
+        dxfattribs={"layer": "5_DIMENSION", "color": 3},
+    )
+    msp.add_text(let, dxfattribs={"height": 2.35, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+        (bcx, bcy), align=TextEntityAlignment.MIDDLE_CENTER
+    )
+    return (bx0, by0, bx1, by1)
+
+
+def _dxf_seg_intersects_box(
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+) -> bool:
+    """Liang-Barsky 2D segment-vs-AABB intersection test."""
+    x1, y1 = float(p1[0]), float(p1[1])
+    x2, y2 = float(p2[0]), float(p2[1])
+    if max(x1, x2) < bx0 or min(x1, x2) > bx1 or max(y1, y2) < by0 or min(y1, y2) > by1:
+        return False
+    dx, dy = x2 - x1, y2 - y1
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x1 - bx0), (dx, bx1 - x1), (-dy, y1 - by0), (dy, by1 - y1)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
+def _postprocess_dxf_anti_collision(doc: Any) -> None:
+    """
+    Post-process DXF modelspace prior to save:
+      1) Split horizontal 3_AXIS centerlines where 6_TEXT labels cross the centerline;
+      2) Shift tilted radial R* labels colliding with 2_CONTOUR / 5_DIMENSION polylines
+         along their ray direction and extend the matching radial dimension line.
+    """
+    if ezdxf_bbox is None:
+        return
+    msp = doc.modelspace()
+    cache = ezdxf_bbox.Cache()
+
+    # 1. Split horizontal 3_AXIS centerlines around intersecting 6_TEXT bounding boxes
+    axis_lines = [
+        e for e in list(msp)
+        if e.dxftype() == "LINE"
+        and e.dxf.layer == "3_AXIS"
+        and abs(float(e.dxf.start.y) - float(e.dxf.end.y)) < 1e-4
+        and abs(float(e.dxf.end.x) - float(e.dxf.start.x)) > 5.0
+    ]
+    if axis_lines:
+        txt_boxes: List[Tuple[float, float, float, float]] = []
+        for e in msp:
+            if e.dxftype() in ("TEXT", "MTEXT") and e.dxf.layer == "6_TEXT":
+                eb = ezdxf_bbox.extents([e], fast=False, cache=cache)
+                if eb.has_data:
+                    txt_boxes.append((eb.extmin.x - 1.0, eb.extmin.y - 0.4, eb.extmax.x + 1.0, eb.extmax.y + 0.4))
+        for ax in axis_lines:
+            ay = float(ax.dxf.start.y)
+            ax0, ax1 = sorted((float(ax.dxf.start.x), float(ax.dxf.end.x)))
+            cuts = [(bx0, bx1) for bx0, by0, bx1, by1 in txt_boxes if by0 <= ay <= by1 and bx1 > ax0 and bx0 < ax1]
+            if not cuts:
+                continue
+            cuts.sort()
+            merged: List[Tuple[float, float]] = []
+            for c0, c1 in cuts:
+                if merged and c0 <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], c1))
+                else:
+                    merged.append((c0, c1))
+            segs_keep: List[Tuple[float, float]] = []
+            cur = ax0
+            for c0, c1 in merged:
+                if c0 - cur > 1.0:
+                    segs_keep.append((cur, min(c0, ax1)))
+                cur = max(cur, c1)
+            if ax1 - cur > 1.0:
+                segs_keep.append((cur, ax1))
+            attribs = {"layer": "3_AXIS", "color": getattr(ax.dxf, "color", 1)}
+            msp.delete_entity(ax)
+            for s0, s1 in segs_keep:
+                msp.add_line((s0, ay), (s1, ay), dxfattribs=attribs)
+
+    # 2. Shift any tilted radial R<radius> text whose bbox hits contour/arrowhead away along its ray
+    obs_segs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    for e in msp:
+        if e.dxftype() == "LWPOLYLINE" and e.dxf.layer in ("0_VISIBLE", "2_CONTOUR", "5_DIMENSION"):
+            pts = [(float(p[0]), float(p[1])) for p in e.get_points()]
+            if e.closed and len(pts) > 1:
+                pts = pts + [pts[0]]
+            for a, b in zip(pts, pts[1:]):
+                obs_segs.append((a, b))
+
+    for e in msp:
+        if e.dxftype() != "TEXT" or e.dxf.layer != "6_TEXT":
+            continue
+        t = e.dxf.text.strip()
+        rot = float(getattr(e.dxf, "rotation", 0.0))
+        if not re.match(r"^R\d", t) or not (1.0 < abs(rot) < 89.0):
+            continue
+        eb = ezdxf_bbox.extents([e], fast=False, cache=cache)
+        if not eb.has_data:
+            continue
+        hit_xs = [
+            0.5 * (a[0] + b[0])
+            for a, b in obs_segs
+            if _dxf_seg_intersects_box(a, b, eb.extmin.x - 0.1, eb.extmin.y - 0.1, eb.extmax.x + 0.1, eb.extmax.y + 0.1)
+        ]
+        if not hit_xs:
+            continue
+        ux, uy = math.cos(math.radians(rot)), math.sin(math.radians(rot))
+        if ux < 0.0:
+            ux, uy = -ux, -uy
+        align_mode, p_al, _ = e.get_placement()
+        hit_cx = sum(hit_xs) / len(hit_xs)
+        sgn = -1.0 if hit_cx >= float(p_al[0]) else 1.0
+        shift = 6.2 * sgn
+        new_x = float(p_al[0]) + shift * ux
+        new_y = float(p_al[1]) + shift * uy
+        e.set_placement((new_x, new_y), align=align_mode)
+        for le in msp:
+            if le.dxftype() != "LINE" or le.dxf.layer != "5_DIMENSION":
+                continue
+            sx, sy = float(le.dxf.start.x), float(le.dxf.start.y)
+            ex, ey = float(le.dxf.end.x), float(le.dxf.end.y)
+            llen = math.hypot(ex - sx, ey - sy)
+            if llen < 6.0:
+                continue
+            lux, luy = (ex - sx) / llen, (ey - sy) / llen
+            if abs(lux * ux + luy * uy) < 0.998:
+                continue
+            perp = abs((float(p_al[0]) - sx) * luy - (float(p_al[1]) - sy) * lux)
+            if perp > 3.0:
+                continue
+            if sx <= ex:
+                if new_x - 6.8 < sx:
+                    le.dxf.start = (sx - 6.5 * ux, sy - 6.5 * uy, 0.0)
+            else:
+                if new_x - 6.8 < ex:
+                    le.dxf.end = (ex - 6.5 * ux, ey - 6.5 * uy, 0.0)
+
+
+_FORBIDDEN_DRAWING_CHATTER = (
+    "已取消", "取消", "删除", "无用", "做法A", "做法B", "做法 A", "做法 B",
+    "方案A", "方案B", "方案 A", "方案 B", "原方案", "原设计", "原图纸", "初版", "旧版",
+    "无倒扣", "无轴向倒扣", "防卡滞", "消除锐角",
+    "Drop-in", "drop-in", "Option A", "Option B", "Practice B", "Practices-B", "Practice-B",
+    "cancelled", "canceled",
+)
+
+
+def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
+    """
+    Automated DXF geometry/annotation collision & production-blueprint purity gate checking:
+      - leader_shoulder_overhang
+      - contour_collision (0_VISIBLE / 2_CONTOUR)
+      - table_collision (1_TABLE)
+      - axis_cross (3_AXIS)
+      - centering_tick_collision (left GB/T centering tick at X=28.5, Y=105)
+      - invalid_hatch_angle
+      - border_overflow
+      - balloon_leader_cross
+      - unprofessional_note_chatter
+      - mechanical_optical_roughness
+      - callout_dim_crossing
+      - radius_leader_crossing
+      - roughness_leader_collision
+      - iso286_fit_deviation_mismatch
+      - gdt_missing_datum_reference / gdt_unexpected_datum_on_form
+      - gdt_missing_datum_flag / gdt_duplicate_datum_letter
+      - gdt_table_view_mismatch
+      - gdt_datum_attachment_invalid
+      - mechanical_missing_cylindricity
+      - axial_dimension_chain_unclosed / axial_dimension_chain_overconstrained
+    """
+    if not EZDXF_AVAILABLE or ezdxf is None or ezdxf_bbox is None:
+        return {"status": "error", "file": os.path.basename(dxf_path), "issue_count": 1, "issues": [{"type": "dependency", "text": "", "detail": "ezdxf unavailable"}]}
+
+    doc = ezdxf.readfile(dxf_path)
+    msp = doc.modelspace()
+    cache = ezdxf_bbox.Cache()
+
+    texts: List[Tuple[str, str, Tuple[float, float, float, float], float]] = []
+    segs_by_layer: Dict[str, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
+    diag_leader_stems: List[Tuple[Tuple[float, float], Tuple[float, float], str]] = []
+    horiz_cands: List[Tuple[Tuple[float, float], Tuple[float, float], str]] = []
+
+    def _add_seg(lay: str, p1: Tuple[float, float], p2: Tuple[float, float]) -> None:
+        segs_by_layer.setdefault(lay, []).append((p1, p2))
+        if lay in ("4_LEADER", "5_DIMENSION", "6_TEXT"):
+            dx = abs(p2[0] - p1[0])
+            dy = abs(p2[1] - p1[1])
+            seg_len = math.hypot(dx, dy)
+            if dy < 0.05 and dx >= 4.0:
+                horiz_cands.append((p1, p2, lay))
+            elif seg_len >= 4.0:
+                ang = math.degrees(math.atan2(dy, dx))
+                if 10.0 <= ang <= 80.0:
+                    diag_leader_stems.append((p1, p2, lay))
+
+    for e in msp:
+        tp = e.dxftype()
+        lay = str(getattr(e.dxf, "layer", ""))
+        if tp in ("TEXT", "MTEXT"):
+            raw = e.dxf.text if tp == "TEXT" else e.plain_text()
+            if not raw.strip():
+                continue
+            eb = ezdxf_bbox.extents([e], fast=False, cache=cache)
+            if eb.has_data:
+                rot = float(getattr(e.dxf, "rotation", 0.0)) if tp == "TEXT" else 0.0
+                texts.append((raw, lay, (eb.extmin.x, eb.extmin.y, eb.extmax.x, eb.extmax.y), rot))
+        elif tp == "LINE":
+            _add_seg(lay, (float(e.dxf.start.x), float(e.dxf.start.y)), (float(e.dxf.end.x), float(e.dxf.end.y)))
+        elif tp == "LWPOLYLINE":
+            pts = [(float(p[0]), float(p[1])) for p in e.get_points()]
+            if e.closed and len(pts) > 1:
+                pts = pts + [pts[0]]
+            for a, b in zip(pts, pts[1:]):
+                _add_seg(lay, a, b)
+
+    # Identify leader shoulders: all 4_LEADER horizontal segs + 5_DIMENSION/6_TEXT horizontal segs meeting a diagonal stem
+    shoulders: List[Tuple[float, float, float]] = []
+    for p1, p2, lay in horiz_cands:
+        sx1, sx2 = sorted((p1[0], p2[0]))
+        sy = 0.5 * (p1[1] + p2[1])
+        if lay == "4_LEADER":
+            shoulders.append((sx1, sx2, sy))
+            continue
+        connected = False
+        for d1, d2, _ in diag_leader_stems:
+            for ep in ((sx1, sy), (sx2, sy)):
+                if math.hypot(d1[0] - ep[0], d1[1] - ep[1]) < 0.25 or math.hypot(d2[0] - ep[0], d2[1] - ep[1]) < 0.25:
+                    connected = True
+                    break
+            if connected:
+                break
+        if connected:
+            shoulders.append((sx1, sx2, sy))
+
+    issues: List[Dict[str, Any]] = []
+    for raw, lay, (x1, y1, x2, y2), rot in texts:
+        # 1. Leader shoulder overhang
+        if abs(rot) <= 1.0 and not (y1 > 190.0 and x1 > 270.0):
+            for sx1, sx2, sy in shoulders:
+                if (0.0 <= y1 - sy <= 2.2) or (0.0 <= sy - y2 <= 2.2):
+                    if min(x2, sx2) - max(x1, sx1) > 2.0:
+                        if x1 < sx1 - 0.6 or x2 > sx2 + 0.6:
+                            issues.append({
+                                "type": "leader_shoulder_overhang",
+                                "text": raw,
+                                "detail": f"x=[{x1:.2f},{x2:.2f}] overhangs shoulder [{sx1:.2f},{sx2:.2f}] at y={sy:.2f}",
+                            })
+
+        # 2. Contour collision (0_VISIBLE / 2_CONTOUR)
+        for c_lay in ("0_VISIBLE", "2_CONTOUR"):
+            for p1, p2 in segs_by_layer.get(c_lay, ()):
+                if _dxf_seg_intersects_box(p1, p2, x1 - 0.05, y1 - 0.05, x2 + 0.05, y2 + 0.05):
+                    issues.append({
+                        "type": "contour_collision",
+                        "text": raw,
+                        "detail": f"intersects {c_lay} segment {p1}->{p2}",
+                    })
+                    break
+
+        # 3. Table line crossing interior of 6_TEXT bbox (1_TABLE)
+        if x2 - x1 > 0.5 and y2 - y1 > 0.5:
+            for p1, p2 in segs_by_layer.get("1_TABLE", ()):
+                if _dxf_seg_intersects_box(p1, p2, x1 + 0.25, y1 + 0.25, x2 - 0.25, y2 - 0.25):
+                    issues.append({
+                        "type": "table_collision",
+                        "text": raw,
+                        "detail": f"crosses 1_TABLE line {p1}->{p2}",
+                    })
+                    break
+
+        # 4. Centerline crossing interior of 6_TEXT bbox (3_AXIS)
+        if x2 - x1 > 0.4 and y2 - y1 > 0.7:
+            for p1, p2 in segs_by_layer.get("3_AXIS", ()):
+                if _dxf_seg_intersects_box(p1, p2, x1 + 0.2, y1 + 0.35, x2 - 0.2, y2 - 0.35):
+                    issues.append({
+                        "type": "axis_cross",
+                        "text": raw,
+                        "detail": f"crossed by 3_AXIS centerline {p1}->{p2}",
+                    })
+                    break
+
+        # 5. Left GB/T 14689 centering tick collision (X=28.5, Y=105)
+        in_top_left_table = (x1 >= 23.0 and x2 <= 122.0 and y1 >= 115.0)
+        if not in_top_left_table and x1 < 29.5 and y2 > 103.5 and y1 < 106.5:
+            issues.append({
+                "type": "centering_tick_collision",
+                "text": raw,
+                "detail": f"touches left centering tick x=[{x1:.2f},{x2:.2f}] y=[{y1:.2f},{y2:.2f}]",
+            })
+
+    # 6. Invalid ANSI31 hatch angle (passing raw 45/135 produces vertical 90° or horizontal 0° hatching)
+    for e in msp:
+        if e.dxftype() == "HATCH":
+            pat_name = str(getattr(e.dxf, "pattern_name", "") or "").upper()
+            if pat_name == "ANSI31":
+                ang = float(getattr(e.dxf, "pattern_angle", 0.0))
+                if abs((ang % 90.0) - 45.0) < 5.0:
+                    issues.append({
+                        "type": "invalid_hatch_angle",
+                        "text": "ANSI31",
+                        "detail": f"ANSI31 raw pattern angle={ang:.1f} renders illegal vertical/horizontal lines; use _draw_dxf_metal_hatch",
+                    })
+
+    # 6b. Frame right/top border overflow for 6_TEXT (inner frame X=25..292, Y=5..205)
+    for raw, lay, (x1, y1, x2, y2), rot in texts:
+        in_tb_title = (x1 >= 242.0 and y2 <= 54.0)
+        x_lim = 291.9 if in_tb_title else 291.4
+        if lay == "6_TEXT" and x1 >= 21.0 and (x2 > x_lim or y2 > 204.4):
+            issues.append({
+                "type": "border_overflow",
+                "text": raw,
+                "detail": f"text box [{x1:.2f},{y1:.2f},{x2:.2f},{y2:.2f}] crosses inner A4 frame [25..292, 5..205]",
+            })
+
+    # 7. Balloon leader crossings (leader vs leader OR leader crossing horizontal dimension span lines)
+    def _proper_seg_intersect(a1: Tuple[float, float], a2: Tuple[float, float], b1: Tuple[float, float], b2: Tuple[float, float]) -> bool:
+        ax, ay = a2[0] - a1[0], a2[1] - a1[1]
+        bx, by = b2[0] - b1[0], b2[1] - b1[1]
+        den = ax * by - ay * bx
+        if abs(den) < 1e-9:
+            return False
+        dx, dy = b1[0] - a1[0], b1[1] - a1[1]
+        t = (dx * by - dy * bx) / den
+        u = (dx * ay - dy * ax) / den
+        return (0.02 < t < 0.98) and (0.02 < u < 0.98)
+
+    bal_circles: List[Tuple[Tuple[float, float], float]] = []
+    dot_circles: List[Tuple[float, float]] = []
+    dim_lines_5: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    for e in msp:
+        if str(getattr(e.dxf, "layer", "")) != "5_DIMENSION":
+            continue
+        if e.dxftype() == "CIRCLE":
+            cc = (float(e.dxf.center.x), float(e.dxf.center.y))
+            rr = float(e.dxf.radius)
+            if 2.5 <= rr <= 3.6:
+                bal_circles.append((cc, rr))
+            elif 0.3 <= rr <= 0.9:
+                dot_circles.append(cc)
+        elif e.dxftype() == "LINE":
+            dim_lines_5.append((
+                (float(e.dxf.start.x), float(e.dxf.start.y)),
+                (float(e.dxf.end.x), float(e.dxf.end.y)),
+            ))
+
+    bal_leaders: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    other_horiz_dims: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    for s_pt, e_pt in dim_lines_5:
+        on_bal_s = any(abs(math.hypot(s_pt[0] - c[0], s_pt[1] - c[1]) - r) < 0.25 for c, r in bal_circles)
+        on_bal_e = any(abs(math.hypot(e_pt[0] - c[0], e_pt[1] - c[1]) - r) < 0.25 for c, r in bal_circles)
+        on_dot_s = any(math.hypot(s_pt[0] - d[0], s_pt[1] - d[1]) < 0.25 for d in dot_circles)
+        on_dot_e = any(math.hypot(e_pt[0] - d[0], e_pt[1] - d[1]) < 0.25 for d in dot_circles)
+        if (on_bal_s and on_dot_e) or (on_bal_e and on_dot_s):
+            bal_leaders.append((s_pt, e_pt))
+        elif abs(s_pt[1] - e_pt[1]) < 0.05 and abs(s_pt[0] - e_pt[0]) >= 6.0:
+            other_horiz_dims.append((s_pt, e_pt))
+
+    for i in range(len(bal_leaders)):
+        for j in range(i + 1, len(bal_leaders)):
+            if _proper_seg_intersect(bal_leaders[i][0], bal_leaders[i][1], bal_leaders[j][0], bal_leaders[j][1]):
+                issues.append({
+                    "type": "balloon_leader_cross",
+                    "text": "balloon",
+                    "detail": f"balloon leader {bal_leaders[i]} crosses {bal_leaders[j]}",
+                })
+        for hd in other_horiz_dims:
+            if _proper_seg_intersect(bal_leaders[i][0], bal_leaders[i][1], hd[0], hd[1]):
+                issues.append({
+                    "type": "balloon_leader_cross",
+                    "text": "balloon",
+                    "detail": f"balloon leader {bal_leaders[i]} crosses dimension span line {hd}",
+                })
+
+    # 8. Production-blueprint hygiene: forbid canceled-feature/revision-history chatter
+    for raw, _, _, _ in texts:
+        for tok in _FORBIDDEN_DRAWING_CHATTER:
+            if tok in raw:
+                issues.append({
+                    "type": "unprofessional_note_chatter",
+                    "text": raw,
+                    "detail": f"contains non-production revision/chatter token {tok!r}",
+                })
+                break
+
+    # 9. Mechanical drawing template purity: forbid optical 0.05 roughness and "光学材料" header
+    bname_upper = os.path.basename(dxf_path).upper()
+    mech_keywords = ("主镜筒", "调心内框", "阶梯隔圈", "定心套筒", "前压圈", "后压圈", "机械总装", "6061-T6", "黄铜")
+    is_mechanical_dwg = ("-M" in bname_upper) or any(
+        any(kw in raw for kw in mech_keywords)
+        for raw, _, (x1, y1, x2, y2), _ in texts
+        if (x1 >= 200.0 and y2 <= 54.0) or y1 >= 188.0
+    )
+    if is_mechanical_dwg:
+        for raw, _, (x1, y1, x2, y2), _ in texts:
+            rs = raw.strip()
+            if rs == "0.05" and x1 > 270.0 and y1 > 188.0:
+                issues.append({
+                    "type": "mechanical_optical_roughness",
+                    "text": rs,
+                    "detail": "mechanical drawing carries optical '0.05' top-right roughness instead of '3.2'",
+                })
+            elif rs == "光学材料":
+                issues.append({
+                    "type": "mechanical_optical_roughness",
+                    "text": rs,
+                    "detail": "mechanical part drawing carries '光学材料' title-block header instead of '材料'",
+                })
+
+    # 12. Local surface roughness symbols (identify first so we don't treat their 60-deg leg as a callout stem)
+    rough_segs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    rough_text_boxes: List[Tuple[float, float, float, float]] = []
+    cand_r = []
+    for lay_r in ("5_DIMENSION", "6_TEXT"):
+        for p1, p2 in segs_by_layer.get(lay_r, ()):
+            llen = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+            if 1.5 <= llen <= 9.5:
+                cand_r.append((p1, p2, llen))
+    for p1, p2, l1 in cand_r:
+        ang1 = math.degrees(math.atan2(p2[1] - p1[1], p2[0] - p1[0]))
+        if not (112.0 <= ang1 <= 128.0):
+            continue
+        x0, y0 = p1
+        if x0 > 270.0 and y0 > 188.0:
+            continue
+        # Look for matching ~60 deg extended right leg starting at the same tip (x0, y0)
+        for q1, q2, l2 in cand_r:
+            if math.hypot(q1[0] - x0, q1[1] - y0) < 0.25:
+                ang2 = math.degrees(math.atan2(q2[1] - q1[1], q2[0] - q1[0]))
+                if 52.0 <= ang2 <= 68.0 and l2 >= l1 * 1.3:
+                    rough_segs.extend([(p1, p2), (q1, q2), (p2, (x0 + (p2[1] - y0) / math.sqrt(3.0), p2[1]))])
+                    # Record actual Ra value text bbox if present near the top bar
+                    for _, lay_t, (tx1, ty1, tx2, ty2), _ in texts:
+                        if lay_t == "6_TEXT" and (x0 - 6.0 <= tx2 <= q2[0] + 2.0) and (p2[1] - 0.5 <= ty1 <= q2[1] + 2.5):
+                            rough_text_boxes.append((tx1 - 0.3, ty1 - 0.2, tx2 + 0.3, ty2 + 0.2))
+                    break
+
+    rough_seg_set = set(rough_segs)
+
+    # Identify diagonal callout leader stems connected to a horizontal shoulder (exclude roughness strokes)
+    callout_stems: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    for d1, d2, _ in diag_leader_stems:
+        if (d1, d2) in rough_seg_set or (d2, d1) in rough_seg_set:
+            continue
+        if any(
+            (math.hypot(d1[0] - ep[0], d1[1] - ep[1]) < 0.25 or math.hypot(d2[0] - ep[0], d2[1] - ep[1]) < 0.25)
+            for sx1, sx2, sy in shoulders
+            for ep in ((sx1, sy), (sx2, sy))
+        ):
+            callout_stems.append((d1, d2))
+
+    # Linear dimension horizontal span lines (exclude leader shoulders & vertical-OD extension lines)
+    linear_dim_spans = []
+    for s_pt, e_pt in other_horiz_dims:
+        hy = 0.5 * (s_pt[1] + e_pt[1])
+        hx1, hx2 = sorted((s_pt[0], e_pt[0]))
+        if any(
+            abs(hy - sy) < 0.1 and min(hx2, sx2) - max(hx1, sx1) > 1.0
+            for sx1, sx2, sy in shoulders
+        ):
+            continue
+        has_dim_text_above = any(
+            abs(rot) <= 1.0
+            and lay == "6_TEXT"
+            and (0.0 <= ty1 - hy <= 2.2)
+            and min(hx2, tx2) - max(hx1, tx1) > 1.0
+            for _, lay, (tx1, ty1, tx2, ty2), rot in texts
+        )
+        if has_dim_text_above:
+            linear_dim_spans.append((s_pt, e_pt))
+
+    # 10. Callout leader crossing horizontal linear dimension span lines
+    for cs_a, cs_b in callout_stems:
+        for ds_a, ds_b in linear_dim_spans:
+            if _proper_seg_intersect(cs_a, cs_b, ds_a, ds_b):
+                issues.append({
+                    "type": "callout_dim_crossing",
+                    "text": "leader",
+                    "detail": f"callout stem {(cs_a, cs_b)} crosses linear dimension line {(ds_a, ds_b)}",
+                })
+
+    # 11. Slanted R<radius> radial dimension lines crossing each other
+    rad_labels = [
+        (idx, raw.strip(), (0.5 * (x1 + x2), 0.5 * (y1 + y2)), rot)
+        for idx, (raw, _, (x1, y1, x2, y2), rot) in enumerate(texts)
+        if re.match(r"^R\d", raw.strip()) and 1.0 < abs(rot) < 89.0
+    ]
+    rad_segs_by_label: Dict[int, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
+    for s_pt, e_pt in dim_lines_5:
+        llen = math.hypot(e_pt[0] - s_pt[0], e_pt[1] - s_pt[1])
+        if llen < 6.0:
+            continue
+        lux, luy = (e_pt[0] - s_pt[0]) / llen, (e_pt[1] - s_pt[1]) / llen
+        for l_idx, _, (cx, cy), rot in rad_labels:
+            ux, uy = math.cos(math.radians(rot)), math.sin(math.radians(rot))
+            if abs(lux * ux + luy * uy) < 0.992:
+                continue
+            perp = abs((cx - s_pt[0]) * luy - (cy - s_pt[1]) * lux)
+            if perp <= 3.5:
+                rad_segs_by_label.setdefault(l_idx, []).append((s_pt, e_pt))
+                break
+
+    rad_keys = sorted(rad_segs_by_label.keys())
+    for i in range(len(rad_keys)):
+        for j in range(i + 1, len(rad_keys)):
+            for sa in rad_segs_by_label[rad_keys[i]]:
+                for sb in rad_segs_by_label[rad_keys[j]]:
+                    if _proper_seg_intersect(sa[0], sa[1], sb[0], sb[1]):
+                        issues.append({
+                            "type": "radius_leader_crossing",
+                            "text": "R",
+                            "detail": f"radial dimension lines {sa} and {sb} cross each other",
+                        })
+
+    # 12b. Local surface roughness symbols colliding with callout leader stems/shoulders
+
+    for rs_a, rs_b in rough_segs:
+        for cs_a, cs_b in callout_stems:
+            if _proper_seg_intersect(rs_a, rs_b, cs_a, cs_b):
+                issues.append({
+                    "type": "roughness_leader_collision",
+                    "text": "Ra",
+                    "detail": f"roughness symbol stroke {(rs_a, rs_b)} crosses callout stem {(cs_a, cs_b)}",
+                })
+        for sx1, sx2, sy in shoulders:
+            if _proper_seg_intersect(rs_a, rs_b, (sx1, sy), (sx2, sy)):
+                issues.append({
+                    "type": "roughness_leader_collision",
+                    "text": "Ra",
+                    "detail": f"roughness symbol stroke {(rs_a, rs_b)} crosses shoulder {((sx1, sy), (sx2, sy))}",
+                })
+    for rb in rough_text_boxes:
+        for cs_a, cs_b in callout_stems:
+            if _dxf_seg_intersects_box(cs_a, cs_b, *rb):
+                issues.append({
+                    "type": "roughness_leader_collision",
+                    "text": "Ra",
+                    "detail": f"callout stem {(cs_a, cs_b)} intrudes roughness value box {rb}",
+                })
+
+    # 13. ISO 286-2 fit-vs-deviation consistency (inline and rotated vertical OD/ID dimensions)
+    fit_inline_re_a = re.compile(
+        r"[ΦØ]\s*(\d+(?:\.\d+)?)\s*(H[5-8]|h[5-7]|g[56]|f[67])\s*[\(（]\s*([+-]?\d+(?:\.\d+)?)\s*/\s*([+-]?\d+(?:\.\d+)?)\s*[\)）]"
+    )
+    fit_inline_re_b = re.compile(
+        r"[ΦØ]\s*(\d+(?:\.\d+)?)\s*[\(（]\s*([+-]?\d+(?:\.\d+)?)\s*/\s*([+-]?\d+(?:\.\d+)?)\s*[\)）]\s*[\(（]\s*(H[5-8]|h[5-7]|g[56]|f[67])(?![0-9A-Za-z])"
+    )
+    vert_fit_main_re = re.compile(r"^[ΦØ]\s*(\d+(?:\.\d+)?)\s+(H[5-8]|h[5-7]|g[56]|f[67])$")
+    vert_dev_re = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+
+    vert_dev_cands: List[Tuple[str, float, float, float, float, float]] = []
+    for raw, lay, (tx1, ty1, tx2, ty2), rot in texts:
+        rs = raw.strip()
+        for m in fit_inline_re_a.finditer(rs):
+            nom, fcls, u_s, l_s = float(m.group(1)), m.group(2), float(m.group(3)), float(m.group(4))
+            try:
+                chk = validate_iso286_fit_notation(nom, fcls, u_s, l_s)
+                if not chk["valid"]:
+                    issues.append({"type": "iso286_fit_deviation_mismatch", "text": rs, "detail": chk["detail"]})
+            except ValueError:
+                pass
+        for m in fit_inline_re_b.finditer(rs):
+            nom, u_s, l_s, fcls = float(m.group(1)), float(m.group(2)), float(m.group(3)), m.group(4)
+            try:
+                chk = validate_iso286_fit_notation(nom, fcls, u_s, l_s)
+                if not chk["valid"]:
+                    issues.append({"type": "iso286_fit_deviation_mismatch", "text": rs, "detail": chk["detail"]})
+            except ValueError:
+                pass
+        if lay == "6_TEXT" and abs(abs(rot) - 90.0) < 2.0 and vert_dev_re.match(rs):
+            vert_dev_cands.append((rs, tx1, ty1, tx2, ty2, 0.5 * (tx1 + tx2)))
+
+    for raw, lay, (mx1, my1, mx2, my2), rot in texts:
+        rs = raw.strip()
+        if lay != "6_TEXT" or abs(abs(rot) - 90.0) >= 2.0:
+            continue
+        m_main = vert_fit_main_re.match(rs)
+        if not m_main:
+            continue
+        nom, fcls = float(m_main.group(1)), m_main.group(2)
+        near_devs = [
+            d for d in vert_dev_cands
+            if (mx1 - 4.5 <= d[5] <= mx2 + 4.0) and (my1 - 1.5 <= d[2] <= my2 + 28.0)
+        ]
+        best_pair = None
+        best_dist = 1e9
+        for i_d in range(len(near_devs)):
+            for j_d in range(i_d + 1, len(near_devs)):
+                da, db = near_devs[i_d], near_devs[j_d]
+                if abs(da[2] - db[2]) <= 1.2 and 0.8 <= abs(da[5] - db[5]) <= 4.2:
+                    dist_y = abs(0.5 * (da[2] + db[2]) - my2)
+                    if dist_y < best_dist:
+                        best_dist = dist_y
+                        best_pair = (da, db) if da[5] <= db[5] else (db, da)
+        if best_pair is not None:
+            up_val, lo_val = float(best_pair[0][0]), float(best_pair[1][0])
+            try:
+                chk = validate_iso286_fit_notation(nom, fcls, up_val, lo_val)
+                if not chk["valid"]:
+                    issues.append({
+                        "type": "iso286_fit_deviation_mismatch",
+                        "text": f"{rs} ({best_pair[0][0]}/{best_pair[1][0]})",
+                        "detail": chk["detail"],
+                    })
+            except ValueError:
+                pass
+
+    # 14. GB/T 1182 GD&T feature control frames & datum flag completeness / attachment / table sync
+    dim_circles: List[Tuple[float, float, float]] = []
+    dim_hatches_tri: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    gdt_frames: List[Dict[str, Any]] = []
+    datum_flags: List[Dict[str, Any]] = []
+    raw_dim_lines: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    raw_dim_polys: List[Tuple[List[Tuple[float, float]], bool]] = []
+
+    for e in msp:
+        if str(getattr(e.dxf, "layer", "")) != "5_DIMENSION":
+            continue
+        tp = e.dxftype()
+        if tp == "CIRCLE":
+            dim_circles.append((float(e.dxf.center.x), float(e.dxf.center.y), float(e.dxf.radius)))
+        elif tp == "LINE":
+            raw_dim_lines.append((
+                (float(e.dxf.start.x), float(e.dxf.start.y)),
+                (float(e.dxf.end.x), float(e.dxf.end.y)),
+            ))
+        elif tp == "LWPOLYLINE":
+            pts = [(float(p[0]), float(p[1])) for p in e.get_points()]
+            raw_dim_polys.append((pts, bool(e.closed)))
+        elif tp == "HATCH":
+            for path in e.paths:
+                verts = getattr(path, "vertices", None)
+                if verts and len(verts) == 3:
+                    vpts = [(float(v[0]), float(v[1])) for v in verts]
+                    # Solid datum triangle: identify base midpoint & apex by side lengths
+                    lens = [
+                        (math.hypot(vpts[1][0] - vpts[2][0], vpts[1][1] - vpts[2][1]), vpts[0], vpts[1], vpts[2]),
+                        (math.hypot(vpts[0][0] - vpts[2][0], vpts[0][1] - vpts[2][1]), vpts[1], vpts[0], vpts[2]),
+                        (math.hypot(vpts[0][0] - vpts[1][0], vpts[0][1] - vpts[1][1]), vpts[2], vpts[0], vpts[1]),
+                    ]
+                    lens.sort(key=lambda it: abs(it[0] - 2.6))
+                    # All 3 edges are ~2.4..2.8; true base has the two equal legs meeting at apex
+                    e_pairs = [
+                        (abs(math.hypot(vpts[1][0] - vpts[0][0], vpts[1][1] - vpts[0][1]) - math.hypot(vpts[2][0] - vpts[0][0], vpts[2][1] - vpts[0][1])), vpts[0], vpts[1], vpts[2]),
+                        (abs(math.hypot(vpts[0][0] - vpts[1][0], vpts[0][1] - vpts[1][1]) - math.hypot(vpts[2][0] - vpts[1][0], vpts[2][1] - vpts[1][1])), vpts[1], vpts[0], vpts[2]),
+                        (abs(math.hypot(vpts[0][0] - vpts[2][0], vpts[0][1] - vpts[2][1]) - math.hypot(vpts[1][0] - vpts[2][0], vpts[1][1] - vpts[2][1])), vpts[2], vpts[0], vpts[1]),
+                    ]
+                    e_pairs.sort(key=lambda it: it[0])
+                    _, apex, b1, b2 = e_pairs[0]
+                    base_mid = (0.5 * (b1[0] + b2[0]), 0.5 * (b1[1] + b2[1]))
+                    dim_hatches_tri.append((base_mid, apex))
+
+    gdt_frame_boxes: List[Tuple[float, float, float, float]] = []
+    for pts, is_closed in raw_dim_polys:
+        if not is_closed or len(pts) < 4:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        fx0, fx1, fy0, fy1 = min(xs), max(xs), min(ys), max(ys)
+        fw, fh = fx1 - fx0, fy1 - fy0
+        uxs = {round(x, 2) for x in xs}
+        uys = {round(y, 2) for y in ys}
+        if len(uxs) != 2 or len(uys) != 2:
+            continue
+
+        # Detect GD&T frame
+        if 3.5 <= fh <= 7.0 and fw >= 14.0:
+            divs = sorted(
+                0.5 * (p1[0] + p2[0])
+                for p1, p2 in raw_dim_lines
+                if abs(p1[0] - p2[0]) < 0.05
+                and fx0 + 2.5 <= p1[0] <= fx1 - 2.5
+                and abs(min(p1[1], p2[1]) - fy0) < 0.2
+                and abs(max(p1[1], p2[1]) - fy1) < 0.2
+            )
+            if divs and (divs[0] - fx0) <= 7.5:
+                gdt_frame_boxes.append((fx0, fy0, fx1, fy1))
+                sx1 = divs[0]
+                sym_type = "UNKNOWN"
+                # 1. Text fallback inside symbol cell
+                for raw, lay, (tx1, ty1, tx2, ty2), _ in texts:
+                    tcx, tcy = 0.5 * (tx1 + tx2), 0.5 * (ty1 + ty2)
+                    if fx0 - 0.2 <= tcx <= sx1 + 0.2 and fy0 - 0.2 <= tcy <= fy1 + 0.2:
+                        rs_t = raw.strip()
+                        if rs_t in _GDT_SYMBOL_ALIASES:
+                            sym_type = _GDT_SYMBOL_ALIASES[rs_t]
+                            break
+                # 2. Vector primitive classifier inside symbol cell
+                if sym_type == "UNKNOWN":
+                    in_circ = [c for c in dim_circles if fx0 + 0.2 <= c[0] <= sx1 - 0.2 and fy0 + 0.2 <= c[1] <= fy1 - 0.2 and c[2] <= 2.2]
+                    in_lines = [
+                        (p1, p2)
+                        for p1, p2 in raw_dim_lines
+                        if fx0 + 0.15 <= min(p1[0], p2[0]) and max(p1[0], p2[0]) <= sx1 - 0.15
+                        and fy0 + 0.15 <= min(p1[1], p2[1]) and max(p1[1], p2[1]) <= fy1 - 0.15
+                    ]
+                    in_polys = [
+                        p_in for p_in, cl_in in raw_dim_polys
+                        if cl_in and len(p_in) >= 4
+                        and fx0 + 0.15 <= min(p[0] for p in p_in) and max(p[0] for p in p_in) <= sx1 - 0.15
+                        and fy0 + 0.15 <= min(p[1] for p in p_in) and max(p[1] for p in p_in) <= fy1 - 0.15
+                    ]
+                    horiz_in = [l for l in in_lines if abs(l[0][1] - l[1][1]) < 0.25 and abs(l[0][0] - l[1][0]) >= 1.0]
+                    vert_in = [l for l in in_lines if abs(l[0][0] - l[1][0]) < 0.25 and abs(l[0][1] - l[1][1]) >= 1.0]
+                    slant_in = [
+                        l for l in in_lines
+                        if math.hypot(l[1][0] - l[0][0], l[1][1] - l[0][1]) >= 1.4
+                        and 35.0 <= math.degrees(math.atan2(abs(l[1][1] - l[0][1]), abs(l[1][0] - l[0][0]))) <= 85.0
+                    ]
+                    barb_in = [l for l in in_lines if math.hypot(l[1][0] - l[0][0], l[1][1] - l[0][1]) < 1.2]
+                    if len(in_circ) >= 2:
+                        sym_type = "CONCENTRIC"
+                    elif len(in_circ) == 1 and len(slant_in) >= 2:
+                        sym_type = "CYLINDRICITY"
+                    elif len(in_circ) == 1:
+                        sym_type = "CIRCULARITY"
+                    elif len(in_polys) >= 1:
+                        sym_type = "FLATNESS"
+                    elif len(horiz_in) >= 1 and len(vert_in) >= 1 and not slant_in:
+                        sym_type = "PERPENDICULAR"
+                    elif len(horiz_in) >= 1 and len(slant_in) >= 2:
+                        sym_type = "TOTAL_RUNOUT"
+                    elif len(slant_in) >= 2 and not barb_in:
+                        sym_type = "PARALLEL"
+                    elif len(slant_in) >= 1:
+                        sym_type = "RUNOUT"
+
+                datum_ref = ""
+                if len(divs) >= 2:
+                    dx0 = divs[1]
+                    for raw, lay, (tx1, ty1, tx2, ty2), _ in texts:
+                        tcx, tcy = 0.5 * (tx1 + tx2), 0.5 * (ty1 + ty2)
+                        if dx0 - 0.2 <= tcx <= fx1 + 0.2 and fy0 - 0.2 <= tcy <= fy1 + 0.2:
+                            datum_ref = raw.strip().upper()
+                            break
+
+                gdt_frames.append({
+                    "sym": sym_type,
+                    "datum": datum_ref,
+                    "bbox": (fx0, fy0, fx1, fy1),
+                })
+
+                if sym_type in _GDT_DATUM_REQUIRED and not datum_ref:
+                    issues.append({
+                        "type": "gdt_missing_datum_reference",
+                        "text": sym_type,
+                        "detail": f"GD&T {sym_type} frame at ({fx0:.1f},{fy0:.1f}) lacks required datum reference",
+                    })
+                elif sym_type in _GDT_DATUM_FORBIDDEN and datum_ref:
+                    issues.append({
+                        "type": "gdt_unexpected_datum_on_form",
+                        "text": f"{sym_type} {datum_ref}",
+                        "detail": f"form tolerance {sym_type} must not reference datum {datum_ref!r}",
+                    })
+
+        # Detect datum square box
+        elif 3.5 <= fw <= 6.5 and 3.5 <= fh <= 6.5 and abs(fw - fh) <= 0.6:
+            enc_let = ""
+            for raw, lay, (tx1, ty1, tx2, ty2), _ in texts:
+                tcx, tcy = 0.5 * (tx1 + tx2), 0.5 * (ty1 + ty2)
+                if fx0 <= tcx <= fx1 and fy0 <= tcy <= fy1 and re.match(r"^[A-Z]$", raw.strip()):
+                    enc_let = raw.strip()
+                    break
+            if enc_let:
+                bcx, bcy = 0.5 * (fx0 + fx1), 0.5 * (fy0 + fy1)
+                mids = [(bcx, fy0), (bcx, fy1), (fx0, bcy), (fx1, bcy)]
+                tip_xy: Optional[Tuple[float, float]] = None
+                for p1, p2 in raw_dim_lines:
+                    for ep, oth in ((p1, p2), (p2, p1)):
+                        if any(math.hypot(ep[0] - mp[0], ep[1] - mp[1]) < 0.35 for mp in mids):
+                            for bmid, apex in dim_hatches_tri:
+                                if math.hypot(oth[0] - apex[0], oth[1] - apex[1]) < 0.65:
+                                    tip_xy = bmid
+                                    break
+                        if tip_xy is not None:
+                            break
+                    if tip_xy is not None:
+                        break
+                dir_flag = "unknown"
+                if tip_xy is not None:
+                    vx, vy = bcx - tip_xy[0], bcy - tip_xy[1]
+                    if abs(vy) >= abs(vx):
+                        dir_flag = "up" if vy > 0 else "down"
+                    else:
+                        dir_flag = "right" if vx > 0 else "left"
+                datum_flags.append({
+                    "letter": enc_let,
+                    "tip": tip_xy,
+                    "direction": dir_flag,
+                    "center": (bcx, bcy),
+                })
+
+    seen_datums: Dict[str, List[Dict[str, Any]]] = {}
+    for df in datum_flags:
+        seen_datums.setdefault(df["letter"], []).append(df)
+    for let, lst in seen_datums.items():
+        if len(lst) > 1:
+            issues.append({
+                "type": "gdt_duplicate_datum_letter",
+                "text": let,
+                "detail": f"datum letter {let!r} is defined {len(lst)} times on the same drawing",
+            })
+
+    for gf in gdt_frames:
+        dref = gf["datum"]
+        if dref and dref not in seen_datums:
+            issues.append({
+                "type": "gdt_missing_datum_flag",
+                "text": f"{gf['sym']} {dref}",
+                "detail": f"GD&T frame {gf['sym']} references datum {dref!r}, which has no datum triangle flag on drawing",
+            })
+
+    # Table-vs-view GD&T consistency on single mechanical part drawings with top-left parameter table
+    is_mech_assembly = ("M00" in bname_upper) or any(
+        any(tok in raw for tok in ("机械总装", "明细表")) for raw, _, _, _ in texts
+    )
+    if is_mechanical_dwg and not is_mech_assembly:
+        table_texts = [raw.strip() for raw, _, (tx1, ty1, tx2, ty2), _ in texts if tx2 <= 115.0 and ty1 >= 105.0]
+        if len(table_texts) >= 4:
+            table_blob = " ".join(table_texts)
+            view_syms = {gf["sym"] for gf in gdt_frames if gf["bbox"][0] > 105.0}
+            checks_tv = [
+                ("平行度", {"PARALLEL"}, "PARALLEL"),
+                ("垂直度", {"PERPENDICULAR"}, "PERPENDICULAR"),
+                ("跳动", {"RUNOUT", "TOTAL_RUNOUT"}, "RUNOUT"),
+                ("同轴度", {"CONCENTRIC"}, "CONCENTRIC"),
+                ("圆柱度", {"CYLINDRICITY"}, "CYLINDRICITY"),
+            ]
+            for kw, req_set, label_sym in checks_tv:
+                if kw in table_blob and not (view_syms & req_set):
+                    issues.append({
+                        "type": "gdt_table_view_mismatch",
+                        "text": kw,
+                        "detail": f"parameter table specifies '{kw}' but no {label_sym} GD&T frame is drawn in view",
+                    })
+
+    # Datum attachment check: CONCENTRIC / RUNOUT / TOTAL_RUNOUT axis datums must sit collinearly on vertical OD/thread dim line
+    vert_dia_dim_xs: List[float] = []
+    vert_dia_texts = [
+        (raw.strip(), (tx1, ty1, tx2, ty2))
+        for raw, lay, (tx1, ty1, tx2, ty2), rot in texts
+        if lay == "6_TEXT" and abs(abs(rot) - 90.0) < 2.0 and re.match(r"^(?:[ΦØ]|M\d)", raw.strip())
+    ]
+    for p1, p2 in raw_dim_lines:
+        if abs(p1[0] - p2[0]) < 0.08 and abs(p1[1] - p2[1]) >= 8.0:
+            vx = 0.5 * (p1[0] + p2[0])
+            vy0, vy1 = min(p1[1], p2[1]), max(p1[1], p2[1])
+            if any((vx - 6.0 <= tx1 <= vx + 2.5) and (vy0 - 2.0 <= 0.5 * (ty1 + ty2) <= vy1 + 2.0) for _, (tx1, ty1, tx2, ty2) in vert_dia_texts):
+                vert_dia_dim_xs.append(vx)
+
+    axis_datums_used = {gf["datum"] for gf in gdt_frames if gf["sym"] in ("CONCENTRIC", "RUNOUT", "TOTAL_RUNOUT") and gf["datum"]}
+    plane_datums_used = {gf["datum"] for gf in gdt_frames if gf["sym"] == "PARALLEL" and gf["datum"]}
+    overloaded = axis_datums_used & plane_datums_used
+    for ov_d in sorted(overloaded):
+        issues.append({
+            "type": "gdt_datum_attachment_invalid",
+            "text": ov_d,
+            "detail": f"datum {ov_d!r} is overloaded for both cylindrical axis (CONCENTRIC/RUNOUT) and planar end face (PARALLEL); use distinct datum letters",
+        })
+    for ax_d in sorted(axis_datums_used):
+        for df in seen_datums.get(ax_d, []):
+            tip_d = df["tip"]
+            if tip_d is None or df["direction"] not in ("up", "down") or not any(abs(tip_d[0] - vx) <= 0.9 for vx in vert_dia_dim_xs):
+                issues.append({
+                    "type": "gdt_datum_attachment_invalid",
+                    "text": ax_d,
+                    "detail": f"axis datum {ax_d!r} at {tip_d} (dir={df['direction']}) must sit collinearly on a vertical diameter/thread dimension line per GB/T 1182",
+                })
+
+    # 15. Mechanical single-part cylindricity gate (when precision ISO 286 cylindrical fit is shown in view)
+    if is_mechanical_dwg and not is_mech_assembly:
+        has_prec_fit_in_view = any(
+            tx1 > 105.0 and re.search(r"[ΦØ]\s*\d+(?:\.\d+)?\s+(H[5-8]|h[5-7]|g[56]|f[67])\b", raw.strip())
+            for raw, _, (tx1, ty1, tx2, ty2), _ in texts
+        )
+        if has_prec_fit_in_view:
+            view_syms_all = {gf["sym"] for gf in gdt_frames if gf["bbox"][0] > 105.0}
+            if "CYLINDRICITY" not in view_syms_all:
+                issues.append({
+                    "type": "mechanical_missing_cylindricity",
+                    "text": "CYLINDRICITY",
+                    "detail": "mechanical part with ISO 286 precision cylindrical fit lacks cylindricity tolerance frame in view",
+                })
+
+    # 16. Axial horizontal dimension chain closure & GB/T 4458.4 reference parentheses check
+    if is_mechanical_dwg and not is_mech_assembly:
+        hdim_val_re = re.compile(
+            r"^([\(（]?)\s*(\d+(?:\.\d+)?)\s*(?:±\s*\d+(?:\.\d+)?)?\s*([\)）]?)(?:\s*[\(（]配磨[\)）])?$"
+        )
+        h_span_lines: Dict[float, List[Tuple[float, float]]] = {}
+        v_ext_lines: List[Tuple[float, float, float]] = []
+        for p1, p2 in raw_dim_lines:
+            if abs(p1[1] - p2[1]) < 0.08 and abs(p1[0] - p2[0]) >= 3.0:
+                ym_l = round(0.5 * (p1[1] + p2[1]), 2)
+                # Exclude GD&T frame lines
+                if not any(gx0 - 0.1 <= min(p1[0], p2[0]) and max(p1[0], p2[0]) <= gx1 + 0.1 and gy0 - 0.1 <= ym_l <= gy1 + 0.1 for gx0, gy0, gx1, gy1 in gdt_frame_boxes):
+                    h_span_lines.setdefault(ym_l, []).append(tuple(sorted((p1[0], p2[0]))))
+            elif abs(p1[0] - p2[0]) < 0.08 and abs(p1[1] - p2[1]) >= 4.0:
+                vx = 0.5 * (p1[0] + p2[0])
+                if not any(gx0 - 0.1 <= vx <= gx1 + 0.1 and gy0 - 0.1 <= min(p1[1], p2[1]) and max(p1[1], p2[1]) <= gy1 + 0.1 for gx0, gy0, gx1, gy1 in gdt_frame_boxes):
+                    v_ext_lines.append((vx, min(p1[1], p2[1]), max(p1[1], p2[1])))
+
+        hdims_parsed: List[Tuple[float, float, float, float, bool, str]] = []
+        for raw, lay, (tx1, ty1, tx2, ty2), rot in texts:
+            if lay != "6_TEXT" or abs(rot) > 1.0 or tx1 <= 105.0 or ty2 <= 54.0:
+                continue
+            if any(gx0 - 0.2 <= 0.5 * (tx1 + tx2) <= gx1 + 0.2 and gy0 - 0.2 <= 0.5 * (ty1 + ty2) <= gy1 + 0.2 for gx0, gy0, gx1, gy1 in gdt_frame_boxes):
+                continue
+            if any(math.hypot(0.5 * (tx1 + tx2) - bc[0], 0.5 * (ty1 + ty2) - bc[1]) <= br + 0.5 for bc, br in bal_circles):
+                continue
+            m_hv = hdim_val_re.match(raw.strip())
+            if not m_hv:
+                continue
+            is_ref_d = bool(m_hv.group(1) and m_hv.group(3))
+            val_d = float(m_hv.group(2))
+            # Match horizontal dim line directly below text (y_dim in [ty1 - 1.8, ty1 - 0.1])
+            best_yd = None
+            best_dy = 1e9
+            tcx = 0.5 * (tx1 + tx2)
+            for yd, segs_y in h_span_lines.items():
+                dy = ty1 - yd
+                if 0.1 <= dy <= 1.8 and any(sa - 3.0 <= tcx <= sb + 3.0 for sa, sb in segs_y):
+                    if dy < best_dy:
+                        best_dy = dy
+                        best_yd = yd
+            if best_yd is None:
+                continue
+            # Collect vertical extension line x-coords crossing best_yd
+            # Prefer extension lines that actually terminate at this tier (y_dim - 3.5 .. y_dim - 0.2)
+            # so a narrow left/right-shouldered segment isn't mis-bracketed by a deeper tier's extensions.
+            exts_raw = sorted(vx for vx, ey0, ey1 in v_ext_lines if ey0 - 0.3 <= best_yd <= ey1 + 0.3)
+            exts_tier_raw = sorted(
+                vx for vx, ey0, ey1 in v_ext_lines
+                if ey0 - 0.3 <= best_yd <= ey1 + 0.3 and (best_yd - 3.5) <= ey0 <= (best_yd - 0.2)
+            )
+            exts_tier: List[float] = []
+            for vx in exts_tier_raw:
+                if not exts_tier or vx - exts_tier[-1] > 0.25:
+                    exts_tier.append(vx)
+            exts_y: List[float] = []
+            for vx in exts_raw:
+                if not exts_y or vx - exts_y[-1] > 0.25:
+                    exts_y.append(vx)
+            if len(exts_y) < 2:
+                continue
+            xa_d, xb_d = None, None
+            if tcx < exts_y[0]:
+                xa_d, xb_d = exts_y[0], exts_y[1]
+            elif tcx > exts_y[-1]:
+                xa_d, xb_d = exts_y[-2], exts_y[-1]
+            else:
+                use_exts = exts_tier if len(exts_tier) >= 2 else exts_y
+                if tcx < use_exts[0]:
+                    xa_d, xb_d = use_exts[0], use_exts[1]
+                elif tcx > use_exts[-1]:
+                    xa_d, xb_d = use_exts[-2], use_exts[-1]
+                else:
+                    for k_e in range(len(use_exts) - 1):
+                        if use_exts[k_e] <= tcx <= use_exts[k_e + 1]:
+                            xa_d, xb_d = use_exts[k_e], use_exts[k_e + 1]
+                            break
+            if xa_d is not None and xb_d is not None:
+                hdims_parsed.append((xa_d, xb_d, best_yd, val_d, is_ref_d, raw.strip()))
+
+        if len(hdims_parsed) >= 3:
+            overall = max(hdims_parsed, key=lambda d: d[1] - d[0])
+            o_xa, o_xb, _, o_val, o_ref, o_raw = overall
+            o_span = o_xb - o_xa
+            subs = [
+                d for d in hdims_parsed
+                if (d[1] - d[0]) < o_span - 1.0 and d[0] >= o_xa - 0.6 and d[1] <= o_xb + 0.6
+            ]
+            if len(subs) >= 2:
+                subs.sort(key=lambda d: (d[0], d[1]))
+                chain: List[Tuple[float, float, float, float, bool, str]] = []
+                for sd in subs:
+                    if not chain or sd[0] >= chain[-1][1] - 0.5:
+                        chain.append(sd)
+                if len(chain) >= 2:
+                    touches_outer = abs(chain[0][0] - o_xa) <= 0.8 or abs(chain[-1][1] - o_xb) <= 0.8
+                    if touches_outer:
+                        seg_sum = sum(c[3] for c in chain)
+                        if abs(seg_sum - o_val) > 0.05:
+                            issues.append({
+                                "type": "axial_dimension_chain_unclosed",
+                                "text": f"{'+'.join(c[5] for c in chain)} != {o_raw}",
+                                "detail": f"axial sub-segments sum to {seg_sum:.2f} mm vs overall {o_val:.2f} mm (diff {o_val - seg_sum:+.2f} mm)",
+                            })
+                        elif not o_ref and not any(c[4] for c in chain):
+                            issues.append({
+                                "type": "axial_dimension_chain_overconstrained",
+                                "text": f"{'+'.join(c[5] for c in chain)} == {o_raw}",
+                                "detail": "closed axial dimension chain lacks GB/T 4458.4 reference dimension parentheses '( )' on one segment",
+                            })
+
+    return {
+        "status": "pass" if not issues else "fail",
+        "file": os.path.basename(dxf_path),
+        "issue_count": len(issues),
+        "issues": issues,
+    }
+
+
+def _draw_dxf_metal_hatch(
+    msp: Any,
+    poly_pts: List[Tuple[float, float]],
+    angle_deg: float = 45.0,
+    scale: float = 1.4,
+    color: int = 4,
+) -> None:
+    """Add ANSI31 section hatch compensating for ANSI31's built-in 45-degree baseline angle."""
+    if len(poly_pts) < 3:
+        return
+    h = msp.add_hatch(color=color, dxfattribs={"layer": "4_HATCH"})
+    h.set_pattern_fill("ANSI31", scale=float(scale), angle=(float(angle_deg) - 45.0) % 180.0)
+    h.paths.add_polyline_path(poly_pts, is_closed=True)
+
+
+def _clip_polygon_z_band(
+    poly_zr: List[Tuple[float, float]],
+    z_lo: float,
+    z_hi: float,
+) -> List[Tuple[float, float]]:
+    """Sutherland-Hodgman clip a 2D (z, r) polygon to z in [z_lo, z_hi] for unhatched radial cutouts."""
+    def _clip_halfplane(pts: List[Tuple[float, float]], is_min: bool, bound: float) -> List[Tuple[float, float]]:
+        if not pts:
+            return []
+        out: List[Tuple[float, float]] = []
+
+        def _inside(p: Tuple[float, float]) -> bool:
+            return (p[0] >= bound - 1e-9) if is_min else (p[0] <= bound + 1e-9)
+
+        def _intersect(a: Tuple[float, float], b: Tuple[float, float]) -> Tuple[float, float]:
+            dz = b[0] - a[0]
+            if abs(dz) < 1e-12:
+                return (bound, a[1])
+            t = (bound - a[0]) / dz
+            return (bound, a[1] + t * (b[1] - a[1]))
+
+        n = len(pts)
+        for i in range(n):
+            curr = pts[i]
+            prev = pts[(i - 1) % n]
+            c_in = _inside(curr)
+            p_in = _inside(prev)
+            if c_in:
+                if not p_in:
+                    out.append(_intersect(prev, curr))
+                out.append(curr)
+            elif p_in:
+                out.append(_intersect(prev, curr))
+        return out
+
+    clipped = _clip_halfplane([(float(z), float(r)) for z, r in poly_zr], True, float(z_lo))
+    clipped = _clip_halfplane(clipped, False, float(z_hi))
+    if len(clipped) < 3:
+        return []
+    dedup: List[Tuple[float, float]] = []
+    for pt in clipped:
+        if not dedup or math.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1]) > 1e-6:
+            dedup.append(pt)
+    if len(dedup) >= 2 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) <= 1e-6:
+        dedup.pop()
+    if len(dedup) < 3:
+        return []
+    area2 = sum(dedup[i][0] * dedup[(i + 1) % len(dedup)][1] - dedup[(i + 1) % len(dedup)][0] * dedup[i][1] for i in range(len(dedup)))
+    return dedup if abs(area2) > 1e-5 else []
+
+
+def _draw_dxf_section_cut_marks(
+    msp: Any,
+    x_cut: float,
+    y_bot: float,
+    y_top: float,
+    label: str = "A",
+    arrow_dir: str = "left",
+    bar_len: float = 5.0,
+) -> None:
+    """Draw GB/T 4458.1 section cutting plane thick bars, projection arrows, and label letters."""
+    dx_arr = -1.0 if str(arrow_dir).lower() == "left" else 1.0
+    stem_len = 5.0
+    y_top_bar0 = y_top + 1.2
+    y_top_bar1 = y_top_bar0 + bar_len
+    y_top_arr = y_top_bar0 + 0.72 * bar_len
+    msp.add_lwpolyline([(x_cut, y_top_bar0), (x_cut, y_top_bar1)], dxfattribs={"layer": "2_CONTOUR", "lineweight": 50})
+    p_tip_t = (x_cut + dx_arr * stem_len, y_top_arr)
+    _draw_dxf_arrow(msp, (x_cut, y_top_arr), (-dx_arr, 0.0), size=2.6, filled=True)
+    msp.add_line((x_cut, y_top_arr), p_tip_t, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+    msp.add_text(label, dxfattribs={"height": 3.0, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+        (p_tip_t[0] + dx_arr * 2.2, y_top_arr), align=TextEntityAlignment.MIDDLE_CENTER
+    )
+
+    y_bot_bar0 = y_bot - 1.2
+    y_bot_bar1 = y_bot_bar0 - bar_len
+    y_bot_arr = y_bot_bar0 - 0.72 * bar_len
+    msp.add_lwpolyline([(x_cut, y_bot_bar0), (x_cut, y_bot_bar1)], dxfattribs={"layer": "2_CONTOUR", "lineweight": 50})
+    p_tip_b = (x_cut + dx_arr * stem_len, y_bot_arr)
+    _draw_dxf_arrow(msp, (x_cut, y_bot_arr), (-dx_arr, 0.0), size=2.6, filled=True)
+    msp.add_line((x_cut, y_bot_arr), p_tip_b, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+    msp.add_text(label, dxfattribs={"height": 3.0, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+        (p_tip_b[0] + dx_arr * 2.2, y_bot_arr), align=TextEntityAlignment.MIDDLE_CENTER
+    )
 
 
 def _build_lens_slice_polygon(
@@ -3301,7 +4751,7 @@ def _assign_auto_radial_configs(
         right_center[0]["pts_frac"] = 0.77
         right_center[1]["pts_frac"] = 0.63
     elif len(right_center) == 1:
-        right_center[0]["pts_frac"] = 0.76
+        right_center[0]["pts_frac"] = 0.24 if left_center else 0.76
 
     x_left_limit = 104.5
     x_right_limit = 281.0
@@ -3309,7 +4759,8 @@ def _assign_auto_radial_configs(
     for e in enriched:
         rec = e["rec"]
         pts = rec["pts"]
-        frac = float(e["pts_frac"])
+        cfg_orig = rec.get("pos_cfg") or {}
+        frac = float(cfg_orig["pts_frac"]) if cfg_orig.get("pts_frac") is not None else float(e["pts_frac"])
         p_hit = pts[max(0, min(len(pts) - 1, int(round(frac * (len(pts) - 1)))))]
         c_x = float(rec["z_v"]) + e["r_paper"]
         vx = p_hit[0] - c_x
@@ -3919,6 +5370,7 @@ def _export_gbt13323_element_dxf(drawing_data: Dict[str, Any], filepath: str):
             text_offset_t=txt_t,
         )
 
+    _postprocess_dxf_anti_collision(doc)
     doc.saveas(filepath)
 
 
@@ -4106,12 +5558,14 @@ def _export_gbt13323_assembly_dxf(drawing_data: Dict[str, Any], filepath: str):
             first_sag = _rim_sag(float(first_comp["r1"]), float(first_comp.get("k1", 0.0)), 0.5 * first_od, first_comp.get("polish_dia_front"))
             z_f_rim = x_origin + first_sag * scale
             x_od_l = max(104.5, min(x_origin, z_f_rim) - 12.0)
+            first_od_tol = str(first_el.get("od_tolerance") or drawing_data.get("first_od_tolerance") or od_tol)
             _draw_dxf_vertical_od_dim(
                 msp, z_f_rim, z_f_rim,
                 axis_y - 0.5 * first_od * scale, axis_y + 0.5 * first_od * scale,
-                x_od_l, f"{od_pre}{first_od:g}", od_tol,
+                x_od_l, f"{od_pre}{first_od:g}", first_od_tol,
             )
 
+    _postprocess_dxf_anti_collision(doc)
     doc.saveas(filepath)
 
 
@@ -4988,6 +6442,15 @@ def zemax_export_prescription_for_cad(
                 return "concave_flat_land" if has_fl else "concave_full"
             return "convex_tangent_seat"
 
+        fit_bore_cls, fit_shaft_cls = barrel_fit.split("/")
+        bore_nom_mm = round(mech_od + 2.0 * barrel_radial_clearance_mm, 3)
+        try:
+            bore_tol_str = format_iso286_deviation_str(mech_od, fit_bore_cls)
+            shaft_tol_str = format_iso286_deviation_str(mech_od, fit_shaft_cls)
+        except ValueError:
+            bore_tol_str = ""
+            shaft_tol_str = ""
+
         lens_parts.append({
             "element_index": e["element_index"],
             "element_type": e["element_type"],
@@ -5000,7 +6463,11 @@ def zemax_export_prescription_for_cad(
             "radial_mounting_margin_mm": round(0.5 * (mech_od - max_ca), 4),
             "front_surface_shape": _shape_label(rf_val, True, "polish_dia_front" in fl_first),
             "rear_surface_shape": _shape_label(rr_val, False, "polish_dia_rear" in fl_last),
-            "recommended_barrel_bore_mm": round(mech_od + 2.0 * barrel_radial_clearance_mm, 3),
+            "recommended_barrel_bore_mm": bore_nom_mm,
+            "iso286_bore_fit": fit_bore_cls,
+            "iso286_shaft_fit": fit_shaft_cls,
+            "bore_tolerance": bore_tol_str,
+            "shaft_tolerance": shaft_tol_str,
             "concave_flat_lands": flat_lands,
         })
 
@@ -5145,6 +6612,22 @@ def zemax_export_prescription_for_cad(
 
     # Recommended Lens Barrel Stepped Bore (smooth h6 external cylinder, internal retainer threads only)
     max_barrel_od = max(lp["recommended_barrel_bore_mm"] for lp in lens_parts) + 4.0 if lens_parts else 30.0
+    is_monotonic_drop_in = all(
+        lens_parts[k]["recommended_od_mm"] >= lens_parts[k + 1]["recommended_od_mm"] - 1e-4
+        for k in range(len(lens_parts) - 1)
+    )
+    rear_is_convex_tangent = bool(
+        lens_parts and lens_parts[-1].get("rear_surface_shape") == "convex_tangent_seat"
+    )
+    rear_datum_shoulder = {
+        "inner_diameter_mm": rear_id,
+        "seat_outer_diameter_mm": round(rear_od - 0.70, 2),
+        "corner_relief_undercut": (
+            "DIN 509 Form E (0.20mm pure radial relief, no axial reverse hook)"
+            if rear_is_convex_tangent
+            else "DIN 509 Form F (0.20mm radial x 0.18mm axial)"
+        ),
+    }
     barrel_steps = [
         {
             "step_index": lp["element_index"],
@@ -5188,6 +6671,8 @@ def zemax_export_prescription_for_cad(
             "external_mount_profile": "smooth_h6_clamping_cylinder",
             "external_threads": [],
             "retaining_ring_threads_only": True,
+            "rear_retention_recommendation": "integral_barrel_shoulder" if is_monotonic_drop_in else "rear_retaining_ring",
+            "rear_datum_shoulder": rear_datum_shoulder,
             "stepped_bores": barrel_steps,
         },
     }
@@ -5208,6 +6693,118 @@ def zemax_export_prescription_for_cad(
 
     payload["saved_json_filepath"] = target_path
     return payload
+
+
+def audit_matplotlib_figure_text_bounds(
+    fig: Any,
+    ax: Any,
+    margin_px: float = 1.0,
+) -> Dict[str, Any]:
+    """
+    Audit whether every visible Text/Annotation inside `ax` fits cleanly within
+    the Axes plot bounding box in display pixels without border clipping.
+    """
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    ax_bb = ax.get_window_extent(renderer=renderer)
+    overflows: List[Dict[str, Any]] = []
+    for txt in getattr(ax, "texts", []):
+        if not txt.get_visible() or not str(txt.get_text()).strip():
+            continue
+        bb = txt.get_window_extent(renderer=renderer)
+        sides = []
+        if bb.x0 < ax_bb.x0 - margin_px:
+            sides.append("left")
+        if bb.x1 > ax_bb.x1 + margin_px:
+            sides.append("right")
+        if bb.y0 < ax_bb.y0 - margin_px:
+            sides.append("bottom")
+        if bb.y1 > ax_bb.y1 + margin_px:
+            sides.append("top")
+        if sides:
+            overflows.append({
+                "text": str(txt.get_text()).replace("\n", " "),
+                "sides": sides,
+                "dx_left": round(float(ax_bb.x0 - bb.x0), 2),
+                "dx_right": round(float(bb.x1 - ax_bb.x1), 2),
+                "dy_bottom": round(float(ax_bb.y0 - bb.y0), 2),
+                "dy_top": round(float(bb.y1 - ax_bb.y1), 2),
+            })
+    for tbl in getattr(ax, "tables", []):
+        for (r_i, c_i), cell in tbl.get_celld().items():
+            if not cell.get_visible():
+                continue
+            txt_obj = cell.get_text()
+            txt_str = str(txt_obj.get_text()).strip()
+            if not txt_str or not txt_obj.get_visible():
+                continue
+            t_bb = txt_obj.get_window_extent(renderer=renderer)
+            c_bb = cell.get_window_extent(renderer=renderer)
+            sides = []
+            if t_bb.x0 < c_bb.x0 - margin_px:
+                sides.append("left")
+            if t_bb.x1 > c_bb.x1 + margin_px:
+                sides.append("right")
+            if t_bb.y0 < c_bb.y0 - margin_px:
+                sides.append("bottom")
+            if t_bb.y1 > c_bb.y1 + margin_px:
+                sides.append("top")
+            if sides:
+                overflows.append({
+                    "kind": "table_cell",
+                    "cell": [int(r_i), int(c_i)],
+                    "text": txt_str.replace("\n", " "),
+                    "sides": sides,
+                    "dx_left": round(float(c_bb.x0 - t_bb.x0), 2),
+                    "dx_right": round(float(t_bb.x1 - c_bb.x1), 2),
+                    "dy_bottom": round(float(c_bb.y0 - t_bb.y0), 2),
+                    "dy_top": round(float(t_bb.y1 - c_bb.y1), 2),
+                })
+    return {"passed": len(overflows) == 0, "overflow_count": len(overflows), "overflows": overflows}
+
+
+def fit_annotations_inside_axes(
+    fig: Any,
+    ax: Any,
+    pad_frac: float = 0.04,
+    max_iters: int = 4,
+) -> Dict[str, Any]:
+    """
+    Iteratively expand `ax` x/y data limits whenever any visible annotation
+    overflows the axes bounding box in display space.
+    """
+    res = audit_matplotlib_figure_text_bounds(fig, ax)
+    if res["passed"]:
+        return res
+    renderer = fig.canvas.get_renderer()
+    ax_bb = ax.get_window_extent(renderer=renderer)
+    for _ in range(max_iters):
+        res = audit_matplotlib_figure_text_bounds(fig, ax)
+        if res["passed"]:
+            break
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        span_x = x1 - x0
+        span_y = y1 - y0
+        ax_w = max(1.0, float(ax_bb.width))
+        ax_h = max(1.0, float(ax_bb.height))
+        add_l = max((ov["dx_left"] for ov in res["overflows"]), default=0.0)
+        add_r = max((ov["dx_right"] for ov in res["overflows"]), default=0.0)
+        add_b = max((ov["dy_bottom"] for ov in res["overflows"]), default=0.0)
+        add_t = max((ov["dy_top"] for ov in res["overflows"]), default=0.0)
+        if add_l > 0:
+            x0 -= span_x * (add_l / ax_w + pad_frac)
+        if add_r > 0:
+            x1 += span_x * (add_r / ax_w + pad_frac)
+        if add_b > 0:
+            y0 -= span_y * (add_b / ax_h + pad_frac)
+        if add_t > 0:
+            y1 += span_y * (add_t / ax_h + pad_frac)
+        ax.set_xlim(x0, x1)
+        ax.set_ylim(y0, y1)
+        fig.canvas.draw()
+        ax_bb = ax.get_window_extent(renderer=renderer)
+    return audit_matplotlib_figure_text_bounds(fig, ax)
 
 
 for _name in ("zemax_export_cad", "zemax_export_optical_drawing", "zemax_export_prescription_for_cad"):

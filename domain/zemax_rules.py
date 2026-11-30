@@ -307,8 +307,13 @@ class OpticalRuleCheck:
                 mech_cands = [float(v) for v in (msd_f, msd_r) if v is not None]
                 mech_sd = max(mech_cands) if mech_cands else None
                 if mech_sd is not None and mech_sd > semi_dia + 1e-4:
-                    min_rim_margin = min(mech_sd - sd_f, mech_sd - sd_r)
-                    if min_rim_margin < 0.60:
+                    margins = []
+                    if not (abs(sd_f - mech_sd) <= 1e-4 and r1 >= -1e-9):
+                        margins.append(mech_sd - sd_f)
+                    if not (abs(sd_r - mech_sd) <= 1e-4 and r2 <= 1e-9):
+                        margins.append(mech_sd - sd_r)
+                    min_rim_margin = min(margins) if margins else 0.0
+                    if margins and min_rim_margin < 0.60:
                         findings.append({
                             "level": "WARNING",
                             "rule": "Insufficient Mechanical Mounting Margin",
@@ -321,7 +326,7 @@ class OpticalRuleCheck:
                             ),
                             "fix": "Increase MechanicalSemiDiameter (MEMA) by >= 0.75~1.5 mm beyond clear semi-diameter.",
                         })
-                    elif min_rim_margin < 0.85:
+                    elif margins and min_rim_margin < 0.85:
                         findings.append({
                             "level": "INFO",
                             "rule": "Compact Mechanical Mounting Margin",
@@ -333,6 +338,7 @@ class OpticalRuleCheck:
                             ),
                             "fix": "Confirm spacer/retaining-ring radial contact width >= 0.50 mm.",
                         })
+                if mech_sd is not None and mech_sd >= semi_dia - 1e-4:
                     y_f_rim = sd_f if (r1 < -1e-9 and sd_f < mech_sd - 0.05) else mech_sd
                     y_r_rim = sd_r if (r2 > 1e-9 and sd_r < mech_sd - 0.05) else mech_sd
                     f_ok = (not math.isfinite(r1) or r1 == 0 or abs(y_f_rim) < abs(r1))

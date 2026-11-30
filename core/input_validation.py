@@ -116,6 +116,19 @@ def validate_arguments(name, args):
         number(args.get("retaining_ring_pitch_mm", 0.5), "retaining_ring_pitch_mm", positive=True)
         if not isinstance(args.get("dry_run", False), bool):
             raise ValueError("dry_run must be boolean.")
+        choice(
+            args.get("rear_retainer_mode", "auto"),
+            "rear_retainer_mode",
+            ("auto", "integral_shoulder", "integral_front_shoulder", "threaded_retainer"),
+        )
+        for key in ("first_surface", "last_surface"):
+            if args.get(key) is not None:
+                integer(args[key], key, minimum=1)
+        if (args.get("first_surface") is not None and args.get("last_surface") is not None
+                and int(args["first_surface"]) > int(args["last_surface"])):
+            raise ValueError("first_surface must not exceed last_surface.")
+        if not isinstance(args.get("split_cemented", False), bool):
+            raise ValueError("split_cemented must be boolean.")
     elif name == "zemax_export_cad":
         _validate_path_argument(args.get("filepath"), "filepath", allow_none=True)
         _validate_project_argument(args.get("project_name"))

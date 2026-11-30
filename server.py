@@ -1157,7 +1157,7 @@ def zemax_generate_mount_interface(
 ) -> str:
     """
     Generate standard optical mount interface specification with standard_family.
-    interface_type: 'C-mount', 'CS-mount', 'SM1', 'SM2', 'RMS', 'M25x0.75', 'M26x0.706', 'M27x0.75', 'M42x0.75', or 'M42x1'.
+    interface_type: 'C-mount', 'CS-mount', 'SM1', 'SM2', 'RMS', 'M25x0.75', 'M26x0.706', 'M27x0.75', 'M32x0.75', 'M42x0.75', or 'M42x1'.
     """
     res = _generate_mount_interface(mount_surface, interface_type, back_focal_distance_mm)
     return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
@@ -1675,11 +1675,17 @@ def zemax_export_solidworks_assembly(
     retaining_ring_pitch_mm: float = 0.5,
     dry_run: bool = False,
     sw_template_path: Optional[str] = None,
+    rear_retainer_mode: str = "auto",
+    first_surface: Optional[int] = None,
+    last_surface: Optional[int] = None,
+    split_cemented: bool = False,
 ) -> str:
     """
     Build color-coded optomechanical assembly (.SLDPRT + pure ASCII STEP AP214) in SolidWorks 2025:
     analytic Create3PointArc spheres, concave-only flat lands, convex tangent cones, 3D ray-envelope
-    and axial anti-hangup gates, dual retaining-ring threads only, and LoadFile4 round-trip check.
+    and axial anti-hangup gates, integral rear/front barrel datum shoulder for monotonic drop-in stacks
+    (or dual retaining rings when bi-directional), optional subgroup surface range & split_cemented,
+    and LoadFile4 round-trip check.
     """
     res = _export_solidworks_assembly(
         output_dir=output_dir,
@@ -1690,6 +1696,10 @@ def zemax_export_solidworks_assembly(
         retaining_ring_pitch_mm=retaining_ring_pitch_mm,
         dry_run=dry_run,
         sw_template_path=sw_template_path,
+        rear_retainer_mode=rear_retainer_mode,
+        first_surface=first_surface,
+        last_surface=last_surface,
+        split_cemented=split_cemented,
     )
     return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 

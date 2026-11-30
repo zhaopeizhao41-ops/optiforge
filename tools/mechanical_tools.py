@@ -59,6 +59,12 @@ GLASS_TCE_PPM_PER_K: Dict[str, float] = {
     "N-LAK9": 6.6,
     "N-SK16": 6.3,
     "N-F2": 8.0,
+    "H-ZF10": 9.1,
+    "H-ZPK1A": 9.9,
+    "H-ZK9B": 6.2,
+    "S-NBH58": 7.4,
+    "H-ZF12": 8.4,
+    "H-BAK4": 6.1,
     "FUSED SILICA": 0.55,
     "SILICA": 0.55,
     "H-QK3L": 7.9,
@@ -71,6 +77,106 @@ ISO286_BARREL_FITS: Dict[str, str] = {
     "precision": "H7/g6",
     "high-precision": "H6/g5",
 }
+
+# ISO 286-2:2010 / GB/T 1800.2-2020 size bands (lo < d <= hi, mm) and tables in micrometres
+ISO286_SIZE_BANDS: Tuple[Tuple[float, float], ...] = (
+    (0.0, 3.0),
+    (3.0, 6.0),
+    (6.0, 10.0),
+    (10.0, 18.0),
+    (18.0, 30.0),
+    (30.0, 50.0),
+    (50.0, 80.0),
+    (80.0, 120.0),
+    (120.0, 180.0),
+    (180.0, 250.0),
+    (250.0, 315.0),
+    (315.0, 400.0),
+    (400.0, 500.0),
+)
+
+ISO286_IT_UM: Dict[int, Tuple[int, ...]] = {
+    5: (4, 5, 6, 8, 9, 11, 13, 15, 18, 20, 23, 25, 27),
+    6: (6, 8, 9, 11, 13, 16, 19, 22, 25, 29, 32, 36, 40),
+    7: (10, 12, 15, 18, 21, 25, 30, 35, 40, 46, 52, 57, 63),
+    8: (14, 18, 22, 27, 33, 39, 46, 54, 63, 72, 81, 89, 97),
+}
+
+ISO286_SHAFT_ES_UM: Dict[str, Tuple[int, ...]] = {
+    "h": (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    "g": (-2, -4, -5, -6, -7, -9, -10, -12, -14, -15, -17, -18, -20),
+    "f": (-6, -10, -13, -16, -20, -25, -30, -36, -43, -50, -56, -62, -68),
+}
+
+_SUPPORTED_ISO286_CLASSES = {"H5", "H6", "H7", "H8", "h5", "h6", "h7", "g5", "g6", "f6", "f7"}
+
+
+def _iso286_band_index(nominal_mm: float) -> int:
+    d = float(nominal_mm)
+    if not (math.isfinite(d) and 0.0 < d <= 500.0):
+        raise ValueError(f"ISO 286-2 nominal_mm must be in (0, 500], got {nominal_mm!r}.")
+    for idx, (lo, hi) in enumerate(ISO286_SIZE_BANDS):
+        if lo < d <= hi:
+            return idx
+    raise ValueError(f"Nominal size {nominal_mm!r} mm outside ISO 286-2 bands.")
+
+
+def lookup_iso286_deviations_mm(nominal_mm: float, fit_class: str) -> Tuple[float, float]:
+    """Return (upper_mm, lower_mm) limit deviations per ISO 286-2:2010 / GB/T 1800.2-2020."""
+    cls = str(fit_class or "").strip()
+    if cls not in _SUPPORTED_ISO286_CLASSES:
+        raise ValueError(
+            f"Unsupported ISO 286-2 fit class {fit_class!r}; supported: {sorted(_SUPPORTED_ISO286_CLASSES)}."
+        )
+    idx = _iso286_band_index(nominal_mm)
+    letter = cls[0]
+    grade = int(cls[1:])
+    it_um = ISO286_IT_UM[grade][idx]
+    if letter == "H":
+        return (round(it_um * 1e-3, 6), 0.0)
+    es_um = ISO286_SHAFT_ES_UM[letter][idx]
+    ei_um = es_um - it_um
+    return (round(es_um * 1e-3, 6), round(ei_um * 1e-3, 6))
+
+
+def _fmt_iso_dev_num(val_mm: float) -> str:
+    if abs(val_mm) < 5e-7:
+        return "0"
+    return f"{val_mm:+.3f}"
+
+
+def format_iso286_deviation_str(nominal_mm: float, fit_class: str) -> str:
+    """Format ISO 286-2 deviations as 'upper/lower' per GB/T 4458.5 (e.g. '-0.009/-0.020', '+0.016/0')."""
+    up, lo = lookup_iso286_deviations_mm(nominal_mm, fit_class)
+    return f"{_fmt_iso_dev_num(up)}/{_fmt_iso_dev_num(lo)}"
+
+
+def validate_iso286_fit_notation(
+    nominal_mm: float,
+    fit_class: str,
+    upper_mm: float,
+    lower_mm: float,
+    tol_mm: float = 0.0005,
+) -> Dict[str, Any]:
+    """Validate an explicit (upper_mm, lower_mm) deviation pair against ISO 286-2."""
+    exp_up, exp_lo = lookup_iso286_deviations_mm(nominal_mm, fit_class)
+    exp_str = format_iso286_deviation_str(nominal_mm, fit_class)
+    ok = abs(float(upper_mm) - exp_up) <= tol_mm and abs(float(lower_mm) - exp_lo) <= tol_mm
+    detail = (
+        "ok"
+        if ok
+        else (
+            f"Φ{float(nominal_mm):.2f} {fit_class} expected {exp_str} mm per ISO 286-2, "
+            f"got {_fmt_iso_dev_num(float(upper_mm))}/{_fmt_iso_dev_num(float(lower_mm))} mm"
+        )
+    )
+    return {
+        "valid": ok,
+        "expected_upper_mm": exp_up,
+        "expected_lower_mm": exp_lo,
+        "expected_str": exp_str,
+        "detail": detail,
+    }
 
 # Elastic modulus E (GPa), Poisson's ratio nu, density (g/cm^3), and conservative axial contact limit (MPa)
 GLASS_ELASTIC_PROPS: Dict[str, Tuple[float, float, float, float]] = {
@@ -85,7 +191,13 @@ GLASS_ELASTIC_PROPS: Dict[str, Tuple[float, float, float, float]] = {
     "H-ZLAF50D": (111.0, 0.280, 4.55, 50.0),
     "N-LAF21": (108.0, 0.270, 4.34, 50.0),
     "H-LAK53A": (109.0, 0.280, 4.13, 50.0),
-    "N-LAK9": (110.0, 0.275, 3.51, 50.0),
+    "H-LAK9": (110.0, 0.275, 3.51, 50.0),
+    "H-ZF10": (66.0, 0.235, 2.92, 45.0),
+    "H-ZPK1A": (73.0, 0.275, 3.61, 35.0),
+    "H-ZK9B": (84.0, 0.250, 3.58, 45.0),
+    "S-NBH58": (98.0, 0.245, 3.33, 45.0),
+    "H-ZF12": (62.0, 0.238, 3.17, 45.0),
+    "H-BAK4": (78.0, 0.240, 2.90, 50.0),
     "FUSED SILICA": (72.7, 0.160, 2.20, 65.0),
     "SILICA": (72.7, 0.160, 2.20, 65.0),
     "ZNSE": (67.2, 0.280, 5.27, 20.0),
@@ -128,12 +240,14 @@ def compute_thermal_radial_clearance(
     barrel_material: str = "6061-T6",
     bore_min_mm: Optional[float] = None,
     bore_max_mm: Optional[float] = None,
-    od_tol_upper_mm: float = -0.009,
-    od_tol_lower_mm: float = -0.025,
+    od_tol_upper_mm: Optional[float] = None,
+    od_tol_lower_mm: Optional[float] = None,
     t_ref_c: float = 20.0,
     t_min_c: float = -10.0,
     t_max_c: float = 50.0,
     elastomer_tce_ppm_per_k: float = 270.0,
+    fit_class_bore: str = "H6",
+    fit_class_shaft: str = "g5",
 ) -> Dict[str, Any]:
     """
     Evaluate radial lens-to-barrel thermal clearance across [t_min_c, t_max_c]
@@ -151,10 +265,29 @@ def compute_thermal_radial_clearance(
     alpha_b, b_src = _lookup_tce_ppm(barrel_material, BARREL_TCE_PPM_PER_K, 23.1)
 
     b_min = float(od) if bore_min_mm is None else float(bore_min_mm)
-    default_span = 0.016 if od > 30.0 else 0.013
-    b_max = b_min + default_span if bore_max_mm is None else float(bore_max_mm)
-    od_max = od + float(od_tol_upper_mm)
-    od_min = od + float(od_tol_lower_mm)
+    if bore_max_mm is None:
+        if 0.0 < od <= 500.0 and fit_class_bore in _SUPPORTED_ISO286_CLASSES:
+            bore_es, bore_ei = lookup_iso286_deviations_mm(od, fit_class_bore)
+            default_span = bore_es - bore_ei
+        else:
+            default_span = 0.016 if od > 30.0 else 0.013
+        b_max = b_min + default_span
+    else:
+        b_max = float(bore_max_mm)
+
+    if od_tol_upper_mm is None or od_tol_lower_mm is None:
+        if 0.0 < od <= 500.0 and fit_class_shaft in _SUPPORTED_ISO286_CLASSES:
+            def_up, def_lo = lookup_iso286_deviations_mm(od, fit_class_shaft)
+        else:
+            def_up, def_lo = (-0.009, -0.025)
+        eff_od_up = def_up if od_tol_upper_mm is None else float(od_tol_upper_mm)
+        eff_od_lo = def_lo if od_tol_lower_mm is None else float(od_tol_lower_mm)
+    else:
+        eff_od_up = float(od_tol_upper_mm)
+        eff_od_lo = float(od_tol_lower_mm)
+
+    od_max = od + eff_od_up
+    od_min = od + eff_od_lo
 
     clr_ref_min_um = 0.5 * (b_min - od_max) * 1000.0
     clr_ref_max_um = 0.5 * (b_max - od_min) * 1000.0
@@ -186,6 +319,10 @@ def compute_thermal_radial_clearance(
         "barrel_material": barrel_material,
         "barrel_tce_ppm_per_k": alpha_b,
         "barrel_tce_source": b_src,
+        "fit_class_bore": fit_class_bore,
+        "fit_class_shaft": fit_class_shaft,
+        "shaft_tol_str": f"{_fmt_iso_dev_num(eff_od_up)}/{_fmt_iso_dev_num(eff_od_lo)}",
+        "bore_tol_str": f"{_fmt_iso_dev_num(b_max - od)}/{_fmt_iso_dev_num(b_min - od)}",
         "bore_min_mm": round(b_min, 4),
         "bore_max_mm": round(b_max, 4),
         "rad_clr_ref_min_um": round(clr_ref_min_um, 2),
@@ -418,14 +555,17 @@ def zemax_generate_barrel_assembly(
         max_seat_od = max(max_seat_od, seat_od)
         bare_length += piece["center_thickness_mm"] + spacer
 
+        fit_bore, fit_shaft = iso_fit.split("/")
         thermal = compute_thermal_radial_clearance(
             od_mm=seat_bore,
             glass=piece["material"],
             barrel_material=barrel_material,
+            fit_class_bore=fit_bore,
+            fit_class_shaft=fit_shaft,
         )
         if thermal["cold_pinch_risk"]:
             warnings.append(
-                f"Surface {front}-{back} ({piece['material']}): standard H6/g5 fit risks cold pinch at -10 C "
+                f"Surface {front}-{back} ({piece['material']}): standard {iso_fit} fit risks cold pinch at -10 C "
                 f"({thermal['rad_clr_cold_min_um']:+.2f} um in {barrel_material}); bias min bore >= "
                 f"{thermal['recommended_bore_min_mm']:.3f} mm with 3x120 deg RTV elastomeric pads."
             )
@@ -458,6 +598,8 @@ def zemax_generate_barrel_assembly(
             "ca_mm": round(piece["ca_mm"], 3),
             "seat_bore_mm": round(seat_bore, 3),
             "seat_od_mm": round(seat_od, 3),
+            "iso286_bore_tol": thermal["bore_tol_str"],
+            "iso286_shaft_tol": thermal["shaft_tol_str"],
             "center_thickness_mm": round(piece["center_thickness_mm"], 3),
             "edge_thickness_mm": round(et, 3) if et is not None else None,
             "spacer_mm": round(spacer, 3),
@@ -593,7 +735,8 @@ def zemax_generate_mount_interface(mount_surface, interface_type="C-mount",
 
     Args:
         mount_surface: Surface where the mount attaches.
-        interface_type: Mount standard ("C-mount", "SM1", "SM2", "RMS").
+        interface_type: Mount standard ("C-mount", "CS-mount", "SM1", "SM2", "RMS",
+            "M25x0.75", "M26x0.706", "M27x0.75", "M32x0.75", "M42x0.75", "M42x1").
         back_focal_distance_mm: Optional back focal distance constraint.
 
     Returns:
@@ -651,6 +794,12 @@ def zemax_generate_mount_interface(mount_surface, interface_type="C-mount",
             "flange_distance_mm": None,
             "od_mm": 34.0,
             "standard_family": "Microscope W27/M27 (Zeiss)",
+        },
+        "M32x0.75": {
+            "thread": "M32x0.75 ISO 68-1",
+            "flange_distance_mm": None,
+            "od_mm": 35.0,
+            "standard_family": "Microscope M32 (Nikon CFI75 / Large-Aperture Objective)",
         },
         "M42x0.75": {
             "thread": "M42x0.75 ISO 68-1",

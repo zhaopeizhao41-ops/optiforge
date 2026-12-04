@@ -201,6 +201,18 @@ assets/                新版品牌图标、极简横幅与脱敏 5E/5G 可视�
 
 ---
 
+## 联系与交流
+
+- **邮箱**：[zhaopeizhao41@gmail.com](mailto:zhaopeizhao41@gmail.com)
+- **问题反馈**：[GitHub Issues](https://github.com/zhaopeizhao41-ops/optiforge/issues)
+- **微信** *（光学工程交流、MCP 工具集成与开源协作）*：
+
+<p>
+  <img src="assets/wechat-qr.jpg" alt="微信二维码 — 哼咕噜（OptiForge）" width="175">
+</p>
+
+---
+
 ## 开源协议
 
 基于 [MIT License](LICENSE) 开源发布。

@@ -201,6 +201,18 @@ assets/                Brand identity & IP-safe 5E/5G showcase media
 
 ---
 
+## Contact
+
+- **Email**: [zhaopeizhao41@gmail.com](mailto:zhaopeizhao41@gmail.com)
+- **GitHub Issues**: [zhaopeizhao41-ops/optiforge/issues](https://github.com/zhaopeizhao41-ops/optiforge/issues)
+- **WeChat** *(Optical engineering, MCP integration, and open-source collaboration)*:
+
+<p>
+  <img src="assets/wechat-qr.jpg" alt="WeChat QR — Heng Gulu (OptiForge)" width="175">
+</p>
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE).

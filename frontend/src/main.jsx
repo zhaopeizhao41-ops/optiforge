@@ -1,6 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import Workbench from './Workbench.jsx';
+import App from './App.jsx';
 import './styles.css';
+import './studio/studio.css';
 
-createRoot(document.getElementById('optiforge-soft-studio')).render(<Workbench />);
+createRoot(document.getElementById('optiforge-soft-studio')).render(<App />);

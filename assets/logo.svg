@@ -1,43 +1,30 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="OptiForge logo">
   <title>OptiForge</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0A1A33"/>
-      <stop offset="1" stop-color="#15396B"/>
+    <linearGradient id="porcelainBg" x1="128" y1="8" x2="128" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FAFBFD" />
+      <stop offset="0.58" stop-color="#F2F4F7" />
+      <stop offset="1" stop-color="#E7EBF0" />
     </linearGradient>
-    <linearGradient id="glass" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#7FDBFF" stop-opacity="0.55"/>
-      <stop offset="0.5" stop-color="#C9F1FF" stop-opacity="0.85"/>
-      <stop offset="1" stop-color="#7FDBFF" stop-opacity="0.55"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
-      <stop offset="0.35" stop-color="#FFF6D6" stop-opacity="0.55"/>
-      <stop offset="1" stop-color="#FFF6D6" stop-opacity="0"/>
+    <radialGradient id="focalCrystal" cx="122" cy="122" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6EA6DC" />
+      <stop offset="0.48" stop-color="#2F6396" />
+      <stop offset="1" stop-color="#1E466E" />
     </radialGradient>
   </defs>
 
-  <rect x="0" y="0" width="256" height="256" rx="56" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#porcelainBg)" stroke="#D4DBE4" stroke-width="2" />
 
-  <!-- optical axis -->
-  <line x1="22" y1="128" x2="234" y2="128" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2" stroke-dasharray="6 6"/>
+  <path
+    d="M 138 50 A 78 78 0 0 1 138 206 Q 160 179 169 153 A 46 46 0 0 0 90 101 Q 105 68 138 50 Z"
+    fill="#161A20"
+  />
+  <path
+    d="M 138 50 A 78 78 0 0 1 138 206 Q 160 179 169 153 A 46 46 0 0 0 90 101 Q 105 68 138 50 Z"
+    fill="#161A20"
+    transform="rotate(180 128 128)"
+  />
 
-  <!-- rays: F (blue), d (green), C (red) converge to one focus: an achromat -->
-  <g fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M26 66 L100 66 L198 128" stroke="#4DA3FF"/>
-    <path d="M26 190 L100 190 L198 128" stroke="#4DA3FF"/>
-    <path d="M26 90 L100 90 L198 128" stroke="#3DDC97"/>
-    <path d="M26 166 L100 166 L198 128" stroke="#3DDC97"/>
-    <path d="M26 112 L100 112 L198 128" stroke="#FF6B6B"/>
-    <path d="M26 144 L100 144 L198 128" stroke="#FF6B6B"/>
-  </g>
-
-  <!-- biconvex lens -->
-  <path d="M100 44 Q130 128 100 212 Q70 128 100 44 Z" fill="url(#glass)" stroke="#E6FAFF" stroke-width="3"/>
-
-  <!-- Airy pattern at the focus -->
-  <circle cx="198" cy="128" r="26" fill="url(#glow)"/>
-  <circle cx="198" cy="128" r="17" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2"/>
-  <circle cx="198" cy="128" r="11" fill="none" stroke="#FFFFFF" stroke-opacity="0.6" stroke-width="2"/>
-  <circle cx="198" cy="128" r="5.5" fill="#FFFFFF"/>
+  <circle cx="128" cy="128" r="18.5" fill="url(#focalCrystal)" />
+  <circle cx="122.5" cy="122.5" r="4.5" fill="#FFFFFF" fill-opacity="0.35" />
 </svg>

@@ -240,13 +240,13 @@ class IndustryNormHelpers(unittest.TestCase):
                 self.rules.rms_for_strehl(bad)
 
     # --- Karow centering factor ---------------------------------------------------
-    def test_karow_equiconvex_cannot_self_center(self):
-        # |20/100 + 20/(-100)| = 0: a symmetric biconvex has no centering self-alignment.
-        self.assertAlmostEqual(self.rules.karow_factor(20.0, 100.0, 20.0, -100.0), 0.0, places=9)
+    def test_karow_equicurved_meniscus_cannot_self_center(self):
+        # Zemax sign: R1=+100 (convex), R2=+100 (concave rear) -> |20/100 - 20/100| = 0.
+        self.assertAlmostEqual(self.rules.karow_factor(20.0, 100.0, 20.0, 100.0), 0.0, places=9)
 
-    def test_karow_meniscus_self_centers(self):
-        # |20/50 + 20/(-100)| = 0.2 ... one-surface meniscus; |20/50 + 20/80| = 0.65 > 0.56.
-        self.assertGreater(self.rules.karow_factor(20.0, 50.0, 20.0, 80.0), 0.56)
+    def test_karow_biconvex_self_centers(self):
+        # Zemax sign: R1=+50 (convex), R2=-50 (convex rear) -> |20/50 - 20/(-50)| = 0.80 > 0.56.
+        self.assertGreater(self.rules.karow_factor(20.0, 50.0, 20.0, -50.0), 0.56)
 
     def test_karow_ignores_flat_surfaces(self):
         self.assertAlmostEqual(self.rules.karow_factor(20.0, 0.0, 20.0, -100.0), 0.2, places=9)
@@ -353,13 +353,27 @@ class IndustryNormHelpers(unittest.TestCase):
         summary.update(overrides)
         return summary
 
-    def test_validate_flags_karow_on_a_symmetric_biconvex(self):
+    def test_validate_karow_flags_concentric_meniscus_and_weak_biconvex_not_steep_biconvex(self):
         rules = OpticalRuleCheck()
-        report = rules.validate_system(self._summary())
-        rules_hit = {f["rule"] for f in report["findings"]}
-        self.assertIn("Karow Centering Factor", rules_hit)
-        # Opposite-sign radii: the concentricity rule does not apply.
-        self.assertNotIn("Concentric Radii (Centering Feasibility)", rules_hit)
+        # Weak biconvex (Z = 0.40 < 0.56) is flagged; opposite-sign radii skip concentricity rule.
+        weak_report = rules.validate_system(self._summary())
+        weak_rules = {f["rule"] for f in weak_report["findings"]}
+        self.assertIn("Karow Centering Factor", weak_rules)
+        self.assertNotIn("Concentric Radii (Centering Feasibility)", weak_rules)
+
+        # Steep biconvex (R=+/-50, D=20 -> Z=0.80 > 0.56) self-centers cleanly.
+        steep = self._summary()
+        steep["surfaces"][1]["radius"] = 50.0
+        steep["surfaces"][2]["radius"] = -50.0
+        steep_rules = {f["rule"] for f in rules.validate_system(steep)["findings"]}
+        self.assertNotIn("Karow Centering Factor", steep_rules)
+
+        # Near-concentric meniscus (R1=+100, R2=+105, D=20 -> Z=0.0095 < 0.56) is flagged.
+        meniscus = self._summary()
+        meniscus["surfaces"][1]["radius"] = 100.0
+        meniscus["surfaces"][2]["radius"] = 105.0
+        meniscus_rules = {f["rule"] for f in rules.validate_system(meniscus)["findings"]}
+        self.assertIn("Karow Centering Factor", meniscus_rules)
 
     def test_validate_flags_ray_aiming_for_break_before_stop(self):
         rules = OpticalRuleCheck()

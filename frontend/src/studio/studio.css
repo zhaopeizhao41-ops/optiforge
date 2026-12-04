@@ -1,0 +1,683 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   OptiForge Studio v3 — Unified Porcelain Light & Obsidian Dark Precision UI
+   ========================================================================== */
+#optiforge-soft-studio {
+  font-family: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  --st-bg: #fafafa;
+  --st-panel: #ffffff;
+  --st-glass: rgba(255, 255, 255, 0.86);
+  --st-soft: #f4f4f6;
+  --st-tint: #ebebef;
+  --st-text: #111317;
+  --st-muted: #667085;
+  --st-line: rgba(15, 23, 42, 0.08);
+  --st-line-strong: rgba(15, 23, 42, 0.14);
+  --st-edge: #64748b;
+  --st-accent: #111317;
+  --st-accent-soft: rgba(15, 23, 42, 0.058);
+  --st-nav: #111317;
+  --st-nav-text: #ffffff;
+  --st-glass-a: #d8dee6;
+  --st-glass-b: #bcc6d1;
+  --st-dot-grid: rgba(15, 23, 42, 0.06);
+  --st-glass-shadow: 0 8px 28px -8px rgba(15, 23, 42, 0.09), 0 0 0 1px rgba(15, 23, 42, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --st-backdrop: rgba(15, 23, 42, 0.28);
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+  --ease-out-quint: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out-quart: cubic-bezier(0.77, 0, 0.175, 1);
+  --inst-bg: #ffffff;
+  --inst-plot-bg: #fcfcfd;
+  --inst-grid: rgba(15, 23, 42, 0.065);
+  --inst-grid-minor: rgba(15, 23, 42, 0.032);
+  --inst-axis: rgba(15, 23, 42, 0.28);
+}
+
+#optiforge-soft-studio[data-theme="dark"] {
+  --st-bg: #0b0c0e;
+  --st-panel: #111316;
+  --st-glass: rgba(17, 19, 22, 0.86);
+  --st-soft: #171a1f;
+  --st-tint: #20242b;
+  --st-text: #f3f5f8;
+  --st-muted: #8a94a2;
+  --st-line: rgba(255, 255, 255, 0.08);
+  --st-line-strong: rgba(255, 255, 255, 0.15);
+  --st-edge: #6e7b8a;
+  --st-accent: #f3f5f8;
+  --st-accent-soft: rgba(255, 255, 255, 0.08);
+  --st-nav: #f3f5f8;
+  --st-nav-text: #0b0c0e;
+  --st-glass-a: #53606e;
+  --st-glass-b: #6e7d8c;
+  --st-dot-grid: rgba(255, 255, 255, 0.05);
+  --st-glass-shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --st-backdrop: rgba(0, 0, 0, 0.58);
+  --inst-bg: #111316;
+  --inst-plot-bg: #0f1114;
+  --inst-grid: rgba(241, 244, 248, 0.08);
+  --inst-grid-minor: rgba(241, 244, 248, 0.038);
+  --inst-axis: rgba(241, 244, 248, 0.28);
+}
+
+/* Shell */
+#optiforge-soft-studio .studio-shell-v2 {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-height: 600px;
+  background: var(--st-bg);
+  color: var(--st-text);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+#optiforge-soft-studio button:focus,
+#optiforge-soft-studio select:focus,
+#optiforge-soft-studio input:focus,
+#optiforge-soft-studio textarea:focus {
+  outline: none;
+}
+
+#optiforge-soft-studio button:focus-visible,
+#optiforge-soft-studio select:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--st-text) 18%, transparent);
+}
+
+#optiforge-soft-studio input:focus-visible,
+#optiforge-soft-studio textarea:focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--st-text) 28%, transparent);
+}
+
+#optiforge-soft-studio input,
+#optiforge-soft-studio textarea {
+  color: var(--st-text);
+}
+
+#optiforge-soft-studio input::placeholder,
+#optiforge-soft-studio textarea::placeholder {
+  color: var(--st-muted);
+  opacity: 0.85;
+}
+
+/* Integrated frameless titlebar */
+#optiforge-soft-studio .app-titlebar {
+  height: 42px;
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 0 14px;
+  background: var(--st-bg);
+  border-bottom: 1px solid var(--st-line);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+#optiforge-soft-studio [data-desktop="true"] .app-titlebar {
+  padding-right: 146px;
+}
+
+#optiforge-soft-studio .no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Segmented controls */
+#optiforge-soft-studio .seg-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--st-soft);
+  border: 1px solid var(--st-line);
+}
+
+#optiforge-soft-studio .seg-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--st-muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s;
+}
+
+#optiforge-soft-studio .seg-item:hover {
+  color: var(--st-text);
+}
+
+#optiforge-soft-studio .seg-item.is-active {
+  color: var(--st-nav-text);
+}
+
+#optiforge-soft-studio .seg-item > span:not(.seg-pill-bg) {
+  position: relative;
+  z-index: 1;
+}
+
+#optiforge-soft-studio .seg-item > .seg-pill-bg,
+#optiforge-soft-studio .seg-pill-bg {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: 7px;
+  background: var(--st-nav);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+/* Subtle glass floating surface */
+#optiforge-soft-studio .glass-surface {
+  background: var(--st-glass);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--st-line);
+  box-shadow: var(--st-glass-shadow);
+}
+
+/* Compact icon & pill buttons */
+#optiforge-soft-studio .icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--st-muted);
+  cursor: pointer;
+  transition: background-color 0.14s, color 0.14s;
+}
+
+#optiforge-soft-studio .icon-btn:hover:not(:disabled) {
+  background: var(--st-tint);
+  color: var(--st-text);
+}
+
+#optiforge-soft-studio .icon-btn[aria-pressed="true"] {
+  background: var(--st-accent-soft);
+  color: var(--st-text);
+}
+
+#optiforge-soft-studio .icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+#optiforge-soft-studio .chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--st-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+}
+
+#optiforge-soft-studio .chip-btn:hover:not(:disabled) {
+  background: var(--st-tint);
+  color: var(--st-text);
+}
+
+#optiforge-soft-studio .chip-btn.is-active {
+  background: var(--st-nav);
+  color: var(--st-nav-text);
+}
+
+#optiforge-soft-studio .chip-btn.is-subtle-active {
+  background: var(--st-accent-soft);
+  color: var(--st-text);
+  border-color: var(--st-line);
+}
+
+/* Architectural dot-grid backdrop for optical canvas */
+#optiforge-soft-studio .canvas-dot-grid {
+  background-color: var(--st-bg);
+  background-image: radial-gradient(var(--st-dot-grid) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* Override trace-scene min-height inside full-bleed stage */
+#optiforge-soft-studio .canvas-stage .studio-scene {
+  margin: 0;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+}
+
+#optiforge-soft-studio .canvas-stage .trace-toolbar {
+  display: none;
+}
+
+#optiforge-soft-studio .canvas-stage .trace-legend {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  z-index: 15;
+  padding: 5px 10px;
+  border-radius: 10px;
+  background: var(--st-glass);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--st-line);
+  margin: 0;
+}
+
+/* Semantic dots & compact pills */
+#optiforge-soft-studio .status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+#optiforge-soft-studio .dot-pass { background: #10b981; }
+#optiforge-soft-studio .dot-warn { background: #f59e0b; }
+#optiforge-soft-studio .dot-fail { background: #ef4444; }
+#optiforge-soft-studio .dot-muted { background: var(--st-muted); opacity: 0.5; }
+
+#optiforge-soft-studio .badge-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  font-weight: 500;
+  border: 1px solid var(--st-line);
+  font-variant-numeric: tabular-nums;
+}
+
+#optiforge-soft-studio .badge-pass { color: #118a62; background: rgba(16, 185, 129, 0.10); border-color: rgba(16, 185, 129, 0.25); }
+#optiforge-soft-studio[data-theme="dark"] .badge-pass { color: #34d399; background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.25); }
+#optiforge-soft-studio .badge-warn { color: #b45309; background: rgba(245, 158, 11, 0.10); border-color: rgba(245, 158, 11, 0.25); }
+#optiforge-soft-studio[data-theme="dark"] .badge-warn { color: #fbbf24; background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.25); }
+#optiforge-soft-studio .badge-fail { color: #c93b47; background: rgba(239, 68, 68, 0.10); border-color: rgba(239, 68, 68, 0.25); }
+#optiforge-soft-studio[data-theme="dark"] .badge-fail { color: #fb7185; background: rgba(251, 113, 133, 0.12); border-color: rgba(251, 113, 133, 0.25); }
+#optiforge-soft-studio .badge-info { color: var(--st-muted); background: var(--st-soft); }
+
+/* Ultra-clean minimalist scrollbars */
+#optiforge-soft-studio *::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+#optiforge-soft-studio *::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+#optiforge-soft-studio *::-webkit-scrollbar-thumb {
+  background: var(--st-line);
+  border-radius: 999px;
+}
+
+#optiforge-soft-studio *::-webkit-scrollbar-thumb:hover {
+  background: var(--st-muted);
+}
+
+/* LDE Table */
+#optiforge-soft-studio .lde-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+#optiforge-soft-studio .lde-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  text-align: left;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--st-muted);
+  background: var(--st-panel);
+  border-bottom: 1px solid var(--st-line);
+  white-space: nowrap;
+}
+
+#optiforge-soft-studio .lde-table td {
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--st-line);
+  white-space: nowrap;
+}
+
+#optiforge-soft-studio .lde-table tbody tr {
+  cursor: pointer;
+  transition: background-color 0.1s;
+}
+
+#optiforge-soft-studio .lde-table tbody tr:hover {
+  background: var(--st-soft);
+}
+
+#optiforge-soft-studio .lde-table tbody tr.is-selected {
+  background: var(--st-accent-soft);
+}
+
+/* Hairline resizer handle */
+#optiforge-soft-studio .resize-handle-h {
+  height: 5px;
+  background: transparent;
+  border-top: 1px solid var(--st-line);
+  cursor: row-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.15s;
+}
+
+#optiforge-soft-studio .resize-handle-h:hover,
+#optiforge-soft-studio .resize-handle-h[data-resize-handle-active] {
+  background: var(--st-accent-soft);
+}
+
+#optiforge-soft-studio .resize-handle-v {
+  width: 4px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: transparent;
+  transition: background-color 0.14s;
+}
+
+#optiforge-soft-studio .resize-handle-v:hover,
+#optiforge-soft-studio .resize-handle-v.is-active {
+  background: var(--st-accent-soft);
+}
+
+/* Command Palette */
+#optiforge-soft-studio .cmdk-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: var(--st-backdrop);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 14vh;
+}
+
+#optiforge-soft-studio .cmdk-dialog {
+  width: min(540px, 92vw);
+  background: var(--st-panel);
+  border: 1px solid var(--st-line);
+  border-radius: 14px;
+  box-shadow: var(--st-glass-shadow);
+  overflow: hidden;
+}
+
+#optiforge-soft-studio .cmdk-input {
+  width: 100%;
+  padding: 13px 16px;
+  border: 0;
+  border-bottom: 1px solid var(--st-line);
+  background: transparent;
+  font-size: 14px;
+  outline: none;
+}
+
+#optiforge-soft-studio .cmdk-list {
+  max-height: 320px;
+  overflow: auto;
+  padding: 6px;
+}
+
+#optiforge-soft-studio .cmdk-group-heading {
+  padding: 6px 10px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--st-muted);
+}
+
+#optiforge-soft-studio .cmdk-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+#optiforge-soft-studio .cmdk-item[data-selected="true"] {
+  background: var(--st-tint);
+}
+
+/* Studio v3 Precision Instrument Surfaces & Micro-interaction Craft */
+#optiforge-soft-studio .font-mono-tech {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+#optiforge-soft-studio .instrument-sheet {
+  background: var(--inst-bg);
+  border: 1px solid var(--st-line);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
+#optiforge-soft-studio[data-theme="dark"] .instrument-sheet {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 8px 24px -12px rgba(0, 0, 0, 0.45);
+}
+
+#optiforge-soft-studio .composer-shell {
+  background: var(--st-soft);
+  border: 1px solid var(--st-line);
+  border-radius: 14px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  transition: border-color 160ms var(--ease-out-quint), box-shadow 160ms var(--ease-out-quint), background-color 160ms var(--ease-out-quint);
+}
+
+#optiforge-soft-studio[data-theme="dark"] .composer-shell {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+#optiforge-soft-studio .composer-shell:focus-within {
+  background: var(--st-panel);
+  border-color: var(--st-line-strong);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--st-text) 5%, transparent);
+}
+
+#optiforge-soft-studio .instrument-cell {
+  background: var(--inst-plot-bg);
+  border: 1px solid var(--st-line);
+  border-radius: 10px;
+}
+
+#optiforge-soft-studio .instrument-label {
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--st-muted);
+}
+
+#optiforge-soft-studio .seg-item,
+#optiforge-soft-studio .icon-btn,
+#optiforge-soft-studio .chip-btn {
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 160ms var(--ease-out-quint),
+    color 160ms var(--ease-out-quint),
+    border-color 160ms var(--ease-out-quint),
+    box-shadow 160ms var(--ease-out-quint),
+    transform 120ms var(--ease-out-quint);
+}
+
+#optiforge-soft-studio .seg-item:active:not(:disabled),
+#optiforge-soft-studio .icon-btn:active:not(:disabled),
+#optiforge-soft-studio .chip-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  #optiforge-soft-studio .card-hover-surface {
+    transition: border-color 180ms var(--ease-out-quint), background-color 180ms var(--ease-out-quint);
+  }
+  #optiforge-soft-studio .card-hover-surface:hover {
+    border-color: color-mix(in srgb, var(--st-text) 20%, transparent);
+  }
+}
+
+@keyframes studio-stagger-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+#optiforge-soft-studio .stagger-item {
+  animation: studio-stagger-in 260ms var(--ease-out-quint) both;
+  animation-delay: calc(var(--stagger, 0) * 36ms);
+}
+
+/* Shimmer text & editorial chat stream craft (AI Elements + Animate-UI) */
+@keyframes studio-shimmer-sweep {
+  0% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+#optiforge-soft-studio .studio-shimmer-text {
+  background-image: linear-gradient(
+    110deg,
+    var(--st-muted) 20%,
+    var(--st-text) 48%,
+    var(--st-muted) 76%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: studio-shimmer-sweep 1.9s linear infinite;
+}
+
+@keyframes studio-caret-blink {
+  0%, 100% { opacity: 0.9; transform: scaleY(1); }
+  50% { opacity: 0.25; transform: scaleY(0.86); }
+}
+
+#optiforge-soft-studio .studio-stream-caret {
+  display: inline-block;
+  width: 2px;
+  height: 13px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 999px;
+  background: var(--st-text);
+  animation: studio-caret-blink 0.9s ease-in-out infinite;
+}
+
+#optiforge-soft-studio .tactile-send-circle {
+  border: 1px solid transparent;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 150ms var(--ease-out-quint),
+    color 150ms var(--ease-out-quint),
+    border-color 150ms var(--ease-out-quint),
+    box-shadow 150ms var(--ease-out-quint);
+}
+
+#optiforge-soft-studio .tactile-send-circle.is-ready {
+  background: var(--st-nav);
+  color: var(--st-nav-text);
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+}
+
+#optiforge-soft-studio .tactile-send-circle.is-empty {
+  background: var(--st-tint);
+  color: var(--st-muted);
+  border-color: var(--st-line);
+  cursor: default;
+}
+
+#optiforge-soft-studio .tactile-send-circle.is-stop {
+  background: #dc2626;
+  color: #ffffff;
+  cursor: pointer;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.16), 0 2px 8px rgba(220, 38, 38, 0.28);
+}
+
+#optiforge-soft-studio .tactile-primary-btn {
+  background: var(--st-nav);
+  color: var(--st-nav-text);
+  border: 0;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 150ms var(--ease-out-quint),
+    color 150ms var(--ease-out-quint),
+    box-shadow 150ms var(--ease-out-quint),
+    opacity 150ms var(--ease-out-quint);
+}
+
+#optiforge-soft-studio .tactile-primary-btn.is-stop {
+  background: #ef4444;
+  color: #ffffff;
+}
+
+#optiforge-soft-studio .agent-prose > :first-child {
+  margin-top: 0;
+}
+
+#optiforge-soft-studio .agent-prose > :last-child {
+  margin-bottom: 0;
+}
+
+@media (max-width: 1120px) {
+  #optiforge-soft-studio .app-titlebar {
+    gap: 8px;
+    padding: 0 10px;
+  }
+  #optiforge-soft-studio [data-desktop="true"] .app-titlebar {
+    padding-right: 140px;
+  }
+  #optiforge-soft-studio .app-titlebar .seg-item {
+    padding: 0 9px;
+    font-size: 12px;
+    gap: 4px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #optiforge-soft-studio *,
+  #optiforge-soft-studio *::before,
+  #optiforge-soft-studio *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

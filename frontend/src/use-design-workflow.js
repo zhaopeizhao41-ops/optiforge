@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { DesignWorkflowClient } from "./design-workflow.js";
 
-export function useDesignWorkflow(sync) {
+export function useDesignWorkflow(sync, { poll = true } = {}) {
   const [view, setView] = useState({
     view: null,
     saved: null,
@@ -14,17 +14,23 @@ export function useDesignWorkflow(sync) {
         setView((v) => ({ ...v, ...changes })),
       ),
   );
+  const lastInstanceRef = useRef(undefined);
+
   useEffect(() => {
     client.active = true;
-    client.reset(sync.engine?.service_instance_id);
-    if (!sync.canCollaborate) return;
+    const svcId = sync.engine?.service_instance_id;
+    if (lastInstanceRef.current !== svcId) {
+      lastInstanceRef.current = svcId;
+      client.reset(svcId);
+    }
+    if (!sync.canCollaborate) return undefined;
     client.refresh();
-    const timer = setInterval(() => client.refresh(), 3000);
+    const timer = poll ? setInterval(() => client.refresh(), 3000) : null;
     return () => {
       client.stop();
-      clearInterval(timer);
+      if (timer) clearInterval(timer);
     };
-  }, [client, sync.engine?.service_instance_id, sync.canCollaborate]);
+  }, [client, sync.engine?.service_instance_id, sync.canCollaborate, poll]);
   return {
     ...view,
     available: sync.canCollaborate,

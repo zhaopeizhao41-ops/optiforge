@@ -16,13 +16,24 @@ export function canAdopt(current, incoming, instance) {
     || incoming.state_version === current.state_version && incoming.event_seq >= current.event_seq;
 }
 
+function defaultWebSocketFactory(token) {
+  if (typeof globalThis.WebSocket !== 'function' || typeof globalThis.location !== 'object') return null;
+  const proto = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (!['http:', 'https:'].includes(globalThis.location.protocol)) return null;
+  return new globalThis.WebSocket(`${proto}//${globalThis.location.host}/ws/workbench?token=${encodeURIComponent(token)}`);
+}
+
 export class WorkbenchSync {
-  constructor(api, { delay = abortableDelay, random = Math.random } = {}) {
-    this.api = api; this.delay = delay; this.random = random;
-    this.listeners = new Set(); this.epoch = 0; this.active = false; this.runGeneration = 0;
-    this.view = { phase: 'connecting', transportConnected: false, engine: null, snapshot: null, stale: true, error: '', importing: false, canImportModel: true };
+  constructor(api, { delay = abortableDelay, random = Math.random, webSocketFactory = defaultWebSocketFactory } = {}) {
+    this.api = api; this.delay = delay; this.random = random; this.webSocketFactory = webSocketFactory;
+    this.listeners = new Set(); this.chatListeners = new Set(); this.epoch = 0; this.active = false; this.runGeneration = 0;
+    this.view = {
+      phase: 'connecting', transportConnected: false, transportMode: 'http',
+      engine: null, snapshot: null, stale: true, error: '', importing: false, canImportModel: true,
+    };
   }
   subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+  subscribeAgentChat(listener) { this.chatListeners.add(listener); return () => this.chatListeners.delete(listener); }
   emit(changes) { this.view = { ...this.view, ...changes }; for (const listener of this.listeners) listener(this.view); }
   adopt(incoming, epoch) {
     if (!this.active || epoch !== this.epoch || this.abort?.signal.aborted || !canAdopt(this.view.engine, incoming, this.instance)) return false;
@@ -31,9 +42,11 @@ export class WorkbenchSync {
     const current = incoming.validity === 'valid' && Boolean(incoming.snapshot);
     const recent = incoming.tasks.recent[0];
     const taskError = !running && recent && ['failed', 'rejected'].includes(recent.status) ? recent.message || '操作失败' : '';
-    this.emit({ transportConnected: true, engine: incoming, snapshot: incoming.snapshot || this.view.snapshot,
+    this.emit({
+      transportConnected: true, engine: incoming, snapshot: incoming.snapshot || this.view.snapshot,
       phase: running ? 'running' : current ? 'synced' : incoming.validity === 'initializing' ? 'connecting' : 'unavailable',
-      stale: !current || running, error: incoming.error || taskError });
+      stale: !current || running, error: incoming.error || taskError,
+    });
     return true;
   }
   start() {
@@ -42,6 +55,83 @@ export class WorkbenchSync {
   }
   stop() { this.active = false; this.epoch += 1; this.runGeneration += 1; this.abort?.abort(); }
   reconnect() { this.abort?.abort(); }
+  async _pumpWebSocket(session, epoch, signal) {
+    const ws = this.webSocketFactory?.(session.token, session);
+    if (!ws) return false;
+    let opened = false;
+    let refreshChain = Promise.resolve();
+    const queueStateSync = () => {
+      refreshChain = refreshChain.then(async () => {
+        if (!this.active || epoch !== this.epoch || signal.aborted) return;
+        const state = await this.api.readState(signal);
+        if (state.service_instance_id !== this.instance) throw new Error('服务已重启，正在重新连接');
+        this.adopt(state, epoch);
+      });
+      return refreshChain;
+    };
+
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        signal.removeEventListener('abort', onAbort);
+        ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      };
+      const onAbort = () => {
+        cleanup();
+        try { ws.close(); } catch { /* ignore */ }
+        resolve(true);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      ws.onopen = () => {
+        opened = true;
+        this.emit({ transportMode: 'ws' });
+      };
+      ws.onmessage = (event) => {
+        let msg;
+        try { msg = JSON.parse(event.data); } catch { return; }
+        if (!msg || msg.protocol_version !== 2) return;
+        if (msg.type === 'hello' && msg.state) {
+          if (msg.state.service_instance_id !== this.instance) {
+            cleanup();
+            try { ws.close(); } catch { /* ignore */ }
+            reject(new Error('服务已重启，正在重新连接'));
+            return;
+          }
+          this.adopt(msg.state, epoch);
+        } else if (msg.type === 'events') {
+          if (msg.service_instance_id !== this.instance) {
+            cleanup();
+            try { ws.close(); } catch { /* ignore */ }
+            reject(new Error('服务已停止，正在重新连接'));
+            return;
+          }
+          if (msg.reset_required || (Array.isArray(msg.events) && msg.events.length > 0)) {
+            queueStateSync().catch((err) => {
+              cleanup();
+              try { ws.close(); } catch { /* ignore */ }
+              reject(err);
+            });
+          }
+          if (Number.isSafeInteger(msg.next_seq)) {
+            this.cursor = Math.max(this.cursor || 0, msg.next_seq);
+          }
+        } else if (msg.type === 'agent_chat_event') {
+          for (const listener of this.chatListeners) listener(msg);
+        }
+      };
+      ws.onerror = () => {
+        cleanup();
+        try { ws.close(); } catch { /* ignore */ }
+        if (!opened) resolve(false);
+        else reject(new Error('WebSocket 连接已断开'));
+      };
+      ws.onclose = () => {
+        cleanup();
+        if (!opened) resolve(false);
+        else reject(new Error('WebSocket 连接已关闭'));
+      };
+    });
+  }
   async run(runGeneration) {
     let failures = 0;
     while (this.active && this.runGeneration === runGeneration) {
@@ -52,13 +142,25 @@ export class WorkbenchSync {
         if (!this.active || this.runGeneration !== runGeneration) return;
         if (epoch !== this.epoch || signal.aborted) continue;
         this.instance = session.service_instance_id; this.cursor = 0;
-        this.emit({ canImportModel: session.capabilities?.model_import !== false,
-          canRefreshNative:session.capabilities?.native_engine!==false,
-          canCollaborate:session.capabilities?.collaboration===true && session.capabilities?.workflow_schema_version===1,
-          canAnalyze:session.capabilities?.analysis===true && session.capabilities?.analysis_schema_version===1 });
+        this.emit({
+          canImportModel: session.capabilities?.model_import !== false,
+          canRefreshNative: session.capabilities?.native_engine !== false,
+          canCollaborate: session.capabilities?.collaboration === true && session.capabilities?.workflow_schema_version === 1,
+          canAnalyze: session.capabilities?.analysis === true && session.capabilities?.analysis_schema_version === 1,
+          canDesktopOpenPath: session.capabilities?.desktop_open_path === true,
+          demoMode: session.capabilities?.demo_mode === true,
+          capabilities: session.capabilities || {},
+        });
         const initial = await this.api.readState(signal);
         if (initial.service_instance_id !== this.instance) throw new Error('服务已重启，正在重新连接');
         this.adopt(initial, epoch);
+        failures = 0;
+
+        if (session.capabilities?.websocket === true && this.webSocketFactory) {
+          const handled = await this._pumpWebSocket(session, epoch, signal);
+          if (handled) continue;
+        }
+        this.emit({ transportMode: 'http' });
         while (this.active && !signal.aborted) {
           const events = await this.api.events(this.instance, this.cursor, signal);
           if (!this.active || epoch !== this.epoch || signal.aborted) break;
@@ -94,6 +196,18 @@ export class WorkbenchSync {
     this.emit({ importing: true, error: '' });
     try {
       const reply = await this.api.importModel(file, context, signal);
+      this.adopt(reply.state || this.view.engine, epoch);
+      if (reply.result?.status === 'error' || reply.result?.status === 'rejected') throw new Error(reply.result.message || '打开模型失败');
+    } catch (error) {
+      if (this.active) this.emit({ error: signal.aborted || epoch !== this.epoch ? '结果未知，请刷新核对' : error.message });
+    } finally { if (this.active) this.emit({ importing: false }); }
+  }
+  async openModelPath(filepath) {
+    if (!this.active || !this.view.engine || !this.view.canImportModel || this.view.importing || ['reconnecting', 'connecting'].includes(this.view.phase)) return;
+    const epoch = this.epoch, signal = this.abort.signal, context = contextOf(this.view.engine);
+    this.emit({ importing: true, error: '' });
+    try {
+      const reply = await this.api.openModelPath(filepath, context, signal);
       this.adopt(reply.state || this.view.engine, epoch);
       if (reply.result?.status === 'error' || reply.result?.status === 'rejected') throw new Error(reply.result.message || '打开模型失败');
     } catch (error) {

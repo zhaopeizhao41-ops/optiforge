@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="OptiForge Studio Icon">
+  <title>OptiForge Studio</title>
+  <defs>
+    <linearGradient id="porcelainBg" x1="128" y1="8" x2="128" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FAFBFD" />
+      <stop offset="0.58" stop-color="#F2F4F7" />
+      <stop offset="1" stop-color="#E7EBF0" />
+    </linearGradient>
+    <radialGradient id="focalCrystal" cx="122" cy="122" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6EA6DC" />
+      <stop offset="0.48" stop-color="#2F6396" />
+      <stop offset="1" stop-color="#1E466E" />
+    </radialGradient>
+  </defs>
+
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#porcelainBg)" stroke="#D4DBE4" stroke-width="2" />
+
+  <!-- Interlocking Two-Blade Optical Aperture ("O") -->
+  <path
+    d="M 138 50 A 78 78 0 0 1 138 206 Q 160 179 169 153 A 46 46 0 0 0 90 101 Q 105 68 138 50 Z"
+    fill="#161A20"
+  />
+  <path
+    d="M 138 50 A 78 78 0 0 1 138 206 Q 160 179 169 153 A 46 46 0 0 0 90 101 Q 105 68 138 50 Z"
+    fill="#161A20"
+    transform="rotate(180 128 128)"
+  />
+
+  <circle cx="128" cy="128" r="18.5" fill="url(#focalCrystal)" />
+  <circle cx="122.5" cy="122.5" r="4.5" fill="#FFFFFF" fill-opacity="0.35" />
+</svg>

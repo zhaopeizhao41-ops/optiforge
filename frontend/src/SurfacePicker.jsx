@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion, useIsPresent, useReducedMotion } from 'motion/react';
 import { Check, ChevronDown } from 'lucide-react';
 import { Button, spring } from './ui.jsx';
@@ -13,7 +14,7 @@ function PickerMenu(props) {
 export function SurfacePicker({ options, value, onChange, label = '选择表面' }) {
   const [open, setOpen] = useState(false);
   const [activeChoice, setActiveChoice] = useState(null);
-  const [placement, setPlacement] = useState({ side: 'below', height: 288 });
+  const [placement, setPlacement] = useState({ side: 'below', height: 288, left: 0, width: 228, top: 0, bottom: 0 });
   const container = useRef(null);
   const list = useRef(null);
   const id = useId();
@@ -32,30 +33,42 @@ export function SurfacePicker({ options, value, onChange, label = '选择表面'
     if (!element) return null;
     const rect = element.getBoundingClientRect();
     const viewport = window.visualViewport;
-    const viewportTop = viewport?.offsetTop || 0;
-    let top = viewportTop + 20;
-    let bottom = viewportTop + (viewport?.height || window.innerHeight) - 20;
-    // An absolute menu also belongs to each ancestor's scrollport. Its z-index
-    // cannot escape a dialog's overflow, so intersect all visible boundaries.
-    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
-      if (!['auto', 'scroll', 'hidden', 'clip'].includes(getComputedStyle(parent).overflowY)) continue;
-      const bounds = parent.getBoundingClientRect();
-      const innerTop = bounds.top + parent.clientTop;
-      top = Math.max(top, innerTop);
-      bottom = Math.min(bottom, innerTop + parent.clientHeight);
-    }
-    const below = Math.max(0, bottom - rect.bottom - 8);
-    const above = Math.max(0, rect.top - top - 8);
+    const vpLeft = viewport?.offsetLeft || 0;
+    const vpTop = viewport?.offsetTop || 0;
+    const vpW = viewport?.width || window.innerWidth;
+    const vpH = viewport?.height || window.innerHeight;
+    if (rect.bottom < vpTop || rect.top > vpTop + vpH) return null;
+    const margin = 12;
+    const width = Math.min(Math.max(Math.round(rect.width), 228), Math.min(304, Math.max(180, vpW - margin * 2)));
+    const left = Math.max(vpLeft + margin, Math.min(Math.round(rect.left), vpLeft + vpW - width - margin));
+    const below = Math.max(0, vpTop + vpH - 16 - rect.bottom - 6);
+    const above = Math.max(0, rect.top - (vpTop + 16) - 6);
     const side = below < 220 && above > below ? 'above' : 'below';
     const available = side === 'above' ? above : below;
     const menuStyle = list.current ? getComputedStyle(list.current) : null;
     const frame = menuStyle ? ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth']
       .reduce((sum, key) => sum + (parseFloat(menuStyle[key]) || 0), 0) : 14;
     if (available <= frame) return null;
-    return { side, height: Math.min(288, available) };
+    return {
+      side,
+      height: Math.min(288, Math.floor(available)),
+      left,
+      width,
+      top: Math.round(rect.bottom + 6),
+      bottom: Math.round(vpH - rect.top + 6),
+    };
   }
   function place(next) {
-    setPlacement(previous => previous.side === next.side && previous.height === next.height ? previous : next);
+    setPlacement((previous) => (
+      previous.side === next.side
+      && previous.height === next.height
+      && previous.left === next.left
+      && previous.width === next.width
+      && previous.top === next.top
+      && previous.bottom === next.bottom
+        ? previous
+        : next
+    ));
   }
   function show() {
     const next = measurePlacement();
@@ -67,7 +80,11 @@ export function SurfacePicker({ options, value, onChange, label = '选择表面'
   }
   useEffect(() => {
     if (!open) return;
-    const dismiss = (event) => { if (!container.current?.contains(event.target)) setOpen(false); };
+    const dismiss = (event) => {
+      if (!container.current?.contains(event.target) && !list.current?.contains(event.target)) {
+        setOpen(false);
+      }
+    };
     document.addEventListener('pointerdown', dismiss);
     return () => document.removeEventListener('pointerdown', dismiss);
   }, [open]);
@@ -120,18 +137,24 @@ export function SurfacePicker({ options, value, onChange, label = '选择表面'
     }
   }
 
-  return <div className="studio-surface-picker" ref={container} data-open={open}>
-    <Button className="studio-picker-trigger" role="combobox" aria-label={label}
-      aria-haspopup="listbox" aria-expanded={open} aria-controls={id}
-      aria-activedescendant={open && active !== -1 ? `${id}-${active}` : undefined} title={current?.label}
-      onKeyDown={keyDown} onBlur={(event) => { if (!event.currentTarget.parentElement.contains(event.relatedTarget)) setOpen(false); }}
-      onClick={() => open ? setOpen(false) : show()}>
-      <span className="studio-picker-value">{current?.label}</span>
-      <motion.span className="studio-picker-chevron" animate={{ rotate: open ? 180 : 0 }} transition={spring}><ChevronDown size={15} /></motion.span>
-    </Button>
+  const portalTarget = typeof document !== 'undefined'
+    ? (container.current?.closest('dialog') || document.getElementById('optiforge-soft-studio') || document.body)
+    : null;
+
+  const menuContent = (
     <AnimatePresence>
       {open && <PickerMenu id={id} ref={list} role="listbox" aria-label={label} className="studio-picker-menu"
-        data-side={placement.side} style={{ maxHeight: placement.height, transformOrigin: placement.side === 'above' ? 'bottom right' : 'top right' }}
+        data-side={placement.side}
+        style={{
+          position: 'fixed',
+          left: placement.left,
+          width: placement.width,
+          top: placement.side === 'below' ? placement.top : 'auto',
+          bottom: placement.side === 'above' ? placement.bottom : 'auto',
+          maxHeight: placement.height,
+          zIndex: 140,
+          transformOrigin: placement.side === 'above' ? 'bottom center' : 'top center',
+        }}
         initial={reduced ? { opacity: 0 } : { opacity: 0, y: placement.side === 'above' ? 6 : -6, scale: .97 }}
         animate={{ opacity: 1, y: 0, scale: 1 }} exit={reduced ? { opacity: 0 } : { opacity: 0, y: -3, scale: .98 }}
         transition={{ duration: reduced ? 0 : .18, ease: [.2, .8, .2, 1] }}
@@ -149,5 +172,21 @@ export function SurfacePicker({ options, value, onChange, label = '选择表面'
         </div>)}
       </PickerMenu>}
     </AnimatePresence>
+  );
+
+  return <div className="studio-surface-picker" ref={container} data-open={open}>
+    <Button className="studio-picker-trigger" role="combobox" aria-label={label}
+      aria-haspopup="listbox" aria-expanded={open} aria-controls={id}
+      aria-activedescendant={open && active !== -1 ? `${id}-${active}` : undefined} title={current?.label}
+      onKeyDown={keyDown} onBlur={(event) => {
+        if (!container.current?.contains(event.relatedTarget) && !list.current?.contains(event.relatedTarget)) {
+          setOpen(false);
+        }
+      }}
+      onClick={() => open ? setOpen(false) : show()}>
+      <span className="studio-picker-value">{current?.label}</span>
+      <motion.span className="studio-picker-chevron" animate={{ rotate: open ? 180 : 0 }} transition={spring}><ChevronDown size={15} /></motion.span>
+    </Button>
+    {portalTarget ? createPortal(menuContent, portalTarget) : menuContent}
   </div>;
 }

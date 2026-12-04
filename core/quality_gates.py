@@ -399,7 +399,8 @@ def check_manufacturability() -> Tuple[bool, List[str], List[str]]:
         nxt = lde.GetSurfaceAt(i + 1)
         r1, r2 = _f(surf.Radius), _f(nxt.Radius)
         ct = _f(surf.Thickness)
-        semi = max(_f(surf.SemiDiameter), _f(nxt.SemiDiameter))
+        sd1, sd2 = _f(surf.SemiDiameter), _f(nxt.SemiDiameter)
+        semi = max(sd1, sd2)
         if not math.isfinite(semi) or semi <= 0 or not math.isfinite(ct) or not math.isfinite(r1):
             continue
         dia = 2.0 * semi
@@ -415,17 +416,21 @@ def check_manufacturability() -> Tuple[bool, List[str], List[str]]:
             )
 
         # Karow Z factor: can the optic center itself in a bell chuck?
+        # Convert Zemax rear radius sign (convex rear < 0) to Karow shop sign.
+        d1 = 2.0 * sd1 if (math.isfinite(sd1) and sd1 > 0) else dia
+        d2 = 2.0 * sd2 if (math.isfinite(sd2) and sd2 > 0) else dia
         karow = 0.0
-        for radius, chuck_dia in ((r1, dia), (r2, dia)):
-            if math.isfinite(radius) and abs(radius) > 1e-9:
-                karow += chuck_dia / radius
+        if math.isfinite(r1) and abs(r1) > 1e-9:
+            karow += d1 / r1
+        if math.isfinite(r2) and abs(r2) > 1e-9:
+            karow -= d2 / r2
         karow = abs(karow)
         if karow < KAROW_SELF_CENTER_MIN:
             warnings.append(
-                f"Surface {i} ({material}) Karow factor Z = |D1/R1 + D2/R2| = {karow:.2f} < "
+                f"Surface {i} ({material}) Karow factor Z = |D1/R1 - D2/R2| = {karow:.2f} < "
                 f"{KAROW_SELF_CENTER_MIN}. The element will not self-center in a bell chuck and "
-                f"needs manual centering (cost and schedule risk). FIX: bend the element into a "
-                f"meniscus or re-split the power so the two surfaces are not nearly concentric."
+                f"needs manual centering (cost and schedule risk). FIX: bend the element away from "
+                f"concentric radii or re-split the power."
             )
 
         # Concentric radii: how much material must come off while centering?

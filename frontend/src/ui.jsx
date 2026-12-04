@@ -26,7 +26,7 @@ export function useBox() {
   return [ref, box];
 }
 
-export function Modal({ title, children, onClose, className = '' }) {
+export function Modal({ title, children, onClose, className = '', closeLabel = 'Close' }) {
   const dialog = useRef(null);
   const previouslyFocused = useRef(null);
   const titleId = useId();
@@ -40,7 +40,7 @@ export function Modal({ title, children, onClose, className = '' }) {
     onCancel={(event) => { event.preventDefault(); onClose(); }}
     onClick={(event) => { if (event.target === dialog.current) { const b = dialog.current.getBoundingClientRect(); if (event.clientX < b.left || event.clientX > b.right || event.clientY < b.top || event.clientY > b.bottom) onClose(); } }}>
     <motion.div initial={{ opacity: 0, y: 12, scale: .97 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={spring}>
-      <header><h2 id={titleId}>{title}</h2><Button aria-label="关闭弹窗" className="studio-icon-button" onClick={onClose}><X size={18} /></Button></header>
+      <header><h2 id={titleId}>{title}</h2><Button aria-label={closeLabel} className="studio-icon-button" onClick={onClose}><X size={18} /></Button></header>
       {children}
     </motion.div>
   </dialog>;

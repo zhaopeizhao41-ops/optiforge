@@ -1,76 +1,48 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 240" width="960" height="240" role="img" aria-label="OptiForge">
-  <title>OptiForge: AI-native optical engineering platform with a visual workbench, over the Zemax ZOS-API</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 196" width="1120" height="196" role="img" aria-label="OptiForge Studio and MCP Banner">
+  <title>OptiForge — AI-Native Optical Engineering Studio &amp; MCP Platform</title>
   <defs>
-    <linearGradient id="card" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#081629"/>
-      <stop offset="1" stop-color="#133563"/>
+    <linearGradient id="porcelainMark" x1="60" y1="0" x2="60" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" />
+      <stop offset="1" stop-color="#F1F4F8" />
     </linearGradient>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0A1A33"/>
-      <stop offset="1" stop-color="#15396B"/>
-    </linearGradient>
-    <linearGradient id="glass" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#7FDBFF" stop-opacity="0.55"/>
-      <stop offset="0.5" stop-color="#C9F1FF" stop-opacity="0.85"/>
-      <stop offset="1" stop-color="#7FDBFF" stop-opacity="0.55"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
-      <stop offset="0.35" stop-color="#FFF6D6" stop-opacity="0.55"/>
-      <stop offset="1" stop-color="#FFF6D6" stop-opacity="0"/>
+    <radialGradient id="focalCrystal" cx="122" cy="122" r="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5B8EC2" />
+      <stop offset="0.55" stop-color="#2F6396" />
+      <stop offset="1" stop-color="#1E466E" />
     </radialGradient>
-    <linearGradient id="fade" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#4DA3FF" stop-opacity="0"/>
-      <stop offset="1" stop-color="#4DA3FF" stop-opacity="0.22"/>
-    </linearGradient>
   </defs>
 
-  <rect x="0" y="0" width="960" height="240" rx="28" fill="url(#card)"/>
+  <!-- Clean Neutral Porcelain Card (no blue backdrop, no clutter) -->
+  <rect x="1" y="1" width="1118" height="194" rx="18" fill="#F8F9FA" stroke="#E2E6EC" stroke-width="1.25" />
 
-  <!-- faint background ray fan on the right -->
-  <g fill="none" stroke="url(#fade)" stroke-width="2">
-    <path d="M560 20 L940 120"/>
-    <path d="M560 60 L940 120"/>
-    <path d="M560 100 L940 120"/>
-    <path d="M560 140 L940 120"/>
-    <path d="M560 180 L940 120"/>
-    <path d="M560 220 L940 120"/>
+  <!-- Left Icon B Porcelain Ceramic Optical Aperture Squircle -->
+  <g transform="translate(46, 38)">
+    <rect x="0" y="0" width="120" height="120" rx="27" fill="url(#porcelainMark)" stroke="#D8DEE6" stroke-width="1.2" />
+    <g transform="scale(0.46875)">
+      <path
+        d="M 138 50 A 78 78 0 0 1 138 206 Q 160 179 169 153 A 46 46 0 0 0 90 101 Q 105 68 138 50 Z"
+        fill="#161A20"
+      />
+      <path
+        d="M 138 50 A 78 78 0 0 1 138 206 Q 160 179 169 153 A 46 46 0 0 0 90 101 Q 105 68 138 50 Z"
+        fill="#161A20"
+        transform="rotate(180 128 128)"
+      />
+      <circle cx="128" cy="128" r="18.5" fill="url(#focalCrystal)" />
+      <circle cx="122.5" cy="122.5" r="4.5" fill="#FFFFFF" fill-opacity="0.35" />
+    </g>
   </g>
 
-  <!-- icon (same artwork as logo.svg) -->
-  <g transform="translate(28 28) scale(0.72)">
-    <rect x="0" y="0" width="256" height="256" rx="56" fill="url(#bg)" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
-    <line x1="22" y1="128" x2="234" y2="128" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2" stroke-dasharray="6 6"/>
-    <g fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M26 66 L100 66 L198 128" stroke="#4DA3FF"/>
-      <path d="M26 190 L100 190 L198 128" stroke="#4DA3FF"/>
-      <path d="M26 90 L100 90 L198 128" stroke="#3DDC97"/>
-      <path d="M26 166 L100 166 L198 128" stroke="#3DDC97"/>
-      <path d="M26 112 L100 112 L198 128" stroke="#FF6B6B"/>
-      <path d="M26 144 L100 144 L198 128" stroke="#FF6B6B"/>
-    </g>
-    <path d="M100 44 Q130 128 100 212 Q70 128 100 44 Z" fill="url(#glass)" stroke="#E6FAFF" stroke-width="3"/>
-    <circle cx="198" cy="128" r="26" fill="url(#glow)"/>
-    <circle cx="198" cy="128" r="17" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2"/>
-    <circle cx="198" cy="128" r="11" fill="none" stroke="#FFFFFF" stroke-opacity="0.6" stroke-width="2"/>
-    <circle cx="198" cy="128" r="5.5" fill="#FFFFFF"/>
-  </g>
-
-  <!-- wordmark -->
-  <g font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif">
-    <text x="256" y="104" font-size="50" font-weight="700" fill="#FFFFFF">Opti<tspan fill="#7FDBFF">Forge</tspan></text>
-    <text x="258" y="146" font-size="21" fill="#A9C7E8">AI-native optical design · visual workbench · Zemax ZOS-API</text>
-    <g font-size="15" font-weight="600" fill="#DDEBFA">
-      <rect x="258" y="166" width="150" height="30" rx="15" fill="#7FDBFF" fill-opacity="0.18" stroke="#7FDBFF" stroke-opacity="0.55"/>
-      <text x="333" y="186" text-anchor="middle">Visual workbench</text>
-      <rect x="418" y="166" width="132" height="30" rx="15" fill="#FFFFFF" fill-opacity="0.08" stroke="#FFFFFF" stroke-opacity="0.18"/>
-      <text x="484" y="186" text-anchor="middle">Live ray trace</text>
-      <rect x="560" y="166" width="150" height="30" rx="15" fill="#FFFFFF" fill-opacity="0.08" stroke="#FFFFFF" stroke-opacity="0.18"/>
-      <text x="635" y="186" text-anchor="middle">MTF · OPD · Spot</text>
-      <rect x="720" y="166" width="112" height="30" rx="15" fill="#FFFFFF" fill-opacity="0.08" stroke="#FFFFFF" stroke-opacity="0.18"/>
-      <text x="776" y="186" text-anchor="middle">MCP agents</text>
-      <rect x="842" y="166" width="104" height="30" rx="15" fill="#FFFFFF" fill-opacity="0.08" stroke="#FFFFFF" stroke-opacity="0.18"/>
-      <text x="894" y="186" text-anchor="middle">STEP · DXF</text>
-    </g>
+  <!-- Minimalist Typography -->
+  <g font-family="'Inter', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <text x="202" y="92" font-size="46" font-weight="700" letter-spacing="-1.2" fill="#111418">
+      OptiForge <tspan font-size="22" font-weight="500" fill="#76808F" letter-spacing="0.5">· 光匠</tspan>
+    </text>
+    <text x="202" y="126" font-size="18" font-weight="400" fill="#475160">
+      AI-Native Optical Engineering Studio &amp; MCP Platform
+    </text>
+    <text x="202" y="154" font-size="13.5" font-weight="500" fill="#7B8594" letter-spacing="0.2">
+      Visual Desktop Studio  ·  Headless MCP (70 Tools)  ·  Zemax ZOS-API  ·  GB/T &amp; ISO
+    </text>
   </g>
 </svg>

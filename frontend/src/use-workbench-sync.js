@@ -17,5 +17,12 @@ export function useWorkbenchSync() {
       window.removeEventListener('online', resume);
     };
   }, [controller]);
-  return { ...view, api: controller.api, refresh: () => controller.refresh(), importModel: (file) => controller.importModel(file) };
+  return {
+    ...view,
+    api: controller.api,
+    subscribeAgentChat: (listener) => controller.subscribeAgentChat(listener),
+    refresh: () => controller.refresh(),
+    importModel: (file) => controller.importModel(file),
+    openModelPath: (filepath) => controller.openModelPath(filepath),
+  };
 }

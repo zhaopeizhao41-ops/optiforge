@@ -57,17 +57,19 @@ class OpticalRuleCheck:
         return math.sqrt(-math.log(strehl)) / (2.0 * math.pi)
 
     def karow_factor(self, d_front: float, r_front: float, d_rear: float, r_rear: float) -> float:
-        """Karow centering factor Z = |D1/R1 + D2/R2|.
+        """Karow centering factor Z = |D1/R1_shop + D2/R2_shop| = |D1/r_front - D2/r_rear|.
 
-        D is the bell-chuck (clear-aperture) diameter, R is the surface radius with the
-        usual convex-positive / concave-negative sign. Z > 0.56 means the element locates
-        itself in an automated bell chuck; below it the optician centers by hand, which is
-        expensive and adds schedule risk.
+        D is the bell-chuck (clear-aperture) diameter. Inputs r_front and r_rear follow
+        Zemax sequential sign convention (convex front > 0, convex rear < 0), converted
+        here to Karow's shop sign (convex-positive / concave-negative: R1_shop = r_front,
+        R2_shop = -r_rear). Z > 0.56 means the element locates itself in an automated
+        bell chuck; below it the optician centers by hand, adding cost and schedule risk.
         """
         total = 0.0
-        for dia, radius in ((d_front, r_front), (d_rear, r_rear)):
-            if radius and math.isfinite(radius) and abs(radius) > 1e-9:
-                total += dia / radius
+        if r_front and math.isfinite(r_front) and abs(r_front) > 1e-9:
+            total += d_front / r_front
+        if r_rear and math.isfinite(r_rear) and abs(r_rear) > 1e-9:
+            total -= d_rear / r_rear
         return abs(total)
 
     def concentricity_margin(self, r1: float, r2: float, ct: float) -> float:
@@ -399,17 +401,20 @@ class OpticalRuleCheck:
                         })
 
                 # Karow centering factor: can the element self-center in a bell chuck?
-                surf_semi_for_karow = max(surf.get("semi_diameter", 0.0), next_surf.get("semi_diameter", 0.0))
-                chuck_dia = 2.0 * surf_semi_for_karow
-                if chuck_dia > 0:
-                    karow = self.karow_factor(chuck_dia, r1, chuck_dia, r2)
+                sd_f_k = surf.get("semi_diameter", 0.0)
+                sd_r_k = next_surf.get("semi_diameter", 0.0)
+                surf_semi_for_karow = max(sd_f_k, sd_r_k)
+                d_f = 2.0 * (sd_f_k if sd_f_k > 0 else surf_semi_for_karow)
+                d_r = 2.0 * (sd_r_k if sd_r_k > 0 else surf_semi_for_karow)
+                if d_f > 0 or d_r > 0:
+                    karow = self.karow_factor(d_f, r1, d_r, r2)
                     if karow < self.KAROW_SELF_CENTER_MIN:
                         findings.append({
                             "level": "WARNING",
                             "rule": "Karow Centering Factor",
                             "surface": surf.get("index"),
-                            "message": f"Surface {surf.get('index')} ({material}) Karow factor Z = |D1/R1 + D2/R2| = {karow:.2f} < {self.KAROW_SELF_CENTER_MIN}. The element will not self-center in an automated bell chuck and needs manual centering (cost and schedule risk).",
-                            "fix": "Bend the element into a meniscus, or split the power so the two surfaces are not nearly concentric."
+                            "message": f"Surface {surf.get('index')} ({material}) Karow factor Z = |D1/R1 - D2/R2| = {karow:.2f} < {self.KAROW_SELF_CENTER_MIN}. The element will not self-center in an automated bell chuck and needs manual centering (cost and schedule risk).",
+                            "fix": "Bend the element away from concentric radii, or split the power so the two surfaces are not nearly concentric."
                         })
 
                 # Concentric radii: how much glass must come off while centering?

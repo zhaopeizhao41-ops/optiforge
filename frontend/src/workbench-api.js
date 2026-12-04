@@ -30,6 +30,19 @@ export function validateState(value) {
   return value;
 }
 
+function abortErrorOf(signal) {
+  if (signal?.reason) return signal.reason;
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function unwrapSignal(signalOrOpts) {
+  if (!signalOrOpts) return undefined;
+  if (typeof signalOrOpts === 'object' && 'signal' in signalOrOpts) return signalOrOpts.signal;
+  return signalOrOpts;
+}
+
 export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) {
   let session;
   let handshakeGeneration = 0;
@@ -48,10 +61,13 @@ export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) 
     }
     let result;
     try { result = decode && response.ok ? await decode(response) : await response.json(); }
-    catch { throw Object.assign(new Error(read ? '无法读取工程服务响应' : '结果未知，请刷新核对'), { status: response.status }); }
+    catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') throw abortErrorOf(signal);
+      throw Object.assign(new Error(read ? '无法读取工程服务响应' : '结果未知，请刷新核对'), { status: response.status });
+    }
     if (!response.ok) throw Object.assign(new Error(result.message || (read ? '工程服务暂不可用' : '结果未知，请刷新核对')),
       { status: response.status, code: result.code });
-    if (signal?.aborted) throw signal.reason || new Error('Aborted');
+    if (signal?.aborted) throw abortErrorOf(signal);
     return version(result);
   }
   async function handshake(signal) {
@@ -63,6 +79,224 @@ export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) 
   }
   return {
     handshake,
+    getSession() { return session; },
+    async detectAgents(signal) {
+      return request('/api/agents/detect', { read: true, signal });
+    },
+    async getAgentRegistry(signal) {
+      return request('/api/agents/registry', { read: true, signal });
+    },
+    async saveCustomAgent(payload, signal) {
+      return request('/api/agents/registry/agent', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    },
+    async deleteCustomAgent(agentId, signal) {
+      return request(`/api/agents/registry/agent/${encodeURIComponent(agentId)}`, {
+        method: 'DELETE',
+        signal,
+      });
+    },
+    async setAgentProxy({ enabled, url }, signal) {
+      return request('/api/agents/registry/proxy', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled, url }),
+      });
+    },
+    async probeAgent(agentId, signal) {
+      return request('/api/agents/probe', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId }),
+      });
+    },
+    async respondAgentElicitation({ agentId, requestId, action = 'accept', content = null }, signal) {
+      return request('/api/agents/chat/elicitation', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId, request_id: requestId, action, content }),
+      });
+    },
+    async getAgentChatState(agentId, signal) {
+      const q = agentId ? `?agent_id=${encodeURIComponent(agentId)}` : '';
+      return request(`/api/agents/chat/state${q}`, { read: true, signal });
+    },
+    async sendAgentChat({ agentId, prompt, attachContext = true, customCommand = null }, signal) {
+      return request('/api/agents/chat/send', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agent_id: agentId,
+          prompt,
+          attach_context: attachContext,
+          ...(customCommand ? { custom_command: customCommand } : {}),
+        }),
+      });
+    },
+    async respondAgentPermission({ agentId, requestId, optionId = null, cancelled = false }, signal) {
+      return request('/api/agents/chat/permission', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agent_id: agentId,
+          request_id: requestId,
+          option_id: optionId,
+          cancelled,
+        }),
+      });
+    },
+    async cancelAgentChat(agentId, signal) {
+      return request('/api/agents/chat/cancel', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId }),
+      });
+    },
+    async resetAgentChat(agentId, signal) {
+      return request('/api/agents/chat/reset', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId }),
+      });
+    },
+    async connectAgent({ agentId, customCommand = null, modelId = null }, signal) {
+      return request('/api/agents/connect', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agent_id: agentId,
+          ...(customCommand ? { custom_command: customCommand } : {}),
+          ...(modelId ? { model_id: modelId } : {}),
+        }),
+      });
+    },
+    async installAgent(agentId, signal) {
+      return request('/api/agents/install', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId }),
+      });
+    },
+    async authenticateAgent({ agentId, methodId }, signal) {
+      return request('/api/agents/authenticate', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId, method_id: methodId }),
+      });
+    },
+    async disconnectAgent(agentId, signal) {
+      return request('/api/agents/disconnect', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId }),
+      });
+    },
+    async setAgentModel({ agentId, modelId }, signal) {
+      return request('/api/agents/model', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId, model_id: modelId }),
+      });
+    },
+    async setAgentConfig({ agentId, configId, value }, signal) {
+      return request('/api/agents/config', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId, config_id: configId, value }),
+      });
+    },
+    async getAgentUsage(signal) {
+      return request('/api/agents/usage', { read: true, signal });
+    },
+    async checkDfm(signal) {
+      return request('/api/dfm/check', { read: true, signal });
+    },
+    async listDeliverables(projectName = null, signalOrOpts) {
+      const signal = unwrapSignal(signalOrOpts);
+      const q = projectName ? `?project_name=${encodeURIComponent(projectName)}` : '';
+      return request(`/api/deliverables${q}`, { read: true, signal });
+    },
+    async listDeliverableProjects(signalOrOpts) {
+      const signal = unwrapSignal(signalOrOpts);
+      return request('/api/deliverables/projects', { read: true, signal });
+    },
+    async previewDeliverable(relPath, projectName = null, signalOrOpts) {
+      const signal = unwrapSignal(signalOrOpts);
+      const params = new URLSearchParams({ path: relPath });
+      if (projectName) params.set('project_name', projectName);
+      return request(`/api/deliverables/preview?${params}`, { read: true, signal });
+    },
+    async readDeliverableContent(relPath, projectName = null, signalOrOpts) {
+      const signal = unwrapSignal(signalOrOpts);
+      if (signal?.aborted) throw abortErrorOf(signal);
+      const params = new URLSearchParams({ path: relPath });
+      if (projectName) params.set('project_name', projectName);
+      let response;
+      try {
+        response = await fetcher(`/api/deliverables/file?${params}`, {
+          signal,
+          cache: 'no-store',
+          headers: session ? { 'X-OptiForge-Token': session.token } : {},
+        });
+      } catch (err) {
+        if (signal?.aborted || err?.name === 'AbortError') throw abortErrorOf(signal);
+        throw err;
+      }
+      if (signal?.aborted) throw abortErrorOf(signal);
+      if (response.status === 403) {
+        await handshake(signal);
+        if (signal?.aborted) throw abortErrorOf(signal);
+        try {
+          response = await fetcher(`/api/deliverables/file?${params}`, {
+            signal,
+            cache: 'no-store',
+            headers: session ? { 'X-OptiForge-Token': session.token } : {},
+          });
+        } catch (err) {
+          if (signal?.aborted || err?.name === 'AbortError') throw abortErrorOf(signal);
+          throw err;
+        }
+      }
+      if (signal?.aborted) throw abortErrorOf(signal);
+      if (!response.ok) throw new Error('Failed to load deliverable content');
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.startsWith('image/')) {
+        const blob = await response.blob();
+        if (signal?.aborted) throw abortErrorOf(signal);
+        return { kind: 'image', url: URL.createObjectURL(blob), mime: contentType };
+      }
+      const text = await response.text();
+      if (signal?.aborted) throw abortErrorOf(signal);
+      return { kind: 'text', text, mime: contentType };
+    },
+    async openModelPath(filepath, context, signal) {
+      const value = await request('/api/model/open-path', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ protocol_version: VERSION, expected_context: contextOf(context), filepath }),
+      });
+      check('result' in value && value.context && 'operation_id' in value);
+      if (value.state) validateState(value.state);
+      return value;
+    },
     async readMilestoneArtifact(scope, options, signal) {
       const payload = milestoneArtifactRequest(scope, options);
       const value = await request('/api/tool', { method: 'POST', read: true, signal,
@@ -149,8 +383,7 @@ export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) 
       const value = await request(`/api/traces/${encodeURIComponent(id)}`, { read: true, signal });
       check(value.trace_schema_version === 1 && typeof value.settings_hash === 'string' && value.source
         && Array.isArray(value.rays) && value.rays.length <= 243 && value.units
-        && value.rays.every((ray) => Array.isArray(ray.points) && ray.points.length <= 200
-          && ray.points.every((p) => Number.isInteger(p.surface) && Array.isArray(p.xyz) && p.xyz.length === 3 && p.xyz.every(Number.isFinite))), '追迹结果格式不兼容');
+        && rayArrayValid(value.rays), '追迹结果格式不兼容');
       return value;
     },
     async readState(signal) { return validateState(await request('/api/state', { signal, read: true })); },
@@ -203,4 +436,9 @@ export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) 
       return value;
     },
   };
+}
+
+function rayArrayValid(rays) {
+  return rays.every((ray) => Array.isArray(ray.points) && ray.points.length <= 200
+    && ray.points.every((p) => Number.isInteger(p.surface) && Array.isArray(p.xyz) && p.xyz.length === 3 && p.xyz.every(Number.isFinite)));
 }

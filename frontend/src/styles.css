@@ -70,9 +70,13 @@
 #optiforge-soft-studio select,
 #optiforge-soft-studio input,
 #optiforge-soft-studio textarea { font: inherit; color: inherit; }
+#optiforge-soft-studio button:focus,
+#optiforge-soft-studio select:focus,
+#optiforge-soft-studio input:focus,
+#optiforge-soft-studio textarea:focus { outline: none; }
 #optiforge-soft-studio button:focus-visible,
-#optiforge-soft-studio select:focus-visible,
-#optiforge-soft-studio input:focus-visible { outline: 2px solid var(--st-accent); outline-offset: 4px; }
+#optiforge-soft-studio select:focus-visible { outline: none; box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--st-text) 16%, transparent); }
+#optiforge-soft-studio input:focus-visible { outline: none; }
 #optiforge-soft-studio input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus,
 #optiforge-soft-studio textarea:focus { outline: none; box-shadow: none; border-color: var(--st-edge); }
 #optiforge-soft-studio input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus-visible,

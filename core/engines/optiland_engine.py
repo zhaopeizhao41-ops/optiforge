@@ -38,6 +38,24 @@ from core.engines.optiland_operands import (
     make_skewed_thickness_distribution,
     register_optiforge_operands,
 )
+from core.engines.m4_capabilities import (
+    DEFAULT_PREFERRED_GLASS_WHITELIST,
+    OptilandMCEManager,
+    OptilandMFEManager,
+    add_scan_mirror as _m4_add_scan_mirror,
+    asphere_warm_start as _m4_asphere_warm_start,
+    audit_retroreflection as _m4_audit_retroreflection,
+    build_optiland_2d_display_layout,
+    confocal_response as _m4_confocal_response,
+    fiber_coupling as _m4_fiber_coupling,
+    generate_folded_drawing as _m4_generate_folded_drawing,
+    scan_pupil_check as _m4_scan_pupil_check,
+    set_solve as _m4_set_solve,
+    set_surface_params as _m4_set_surface_params,
+    set_surface_type as _m4_set_surface_type,
+    setup_tissue_stack as _m4_setup_tissue_stack,
+    substitute_preferred_glasses as _m4_substitute_preferred_glasses,
+)
 from core.epoch import evaluation_epoch
 from core.workbench_snapshot import (
     build_layout,
@@ -203,6 +221,8 @@ class OptilandEngine(OpticalEngine):
         self._surface_meta: Dict[int, Dict[str, Any]] = {}
         self.ray_aiming_mode: str = "paraxial"
         self._optiland_version = getattr(optiland, "__version__", "0.6.x-local")
+        self._mce = OptilandMCEManager(self)
+        self._mfe = OptilandMFEManager(self)
 
         self._caps = BackendCapabilities(
             engine="optiland",
@@ -320,7 +340,11 @@ class OptilandEngine(OpticalEngine):
     # Lifecycle & file I/O
     # ------------------------------------------------------------------
 
-    def new_system(self, name: Optional[str] = None) -> Dict[str, Any]:
+    def new_system(
+        self,
+        name: Optional[str] = None,
+        catalogs: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         from optiland.optic import Optic
 
         self.optic = Optic(name=name or "Untitled")
@@ -328,7 +352,13 @@ class OptilandEngine(OpticalEngine):
         self.material_provenance = {}
         self._surface_meta = {}
         self.ray_aiming_mode = "paraxial"
-        return {"status": "success", "engine": "optiland", "name": self.optic.name}
+        self._mce.sync_base_optic()
+        return {
+            "status": "success",
+            "engine": "optiland",
+            "name": self.optic.name,
+            "loaded_glass_catalogs": list(catalogs or ["SCHOTT", "CDGM"]),
+        }
 
     def load_file(self, filepath: str) -> Dict[str, Any]:
         path = os.path.abspath(filepath)
@@ -354,6 +384,7 @@ class OptilandEngine(OpticalEngine):
         self.current_filepath = path
         self.material_provenance = {}
         self._surface_meta = {}
+        self._mce.sync_base_optic()
         return {
             "status": "success",
             "engine": "optiland",
@@ -629,6 +660,7 @@ class OptilandEngine(OpticalEngine):
         self.material_provenance = provenance
         self._surface_meta = new_meta
         self.ray_aiming_mode = aim_mode
+        self._mce.sync_base_optic()
 
         sys_data = self.get_system_data()
         return {
@@ -698,8 +730,8 @@ class OptilandEngine(OpticalEngine):
                 semi_ap = getattr(surf, "semi_aperture", None)
                 semi_diameter = float(semi_ap) if semi_ap is not None else 0.0
                 stype_raw = str(getattr(surf, "surface_type", "standard") or "standard")
-                stype_disp = _OPTILAND_SURFACE_TO_ZEMAX.get(stype_raw, stype_raw)
                 s_meta = self._surface_meta.get(i, {})
+                stype_disp = s_meta.get("explicit_type") or _OPTILAND_SURFACE_TO_ZEMAX.get(stype_raw, stype_raw)
                 params_out: Dict[str, Any] = {}
                 geom_coeffs = getattr(geom, "coefficients", None)
                 if geom_coeffs is not None:
@@ -709,6 +741,10 @@ class OptilandEngine(OpticalEngine):
                         params_out["coefficients"] = [float(v) for v in be.to_numpy(geom_coeffs).reshape(-1)]
                     except Exception:
                         pass
+                if "cb_params" in s_meta:
+                    params_out.update(s_meta["cb_params"])
+                if "grating" in s_meta:
+                    params_out.update(s_meta["grating"])
 
                 surfaces_out.append(
                     {
@@ -720,6 +756,8 @@ class OptilandEngine(OpticalEngine):
                         "semi_diameter": semi_diameter,
                         "mechanical_semi_diameter": s_meta.get("mechanical_semi_diameter"),
                         "coating": s_meta.get("coating", ""),
+                        "radius_solve": s_meta.get("radius_solve", "Fixed"),
+                        "thickness_solve": s_meta.get("thickness_solve", "Fixed"),
                         "params": params_out,
                         "conic": conic,
                         "comment": str(getattr(surf, "comment", "") or ""),
@@ -805,8 +843,8 @@ class OptilandEngine(OpticalEngine):
             "units": "mm",
             "lens_units": "Millimeters",
             "system_mode": "Sequential",
-            "configuration": 1,
-            "configuration_count": 1,
+            "configuration": self._mce.current_config,
+            "configuration_count": self._mce.n_configs,
             "surfaces": data["surfaces"],
             "fields": data["fields"],
             "wavelengths": data["wavelengths"],
@@ -821,6 +859,10 @@ class OptilandEngine(OpticalEngine):
             fallback, _ = derived_display_layout(model, layout["issues"])
             if fallback is not None:
                 display = fallback
+            else:
+                yz_fallback = build_optiland_2d_display_layout(self, model, layout["issues"])
+                if yz_fallback is not None:
+                    display = yz_fallback
 
         safe_model = json_safe(model)
         revision = hashlib.sha256(
@@ -952,6 +994,50 @@ class OptilandEngine(OpticalEngine):
         *,
         fields: Optional[List[int]] = None,
         max_frequency: float = 100.0,
+        sample_size: Optional[str] = None,
+        max_wavefront_fields: Optional[int] = None,
+        wavefront_size: int = 64,
+        spot_rings: int = 6,
+        mtf_min_at_30lp_mm: Optional[float] = None,
+        distortion_max_pct: Optional[float] = None,
+        config: Optional[int] = None,
+        include_details: bool = True,
+        surface_index: int = 1,
+        delta_focus_mm: float = 0.1,
+        raw_settings: Optional[Dict[str, Any]] = None,
+        progress: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        if sample_size and isinstance(sample_size, str) and "x" in sample_size.lower():
+            try:
+                parsed_n = int(sample_size.lower().split("x", 1)[0])
+                wavefront_size = max(32, min(128, parsed_n))
+            except Exception:
+                pass
+
+        with self._mce.temporary_config(config):
+            return self._run_analysis_impl(
+                analyses=analyses,
+                fields=fields,
+                max_frequency=max_frequency,
+                max_wavefront_fields=max_wavefront_fields,
+                wavefront_size=wavefront_size,
+                spot_rings=spot_rings,
+                mtf_min_at_30lp_mm=mtf_min_at_30lp_mm,
+                distortion_max_pct=distortion_max_pct,
+                include_details=include_details,
+                surface_index=surface_index,
+                delta_focus_mm=delta_focus_mm,
+                raw_settings=raw_settings,
+                progress=progress,
+            )
+
+    def _run_analysis_impl(
+        self,
+        analyses: Optional[List[str]] = None,
+        *,
+        fields: Optional[List[int]] = None,
+        max_frequency: float = 100.0,
+        max_wavefront_fields: Optional[int] = None,
         wavefront_size: int = 64,
         spot_rings: int = 6,
         mtf_min_at_30lp_mm: Optional[float] = None,
@@ -962,7 +1048,7 @@ class OptilandEngine(OpticalEngine):
         raw_settings: Optional[Dict[str, Any]] = None,
         progress: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        from core.analysis_data import RMS_LIMIT, interpolate
+        from core.analysis_data import RMS_LIMIT, default_fields, interpolate
         import numpy as np
         import optiland.backend as be
 
@@ -971,7 +1057,12 @@ class OptilandEngine(OpticalEngine):
         selected = list(analyses or ["wavefront", "spot", "mtf"])
         sys_data = self.get_system_data()
         field_coords = self.optic.fields.get_field_coords()
-        field_indices = list(fields or list(range(1, len(field_coords) + 1)))
+        if fields is not None:
+            field_indices = list(fields)
+        elif max_wavefront_fields is not None:
+            field_indices = list(default_fields(sys_data, int(max_wavefront_fields)))
+        else:
+            field_indices = list(range(1, len(field_coords) + 1))
         effective_settings: Dict[str, Any] = {
             **(dict(raw_settings) if isinstance(raw_settings, dict) else {}),
             "analyses": list(selected),
@@ -1375,7 +1466,7 @@ class OptilandEngine(OpticalEngine):
             "verdicts": verdicts,
             "model_metadata": {
                 **sys_data,
-                "configuration": 1,
+                "configuration": self._mce.current_config,
                 "working_f_number": wfnum,
                 "airy_radius_um": airy_um,
             },
@@ -1391,55 +1482,134 @@ class OptilandEngine(OpticalEngine):
     def optimize(
         self,
         *,
-        variables: str = "curvatures",
-        criterion: str = "spot",
-        reference: str = "centroid",
-        rings: int = 3,
-        arms: int = 6,
-        maxiter: int = 40,
+        variables: Optional[str] = None,
+        criterion: Optional[str] = None,
+        reference: Optional[str] = None,
+        rings: Optional[int] = None,
+        arms: Optional[int] = None,
+        maxiter: Optional[int] = None,
         tol: float = 1e-4,
         target_efl: Optional[float] = None,
-        efl_weight: float = 10.0,
-        min_center_glass: float = 1.0,
-        max_center_glass: float = 25.0,
-        min_edge_glass: float = 1.0,
-        min_center_air: float = 0.5,
-        max_center_air: float = 12.0,
-        min_edge_air: float = 0.5,
+        efl_weight: Optional[float] = None,
+        min_center_glass: Optional[float] = None,
+        max_center_glass: Optional[float] = None,
+        min_edge_glass: Optional[float] = None,
+        min_center_air: Optional[float] = None,
+        max_center_air: Optional[float] = None,
+        min_edge_air: Optional[float] = None,
         extra_operands: Optional[List[Dict[str, Any]]] = None,
         constraint_mode: str = "constraint",
+        # Zemax MCP optimization_tools compatibility parameters
+        algorithm: str = "DLS",
+        cycles: Optional[str] = None,
+        cores: int = 8,
+        stagnation_threshold: float = 0.005,
+        max_rounds: int = 6,
+        round_timeout_seconds: float = 120.0,
+        # M4 AI-native extensions
+        auto_glass_substitution: bool = False,
+        glass_whitelist: Optional[List[str]] = None,
+        asphere_warm_start_steps: int = 0,
+        asphere_surfaces: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
         from optiland.optimization import OptimizationProblem, minimize
         from optiland.optimization.observers import CancelToken, HistoryObserver
 
+        wiz = self._mfe.wizard
+        eff_criterion = criterion if criterion is not None else str(wiz.get("criterion", "spot"))
+        eff_reference = reference if reference is not None else str(wiz.get("reference", "centroid"))
+        eff_rings = int(rings if rings is not None else wiz.get("rings", 3))
+        eff_arms = int(arms if arms is not None else wiz.get("arms", 6))
+        eff_target_efl = target_efl if target_efl is not None else wiz.get("target_efl")
+        eff_efl_weight = float(efl_weight if efl_weight is not None else wiz.get("efl_weight", 10.0))
+        eff_min_cg = float(min_center_glass if min_center_glass is not None else wiz.get("min_glass_center", 1.0))
+        eff_max_cg = float(max_center_glass if max_center_glass is not None else wiz.get("max_glass_center", 25.0))
+        eff_min_eg = float(min_edge_glass if min_edge_glass is not None else wiz.get("min_glass_edge", 1.0))
+        eff_min_ca = float(min_center_air if min_center_air is not None else wiz.get("min_air_center", 0.5))
+        eff_max_ca = float(max_center_air if max_center_air is not None else wiz.get("max_air_center", 12.0))
+        eff_min_ea = float(min_edge_air if min_edge_air is not None else wiz.get("min_air_edge", 0.5))
+
+        if maxiter is not None:
+            eff_maxiter = int(maxiter)
+        elif cycles is not None:
+            c_str = str(cycles).strip().lower()
+            if c_str in {"automatic", "auto"}:
+                eff_maxiter = max(10, min(60, int(max_rounds) * 8))
+            elif c_str.isdigit():
+                eff_maxiter = max(1, int(c_str))
+            else:
+                eff_maxiter = 25
+        else:
+            eff_maxiter = 40
+
+        warm_start_info: Optional[Dict[str, Any]] = None
+        if int(asphere_warm_start_steps) > 0:
+            warm_start_info = self.asphere_warm_start(
+                surface_indices=asphere_surfaces,
+                steps=int(asphere_warm_start_steps),
+                max_even_order=6,
+                polish_dls_iter=0,
+            )
+
         problem = OptimizationProblem()
-        crit_kind = "wavefront" if "wave" in criterion.lower() else "spot"
-        ref_kind = "chief" if "chief" in reference.lower() else "centroid"
+        crit_kind = "wavefront" if "wave" in eff_criterion.lower() else "spot"
+        ref_kind = "chief" if "chief" in eff_reference.lower() else "centroid"
         problem.add_default_merit(
             self.optic,
             kind=crit_kind,
-            rings=int(rings),
-            arms=int(arms),
+            rings=eff_rings,
+            arms=eff_arms,
             reference=ref_kind,
         )
         problem.add_physical_constraints(
             self.optic,
-            min_center_glass=min_center_glass,
-            max_center_glass=max_center_glass,
-            min_edge_glass=min_edge_glass,
-            min_center_air=min_center_air,
-            max_center_air=max_center_air,
-            min_edge_air=min_edge_air,
+            min_center_glass=eff_min_cg,
+            max_center_glass=eff_max_cg,
+            min_edge_glass=eff_min_eg,
+            min_center_air=eff_min_ca,
+            max_center_air=eff_max_ca,
+            min_edge_air=eff_min_ea,
             mode=constraint_mode,
         )
 
-        if target_efl is not None:
+        if eff_target_efl is not None:
             problem.add_operand(
                 operand_type="f2",
-                target=float(target_efl),
-                weight=float(efl_weight),
+                target=float(eff_target_efl),
+                weight=float(eff_efl_weight),
                 input_data={"optic": self.optic},
             )
+
+        # Incorporate stateful MFE operands (EFFL, TOTR, EFLA, TTHI, etc.) when present
+        for mfe_op in self._mfe.operands:
+            wt = float(mfe_op.get("weight", 0.0))
+            if wt <= 0:
+                continue
+            op_code = str(mfe_op.get("operand", "")).upper()
+            op_params = mfe_op.get("parameters", {})
+            if op_code == "EFFL" and eff_target_efl is None:
+                problem.add_operand(
+                    operand_type="f2",
+                    target=float(mfe_op["target"]),
+                    weight=wt,
+                    input_data={"optic": self.optic},
+                )
+            elif op_code == "EFLA":
+                s_a = max(1, int(op_params.get("param1", 1)))
+                s_b = max(s_a, int(op_params.get("param2", len(self.optic.surfaces) - 2)))
+                problem.add_operand(
+                    operand_type="f2_range",
+                    target=float(mfe_op["target"]),
+                    weight=wt,
+                    input_data={"optic": self.optic, "start_surf": s_a, "end_surf": s_b},
+                )
+            elif op_code == "TOTR":
+                problem.add_operand(
+                    operand_type="total_track",
+                    target=float(mfe_op["target"]),
+                    weight=wt,
+                    input_data={"optic": self.optic},
+                )
 
         for spec in extra_operands or []:
             code = str(spec.get("type", "")).strip()
@@ -1455,16 +1625,48 @@ class OptilandEngine(OpticalEngine):
             )
 
         num_surf = len(self.optic.surfaces)
-        var_mode = variables.lower()
-        for i in range(1, num_surf - 1):
-            surf = self.optic.surfaces[i]
-            if var_mode in {"curvatures", "all", "radii"} and math.isfinite(_coerce_float(surf.geometry.radius)):
-                problem.add_variable(self.optic, "radius", surface_number=i)
-            if var_mode in {"thicknesses", "all"} and i < num_surf - 1:
-                is_air = abs(_scalar(surf.material_post.n(self.optic.primary_wavelength)) - 1.0) < 1e-2
-                lo = min_center_air if is_air else min_center_glass
-                hi = max_center_air if is_air else max_center_glass
-                problem.add_variable(self.optic, "thickness", surface_number=i, min_val=lo, max_val=hi)
+        # Honor explicit Variable solves from set_solve when variables is not explicitly passed
+        added_vars = set()
+        if variables is None:
+            for idx_s, meta in self._surface_meta.items():
+                if not (1 <= idx_s < num_surf - 1):
+                    continue
+                solves = meta.get("solves", {})
+                surf_s = self.optic.surfaces[idx_s]
+                if solves.get("radius", {}).get("type") == "Variable" and math.isfinite(_coerce_float(surf_s.geometry.radius)):
+                    problem.add_variable(self.optic, "radius", surface_number=idx_s)
+                    added_vars.add((idx_s, "radius"))
+                if solves.get("thickness", {}).get("type") == "Variable":
+                    is_air = abs(_scalar(surf_s.material_post.n(self.optic.primary_wavelength)) - 1.0) < 1e-2
+                    lo = eff_min_ca if is_air else eff_min_cg
+                    hi = eff_max_ca if is_air else eff_max_cg
+                    problem.add_variable(self.optic, "thickness", surface_number=idx_s, min_val=lo, max_val=hi)
+                    added_vars.add((idx_s, "thickness"))
+                if solves.get("conic", {}).get("type") == "Variable":
+                    problem.add_variable(self.optic, "conic", surface_number=idx_s, min_val=-5.0, max_val=5.0)
+                    added_vars.add((idx_s, "conic"))
+                for p_slot in (1, 2, 3):
+                    if solves.get(f"par{p_slot}", {}).get("type") == "Variable" and hasattr(surf_s.geometry, "coefficients"):
+                        coeffs = list(getattr(surf_s.geometry, "coefficients", []) or [])
+                        while len(coeffs) < p_slot:
+                            coeffs.append(0.0)
+                        surf_s.geometry.coefficients = coeffs
+                        problem.add_variable(self.optic, "asphere_coeff", surface_number=idx_s, coeff_number=p_slot - 1)
+                        added_vars.add((idx_s, f"par{p_slot}"))
+
+        if not problem.variables:
+            var_mode = (variables or "curvatures").lower()
+            for i in range(1, num_surf - 1):
+                surf = self.optic.surfaces[i]
+                if var_mode in {"curvatures", "all", "radii"} and math.isfinite(_coerce_float(surf.geometry.radius)):
+                    if (i, "radius") not in added_vars:
+                        problem.add_variable(self.optic, "radius", surface_number=i)
+                if var_mode in {"thicknesses", "all"} and i < num_surf - 1:
+                    if (i, "thickness") not in added_vars:
+                        is_air = abs(_scalar(surf.material_post.n(self.optic.primary_wavelength)) - 1.0) < 1e-2
+                        lo = eff_min_ca if is_air else eff_min_cg
+                        hi = eff_max_ca if is_air else eff_max_cg
+                        problem.add_variable(self.optic, "thickness", surface_number=i, min_val=lo, max_val=hi)
 
         if not problem.variables:
             raise EngineError("No optimization variables matched the requested mode.", "NO_VARIABLES")
@@ -1472,34 +1674,57 @@ class OptilandEngine(OpticalEngine):
         initial_merit = float(problem.sum_squared())
         history = HistoryObserver()
         cancel_token = CancelToken()
+        opt_method = "trf" if "od" in str(algorithm).lower() or "orthogonal" in str(algorithm).lower() else "dls"
         res = minimize(
             problem,
-            method="dls",
-            maxiter=int(maxiter),
+            method=opt_method,
+            maxiter=eff_maxiter,
             tol=float(tol),
             observers=[history],
             cancel_token=cancel_token,
         )
+        final_merit = float(getattr(res, "fun", problem.sum_squared()))
+
+        glass_sub_info: Optional[Dict[str, Any]] = None
+        if auto_glass_substitution:
+            glass_sub_info = self.substitute_preferred_glasses(
+                whitelist=glass_whitelist,
+                maxiter=max(8, eff_maxiter // 2),
+                forbid_soft_outer_glass=True,
+            )
+            if glass_sub_info.get("status") == "success":
+                final_merit = min(final_merit, float(glass_sub_info.get("final_merit", final_merit)))
+
         try:
             self.optic.updater.update_paraxial()
         except Exception:
             pass
 
-        return json_safe(
-            {
-                "status": "success",
-                "engine": "optiland",
-                "method": getattr(res, "method", "dls"),
-                "success": bool(getattr(res, "success", True)),
-                "message": str(getattr(res, "message", "")),
-                "initial_merit": initial_merit,
-                "final_merit": float(getattr(res, "fun", problem.sum_squared())),
-                "iterations": int(getattr(res, "nit", len(history.records) - 1)),
-                "nfev": int(getattr(res, "nfev", 0)),
-                "history": history.records,
-                "paraxial": self.get_system_data().get("paraxial", {}),
-            }
-        )
+        imp_pct = max(0.0, (initial_merit - final_merit) / initial_merit * 100.0) if initial_merit > 0 else 0.0
+        out_payload: Dict[str, Any] = {
+            "status": "success",
+            "engine": "optiland",
+            "method": getattr(res, "method", opt_method),
+            "algorithm": algorithm,
+            "success": bool(getattr(res, "success", True)),
+            "message": str(getattr(res, "message", "")),
+            "variables_count": len(problem.variables),
+            "targets_count": len(problem.operands),
+            "initial_merit": initial_merit,
+            "final_merit": final_merit,
+            "initial_merit_function": round(initial_merit, 6),
+            "final_merit_function": round(final_merit, 6),
+            "improvement_percentage": round(imp_pct, 2),
+            "iterations": int(getattr(res, "nit", max(0, len(history.records) - 1))),
+            "nfev": int(getattr(res, "nfev", 0)),
+            "history": history.records,
+            "paraxial": self.get_system_data().get("paraxial", {}),
+        }
+        if warm_start_info is not None:
+            out_payload["asphere_warm_start"] = warm_start_info
+        if glass_sub_info is not None:
+            out_payload["glass_substitution"] = glass_sub_info
+        return json_safe(out_payload)
 
     # ------------------------------------------------------------------
     # Tolerancing (Sensitivity + Inverse Sensitivity + Skewed Monte Carlo)
@@ -1507,10 +1732,11 @@ class OptilandEngine(OpticalEngine):
 
     def run_tolerance(
         self,
-        *,
         criterion: str = "rms_spot_size",
-        tolerance_table: Optional[Dict[str, Any]] = None,
         num_trials: int = 20,
+        compensators: Optional[List[int]] = None,
+        *,
+        tolerance_table: Optional[Dict[str, Any]] = None,
         seed: Optional[int] = 42,
         skewed_thickness: bool = True,
         run_inverse: bool = True,
@@ -1627,7 +1853,14 @@ class OptilandEngine(OpticalEngine):
             pass
         return {"status": "success", "engine": "optiland", "general": self.get_system_data()["general"]}
 
-    def set_fields(self, fields: List[Dict[str, Any]], field_type: str = "Angle") -> Dict[str, Any]:
+    def set_fields(
+        self,
+        fields: Optional[List[Dict[str, Any]]] = None,
+        field_type: str = "Angle",
+    ) -> Dict[str, Any]:
+        # Support both set_fields(fields, field_type) and MCP zemax_set_fields(field_type, fields)
+        if isinstance(fields, str) and isinstance(field_type, list):
+            field_type, fields = fields, field_type
         ft_key = (field_type or "Angle").lower().replace("_", "").strip()
         if ft_key not in _FIELD_MAP:
             return {"status": "error", "code": "BAD_FIELD_TYPE", "message": f"Unsupported field_type '{field_type}'."}
@@ -1645,10 +1878,12 @@ class OptilandEngine(OpticalEngine):
         self,
         wavelengths: List[Dict[str, Any]],
         primary_wavelength_index: int = 1,
+        primary_index: Optional[int] = None,
     ) -> Dict[str, Any]:
+        eff_primary = int(primary_index) if primary_index is not None else int(primary_wavelength_index)
         self.optic.wavelengths.wavelengths.clear()
         for idx, w in enumerate(wavelengths or [{"wavelength_um": 0.55, "weight": 1.0}], start=1):
-            is_prim = bool(w.get("is_primary", idx == int(primary_wavelength_index)))
+            is_prim = bool(w.get("is_primary", idx == eff_primary))
             self.optic.wavelengths.add(
                 value=float(w.get("wavelength_um", 0.55)),
                 is_primary=is_prim,
@@ -1656,7 +1891,8 @@ class OptilandEngine(OpticalEngine):
             )
         return {"status": "success", "engine": "optiland", "wavelengths": self.get_system_data()["wavelengths"]}
 
-    def set_ray_aiming(self, mode: str = "Paraxial") -> Dict[str, Any]:
+    def set_ray_aiming(self, mode: Optional[str] = None, method: Optional[str] = None) -> Dict[str, Any]:
+        eff_mode = method if method is not None else (mode or "Paraxial")
         aim_map = {
             "off": "paraxial",
             "paraxial": "paraxial",
@@ -1664,7 +1900,7 @@ class OptilandEngine(OpticalEngine):
             "iterative": "iterative",
             "robust": "robust",
         }
-        aim_mode = aim_map.get(str(mode).lower(), "paraxial")
+        aim_mode = aim_map.get(str(eff_mode).lower(), "paraxial")
         self.optic.ray_tracer.set_aiming(mode=aim_mode)
         self.ray_aiming_mode = aim_mode
         return {"status": "success", "engine": "optiland", "ray_aiming": aim_mode.capitalize()}
@@ -1719,8 +1955,9 @@ class OptilandEngine(OpticalEngine):
 
     def insert_surface(
         self,
-        index: int,
+        index: Optional[int] = None,
         *,
+        surface_index: Optional[int] = None,
         radius: float = float("inf"),
         thickness: float = 0.0,
         material: str = "AIR",
@@ -1730,7 +1967,10 @@ class OptilandEngine(OpticalEngine):
         surface_type: str = "Standard",
         is_stop: bool = False,
     ) -> Dict[str, Any]:
-        idx = int(index)
+        raw_idx = surface_index if surface_index is not None else index
+        if raw_idx is None:
+            return {"status": "error", "code": "BAD_SURFACE_INDEX", "message": "surface_index is required."}
+        idx = int(raw_idx)
         opt_type = _norm_surface_type(surface_type)
         mat_spec, prov = self._resolve_material(material)
         r_val = _coerce_float(radius, float("inf"))
@@ -1764,8 +2004,11 @@ class OptilandEngine(OpticalEngine):
             pass
         return {"status": "success", "engine": "optiland", "surface_count": len(self.optic.surfaces), "surfaces": self.get_system_data()["surfaces"]}
 
-    def delete_surface(self, index: int) -> Dict[str, Any]:
-        idx = int(index)
+    def delete_surface(self, index: Optional[int] = None, *, surface_index: Optional[int] = None) -> Dict[str, Any]:
+        raw_idx = surface_index if surface_index is not None else index
+        if raw_idx is None:
+            return {"status": "error", "code": "BAD_SURFACE_INDEX", "message": "surface_index is required."}
+        idx = int(raw_idx)
         if not 0 < idx < len(self.optic.surfaces) - 1:
             return {"status": "error", "code": "BAD_SURFACE_INDEX", "message": f"Cannot delete boundary surface {idx}."}
         self.optic.surfaces.remove(idx)
@@ -1791,9 +2034,11 @@ class OptilandEngine(OpticalEngine):
 
     def add_fold_mirror(
         self,
-        insert_at: int,
+        insert_at: Optional[int] = None,
         *,
+        surface_index: Optional[int] = None,
         fold_angle_deg: float = 90.0,
+        reflect_angle_deg: Optional[float] = None,
         axis: str = "x",
         semi_diameter: float = 12.7,
         thickness_before: Optional[float] = None,
@@ -1803,7 +2048,11 @@ class OptilandEngine(OpticalEngine):
         """Insert a 3D plane fold mirror with automatic downstream coordinate rotation."""
         from optiland.optic import Optic
 
-        idx = int(insert_at)
+        raw_idx = surface_index if surface_index is not None else insert_at
+        if raw_idx is None:
+            return {"status": "error", "code": "BAD_SURFACE_INDEX", "message": "surface_index / insert_at is required."}
+        idx = int(raw_idx)
+        eff_fold_deg = float(reflect_angle_deg) if reflect_angle_deg is not None else float(fold_angle_deg)
         num_surf = len(self.optic.surfaces)
         if not 1 <= idx <= num_surf - 1:
             return {"status": "error", "code": "BAD_SURFACE_INDEX", "message": f"insert_at={idx} must be between 1 and {num_surf - 1}."}
@@ -1816,21 +2065,41 @@ class OptilandEngine(OpticalEngine):
         stop_indices = [s["index"] for s in orig_surfs if s.get("is_stop")]
         stop_idx = stop_indices[0] if stop_indices else 1
 
-        gap_total = float(orig_surfs[idx - 1]["thickness"])
-        if thickness_before is not None and thickness_after is not None:
-            d_before = float(thickness_before)
-            d_after = float(thickness_after)
-        elif thickness_before is not None:
-            d_before = float(thickness_before)
-            d_after = gap_total - d_before
-        elif thickness_after is not None:
-            d_after = float(thickness_after)
-            d_before = gap_total - d_after
+        # If surface_index points to an existing dummy flat air surface, replace it cleanly;
+        # otherwise insert into the gap before idx.
+        replace_dummy = (
+            surface_index is not None
+            and insert_at is None
+            and 0 < idx < num_surf - 1
+            and not bool(orig_surfs[idx].get("is_stop"))
+            and not str(orig_surfs[idx].get("material") or "").strip()
+            and not math.isfinite(_coerce_float(orig_surfs[idx].get("radius"), float("inf")))
+        )
+        if replace_dummy:
+            d_before = float(orig_surfs[idx - 1]["thickness"]) if thickness_before is None else float(thickness_before)
+            d_after = float(orig_surfs[idx]["thickness"]) if thickness_after is None else float(thickness_after)
+            if orig_surfs[idx].get("semi_diameter", 0.0) > 0 and semi_diameter == 12.7:
+                semi_diameter = float(orig_surfs[idx]["semi_diameter"])
+            downstream_start = idx + 1
+            out_offset = 0
         else:
-            d_before = 0.5 * gap_total
-            d_after = gap_total - d_before
+            gap_total = float(orig_surfs[idx - 1]["thickness"])
+            if thickness_before is not None and thickness_after is not None:
+                d_before = float(thickness_before)
+                d_after = float(thickness_after)
+            elif thickness_before is not None:
+                d_before = float(thickness_before)
+                d_after = gap_total - d_before
+            elif thickness_after is not None:
+                d_after = float(thickness_after)
+                d_before = gap_total - d_after
+            else:
+                d_before = 0.5 * gap_total
+                d_after = gap_total - d_before
+            downstream_start = idx
+            out_offset = 1
 
-        beta = math.radians(float(fold_angle_deg))
+        beta = math.radians(eff_fold_deg)
         alpha = 0.5 * beta
         if axis_clean == "x":
             d_out = (0.0, math.sin(beta), math.cos(beta))
@@ -1889,9 +2158,9 @@ class OptilandEngine(OpticalEngine):
 
         # Downstream surfaces advance along d_out with local frame rotated by down_rot
         dist_along_leg = d_after
-        for j in range(idx, num_surf):
+        for j in range(downstream_start, num_surf):
             s = orig_surfs[j]
-            out_j = j + 1
+            out_j = j + out_offset
             mat_spec, prov = self._resolve_material(s["material"])
             new_prov[out_j] = prov
             gx = mirror_pos[0] + dist_along_leg * d_out[0]
@@ -1940,19 +2209,22 @@ class OptilandEngine(OpticalEngine):
             if orig_surfs[i].get("semi_diameter", 0.0) > 0:
                 new_optic.surfaces[i].semi_aperture = float(orig_surfs[i]["semi_diameter"])
         new_optic.surfaces[idx].semi_aperture = float(semi_diameter)
-        for j in range(idx, num_surf - 1):
+        for j in range(downstream_start, num_surf - 1):
             if orig_surfs[j].get("semi_diameter", 0.0) > 0:
-                new_optic.surfaces[j + 1].semi_aperture = float(orig_surfs[j]["semi_diameter"])
+                new_optic.surfaces[j + out_offset].semi_aperture = float(orig_surfs[j]["semi_diameter"])
 
         self.optic = new_optic
         self.material_provenance = new_prov
         self.ray_aiming_mode = aim_mode
+        self._mce.sync_base_optic()
         return {
             "status": "success",
             "engine": "optiland",
             "mirror_surface": idx,
-            "fold_angle_deg": float(fold_angle_deg),
+            "fold_angle_deg": eff_fold_deg,
+            "reflect_angle_deg": eff_fold_deg,
             "axis": axis_clean,
+            "n_surfaces": len(new_optic.surfaces),
             "ray_aiming": aim_mode.capitalize(),
             "paraxial": self.get_system_data()["paraxial"],
         }
@@ -2010,26 +2282,39 @@ class OptilandEngine(OpticalEngine):
 
     def run_hammer(
         self,
+        timeout_seconds: Optional[int] = None,
         *,
-        max_iter: int = 12,
-        variables: str = "curvatures",
-        criterion: str = "spot",
+        max_iter: Optional[int] = None,
+        variables: Optional[str] = None,
+        criterion: Optional[str] = None,
         target_efl: Optional[float] = None,
-        efl_weight: float = 10.0,
+        efl_weight: Optional[float] = None,
         method: str = "dual_annealing",
         polish_iter: int = 20,
     ) -> Dict[str, Any]:
         from optiland.optimization import OptimizationProblem
         from optiland.optimization.optimizer.scipy import DifferentialEvolution, DualAnnealing
 
+        wiz = self._mfe.wizard
+        eff_criterion = criterion if criterion is not None else str(wiz.get("criterion", "spot"))
+        eff_target_efl = target_efl if target_efl is not None else wiz.get("target_efl")
+        eff_efl_weight = float(efl_weight if efl_weight is not None else wiz.get("efl_weight", 10.0))
+        eff_vars = (variables or "curvatures").lower()
+        if max_iter is not None:
+            eff_max_iter = int(max_iter)
+        elif timeout_seconds is not None:
+            eff_max_iter = max(3, min(20, int(timeout_seconds) * 2))
+        else:
+            eff_max_iter = 12
+
         problem = OptimizationProblem()
-        crit_kind = "wavefront" if "wave" in criterion.lower() else "spot"
+        crit_kind = "wavefront" if "wave" in eff_criterion.lower() else "spot"
         problem.add_default_merit(self.optic, kind=crit_kind, rings=3, arms=6, reference="centroid")
-        if target_efl is not None:
+        if eff_target_efl is not None:
             problem.add_operand(
                 operand_type="f2",
-                target=float(target_efl),
-                weight=float(efl_weight),
+                target=float(eff_target_efl),
+                weight=float(eff_efl_weight),
                 input_data={"optic": self.optic},
             )
 
@@ -2038,11 +2323,11 @@ class OptilandEngine(OpticalEngine):
         for idx in range(1, num_surf - 1):
             surf = self.optic.surfaces[idx]
             r_val = _coerce_float(getattr(surf.geometry, "radius", float("inf")), float("inf"))
-            if variables in {"curvatures", "all"} and math.isfinite(r_val) and abs(r_val) > 1e-6:
+            if eff_vars in {"curvatures", "all"} and math.isfinite(r_val) and abs(r_val) > 1e-6:
                 lo, hi = (0.6 * r_val, 1.6 * r_val) if r_val > 0 else (1.6 * r_val, 0.6 * r_val)
                 problem.add_variable(self.optic, "radius", surface_number=idx, min_val=lo, max_val=hi)
                 var_count += 1
-            if variables in {"thicknesses", "all"}:
+            if eff_vars in {"thicknesses", "all"}:
                 t_val = _scalar(self.optic.surfaces.get_thickness(idx))
                 if math.isfinite(t_val):
                     lo_t = max(1.0, 0.5 * t_val)
@@ -2055,26 +2340,29 @@ class OptilandEngine(OpticalEngine):
 
         initial_merit = float(problem.sum_squared())
         cls = DifferentialEvolution if method.lower() == "differential_evolution" else DualAnnealing
-        cls(problem).optimize(maxiter=int(max_iter), disp=False)
+        cls(problem).optimize(maxiter=eff_max_iter, disp=False)
         global_merit = float(problem.sum_squared())
 
         polish_res = self.optimize(
-            variables=variables,
-            criterion=criterion,
+            variables=eff_vars,
+            criterion=eff_criterion,
             rings=3,
             arms=6,
             maxiter=int(polish_iter),
-            target_efl=target_efl,
-            efl_weight=efl_weight,
+            target_efl=eff_target_efl,
+            efl_weight=eff_efl_weight,
         )
         return json_safe(
             {
                 "status": "success",
                 "engine": "optiland",
                 "method": method,
+                "timeout_seconds": int(timeout_seconds) if timeout_seconds is not None else None,
+                "stopped_at_budget": timeout_seconds is not None,
                 "initial_merit": round(initial_merit, 8),
                 "global_merit": round(global_merit, 8),
                 "final_merit": polish_res["final_merit"],
+                "final_merit_function": round(float(polish_res["final_merit"]), 6),
                 "paraxial": polish_res["paraxial"],
             }
         )
@@ -2175,7 +2463,13 @@ class OptilandEngine(OpticalEngine):
             }
         )
 
-    def get_envelope(self) -> Dict[str, Any]:
+    def get_envelope(
+        self,
+        first_surface: Optional[int] = None,
+        last_surface: Optional[int] = None,
+        frame_surface: Optional[int] = None,
+        rim_points: int = 36,
+    ) -> Dict[str, Any]:
         """Compute global 3D mechanical bounding box and vertex positions across surfaces."""
         try:
             if any(s.semi_aperture is None for s in self.optic.surfaces.surfaces[1:-1]):
@@ -2183,10 +2477,16 @@ class OptilandEngine(OpticalEngine):
         except Exception:
             pass
 
+        n_surf = len(self.optic.surfaces)
+        lo_idx = 1 if first_surface is None else int(first_surface)
+        hi_idx = (n_surf - 1) if last_surface is None else int(last_surface)
+        if not 0 <= lo_idx <= hi_idx < n_surf:
+            return {"status": "error", "message": f"Surface range must satisfy 0 <= first <= last < {n_surf}."}
+
         per_surface: List[Dict[str, Any]] = []
         xs, ys, zs = [], [], []
         max_dia = 0.0
-        for i in range(1, len(self.optic.surfaces)):
+        for i in range(max(1, lo_idx), hi_idx + 1):
             surf = self.optic.surfaces[i]
             pos = surf.geometry.cs.position_in_gcs
             px, py, pz = _scalar(pos[0]), _scalar(pos[1]), _scalar(pos[2])
@@ -2218,9 +2518,20 @@ class OptilandEngine(OpticalEngine):
             }
         )
 
-    def load_template(self, template_name: str) -> Dict[str, Any]:
+    def load_template(
+        self,
+        template_name: Optional[str] = None,
+        *,
+        template_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Load a canonical benchmark template cleanly using AGF glasses where applicable."""
-        key = (template_name or "").strip().lower().replace("-", "_")
+        raw_name = template_id if template_id is not None else template_name
+        key = (raw_name or "").strip().lower().replace("-", "_")
+        alias_map = {
+            "singlet_bk7": "singlet",
+            "achromat_doublet": "doublet",
+        }
+        key = alias_map.get(key, key)
         if key == "singlet":
             res = self.apply_prescription(
                 surfaces=[
@@ -2290,7 +2601,9 @@ class OptilandEngine(OpticalEngine):
 
             self.optic = DoubleGauss()
             self.material_provenance = {}
+            self._surface_meta = {}
             self.ray_aiming_mode = "paraxial"
+            self._mce.sync_base_optic()
             return {"status": "success", "engine": "optiland", "template": "double_gauss", "paraxial": self.get_system_data()["paraxial"]}
         if key == "aspheric_singlet":
             return self.apply_prescription(
@@ -2342,7 +2655,7 @@ class OptilandEngine(OpticalEngine):
                 allow_warnings=True,
                 name="TemplateGratingSpectrometer",
             )
-        return {"status": "error", "code": "UNKNOWN_TEMPLATE", "message": f"Unknown template '{template_name}'."}
+        return {"status": "error", "code": "UNKNOWN_TEMPLATE", "message": f"Unknown template '{raw_name}'."}
 
     def _single_analysis(self, kind: str, **kwargs) -> Dict[str, Any]:
         res = self.run_analysis(analyses=[kind], **kwargs)
@@ -2355,25 +2668,107 @@ class OptilandEngine(OpticalEngine):
             "model_metadata": res["model_metadata"],
         }
 
-    def run_spot_diagram(self, spot_rings: int = 6, fields: Optional[List[int]] = None) -> Dict[str, Any]:
-        return self._single_analysis("spot", spot_rings=spot_rings, fields=fields)
+    def run_spot_diagram(
+        self,
+        spot_rings: int = 6,
+        fields: Optional[List[int]] = None,
+        *,
+        field_index: Optional[int] = None,
+        include_wavelength_detail: bool = False,
+        config: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        eff_fields = [int(field_index)] if field_index is not None else fields
+        res = self._single_analysis("spot", spot_rings=spot_rings, fields=eff_fields, config=config)
+        res["wavelength_detail_included"] = bool(include_wavelength_detail)
+        res["diagnostic_only"] = True
+        return res
 
-    def run_fft_mtf(self, max_frequency: float = 100.0, fields: Optional[List[int]] = None, mtf_min_at_30lp_mm: Optional[float] = None) -> Dict[str, Any]:
-        return self._single_analysis("mtf", max_frequency=max_frequency, fields=fields, mtf_min_at_30lp_mm=mtf_min_at_30lp_mm)
+    def run_fft_mtf(
+        self,
+        max_frequency: float = 100.0,
+        fields: Optional[List[int]] = None,
+        mtf_min_at_30lp_mm: Optional[float] = None,
+        *,
+        sample_size: str = "256x256",
+        config: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._single_analysis(
+            "mtf",
+            max_frequency=max_frequency,
+            fields=fields,
+            mtf_min_at_30lp_mm=mtf_min_at_30lp_mm,
+            sample_size=sample_size,
+            config=config,
+        )
 
-    def run_ray_fan(self, fields: Optional[List[int]] = None) -> Dict[str, Any]:
-        return self._single_analysis("ray_fan", fields=fields)
+    def run_ray_fan(
+        self,
+        fields: Optional[List[int]] = None,
+        *,
+        field_index: Optional[int] = None,
+        config: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        eff_fields = [int(field_index)] if field_index is not None else fields
+        return self._single_analysis("ray_fan", fields=eff_fields, config=config)
 
-    def run_wavefront_map(self, wavefront_size: int = 128, fields: Optional[List[int]] = None) -> Dict[str, Any]:
-        return self._single_analysis("wavefront", wavefront_size=wavefront_size, fields=fields)
+    def run_wavefront_map(
+        self,
+        wavefront_size: int = 128,
+        fields: Optional[List[int]] = None,
+        *,
+        field_index: Optional[int] = None,
+        config: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        eff_fields = [int(field_index)] if field_index is not None else fields
+        return self._single_analysis("wavefront", wavefront_size=wavefront_size, fields=eff_fields, config=config)
 
-    def run_field_curvature_distortion(self, distortion_max_pct: Optional[float] = None) -> Dict[str, Any]:
-        return self._single_analysis("field_curvature", distortion_max_pct=distortion_max_pct)
+    def run_field_curvature_distortion(
+        self,
+        distortion_max_pct: Optional[float] = None,
+        *,
+        config: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self._single_analysis("field_curvature", distortion_max_pct=distortion_max_pct, config=config)
 
-    def run_huygens_psf(self, fields: Optional[List[int]] = None) -> Dict[str, Any]:
-        return self._single_analysis("huygens_psf", fields=fields)
+    def run_huygens_psf(
+        self,
+        field: Optional[int] = None,
+        wavelength: int = 1,
+        config: Optional[int] = None,
+        *,
+        fields: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        eff_fields = fields if fields is not None else ([int(field)] if field is not None else [1])
+        with self._mce.temporary_config(config) as optic:
+            res = self._single_analysis("huygens_psf", fields=eff_fields)
+            wls = optic.wavelengths.wavelengths
+            w_idx = max(1, min(int(wavelength), len(wls)))
+            wl_um = float(wls[w_idx - 1].value)
+            na_val = 0.0
+            try:
+                fno = _scalar(optic.paraxial.FNO())
+                if math.isfinite(fno) and fno > 0:
+                    na_val = 1.0 / (2.0 * fno)
+            except Exception:
+                pass
+            airy_fwhm_um = (0.51 * wl_um / na_val) if na_val > 0 else 0.0
+            first_f = (res.get("fields") or [{}])[0]
+            res["fwhm_um"] = first_f.get("fwhm_um", 0.0)
+            res["strehl"] = first_f.get("strehl", 0.0)
+            res["airy_fwhm_um"] = round(airy_fwhm_um, 4)
+            res["field"] = int(eff_fields[0])
+            res["wavelength_nm"] = round(wl_um * 1000.0, 1)
+            res["na"] = round(na_val, 5)
+            if config is not None:
+                res["config"] = int(config)
+            return res
 
-    def export_spot_diagram_plot(self, rings: int = 6, filename: str = "spot_diagram.png") -> Dict[str, Any]:
+    def export_spot_diagram_plot(
+        self,
+        rings: int = 6,
+        filename: str = "spot_diagram.png",
+        config: Optional[int] = None,
+    ) -> Dict[str, Any]:
         import matplotlib
 
         matplotlib.use("Agg")
@@ -2381,17 +2776,18 @@ class OptilandEngine(OpticalEngine):
         from optiland.analysis import SpotDiagram
         from tools.project_manager import resolve_project_file_path
 
-        coords = self.optic.fields.get_field_coords()
-        spot = SpotDiagram(self.optic, fields=coords, wavelengths="all", num_rings=int(rings))
-        fig, _axes = spot.view(figsize=(4 * min(len(coords), 3), 4))
-        try:
-            path = resolve_project_file_path(filename, "spot_diagram.png", subfolder="reports")
-            fig.savefig(path, dpi=160)
-        finally:
-            plt.close(fig)
-        info = self.run_spot_diagram(spot_rings=rings)
-        info["image_file"] = path
-        return info
+        with self._mce.temporary_config(config):
+            coords = self.optic.fields.get_field_coords()
+            spot = SpotDiagram(self.optic, fields=coords, wavelengths="all", num_rings=int(rings))
+            fig, _axes = spot.view(figsize=(4 * min(len(coords), 3), 4))
+            try:
+                path = resolve_project_file_path(filename, "spot_diagram.png", subfolder="reports")
+                fig.savefig(path, dpi=160)
+            finally:
+                plt.close(fig)
+            info = self.run_spot_diagram(spot_rings=rings)
+            info["image_file"] = path
+            return info
 
     # ------------------------------------------------------------------
     # M3 Optomechanical Drawings, Tolerancing Bridge & Open STEP AP214
@@ -2611,6 +3007,274 @@ class OptilandEngine(OpticalEngine):
         )
 
     # ------------------------------------------------------------------
+    # M4 Full Tool Parity & AI-Native Capabilities (MCE, Solves, MFE,
+    # Confocal/Biomedical, Thin-Film TMM + Ghost, GlassExpert, Asphere)
+    # ------------------------------------------------------------------
+
+    def set_solve(
+        self,
+        surface_index: int,
+        cell: str,
+        solve_type: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return _m4_set_solve(self, surface_index=surface_index, cell=cell, solve_type=solve_type, params=params)
+
+    def set_surface_type(self, surface_index: int, surface_type: str) -> Dict[str, Any]:
+        return _m4_set_surface_type(self, surface_index=surface_index, surface_type=surface_type)
+
+    def set_surface_params(self, surface_index: int, params: Dict[str, Any]) -> Dict[str, Any]:
+        return _m4_set_surface_params(self, surface_index=surface_index, params=params)
+
+    def add_scan_mirror(
+        self,
+        surface_index: int,
+        scan_angles_deg: List[Any],
+        reflect_angle_deg: float = 90.0,
+        axis: str = "x",
+    ) -> Dict[str, Any]:
+        return _m4_add_scan_mirror(
+            self,
+            surface_index=surface_index,
+            scan_angles_deg=scan_angles_deg,
+            reflect_angle_deg=reflect_angle_deg,
+            axis=axis,
+        )
+
+    def mce_setup(self, n_configs: int, reset: bool = False) -> Dict[str, Any]:
+        return self._mce.setup(n_configs=n_configs, reset=reset)
+
+    def mce_set_operand(
+        self,
+        operand_type: str,
+        values: List[Any],
+        param1: int = 0,
+        param2: int = 0,
+        param3: int = 0,
+        row: Optional[int] = None,
+        variable: bool = False,
+    ) -> Dict[str, Any]:
+        return self._mce.set_operand(
+            operand_type=operand_type,
+            values=values,
+            param1=param1,
+            param2=param2,
+            param3=param3,
+            row=row,
+            variable=variable,
+        )
+
+    def mce_get(self) -> Dict[str, Any]:
+        return self._mce.get()
+
+    def setup_tissue_stack(
+        self,
+        gap_surface: int,
+        tissue_layers: List[Dict[str, Any]],
+        depths_um: List[float],
+        cover_layers: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        return _m4_setup_tissue_stack(
+            self,
+            gap_surface=gap_surface,
+            tissue_layers=tissue_layers,
+            depths_um=depths_um,
+            cover_layers=cover_layers,
+        )
+
+    def confocal_response(
+        self,
+        defocus_range_um: float,
+        num_steps: int = 21,
+        field: int = 1,
+        wavelength: int = 1,
+        config: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return _m4_confocal_response(
+            self,
+            defocus_range_um=defocus_range_um,
+            num_steps=num_steps,
+            field=field,
+            wavelength=wavelength,
+            config=config,
+        )
+
+    def fiber_coupling(
+        self,
+        fiber_diameter_um: float,
+        fiber_na: float,
+        field: int = 1,
+        wavelength: int = 1,
+        config: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return _m4_fiber_coupling(
+            self,
+            fiber_diameter_um=fiber_diameter_um,
+            fiber_na=fiber_na,
+            field=field,
+            wavelength=wavelength,
+            config=config,
+        )
+
+    def scan_pupil_check(
+        self,
+        scan_surface: int,
+        pupil_surface: int,
+        field: int = 1,
+        wavelength: int = 1,
+        config: Optional[int] = None,
+        telecentric_tolerance_deg: float = 0.5,
+    ) -> Dict[str, Any]:
+        return _m4_scan_pupil_check(
+            self,
+            scan_surface=scan_surface,
+            pupil_surface=pupil_surface,
+            field=field,
+            wavelength=wavelength,
+            config=config,
+            telecentric_tolerance_deg=telecentric_tolerance_deg,
+        )
+
+    def audit_retroreflection(
+        self,
+        detector_surface: int,
+        source_surface: Optional[int] = None,
+        threshold_percent: float = 0.1,
+        coating_reflectance: float = 0.005,
+        coating_stacks: Optional[Dict[int, List[Dict[str, float]]]] = None,
+        include_ghost_analysis: bool = True,
+    ) -> Dict[str, Any]:
+        return _m4_audit_retroreflection(
+            self,
+            detector_surface=detector_surface,
+            source_surface=source_surface,
+            threshold_percent=threshold_percent,
+            coating_reflectance=coating_reflectance,
+            coating_stacks=coating_stacks,
+            include_ghost_analysis=include_ghost_analysis,
+        )
+
+    def generate_folded_drawing(
+        self,
+        output_path: str,
+        unfold: bool = True,
+        show_rays: bool = True,
+        num_rays: int = 5,
+    ) -> Dict[str, Any]:
+        return _m4_generate_folded_drawing(
+            self,
+            output_path=output_path,
+            unfold=unfold,
+            show_rays=show_rays,
+            num_rays=num_rays,
+        )
+
+    def setup_merit_function(
+        self,
+        criterion: str = "RMS_Spot",
+        reference: str = "Centroid",
+        rings: int = 4,
+        arms: int = 6,
+        min_air_center: float = 0.5,
+        max_air_center: float = 12.0,
+        min_air_edge: float = 0.5,
+        min_glass_center: float = 2.0,
+        max_glass_center: float = 25.0,
+        min_glass_edge: float = 1.0,
+        target_efl: Optional[float] = None,
+        efl_weight: float = 10.0,
+        max_totr: Optional[float] = None,
+        totr_weight: float = 1.0,
+        max_internal_air: float = 12.0,
+        max_barrel_length: Optional[float] = None,
+        barrel_weight: float = 20.0,
+        field_weights: Optional[List[float]] = None,
+    ) -> Dict[str, Any]:
+        return self._mfe.setup_merit_function(
+            criterion=criterion,
+            reference=reference,
+            rings=rings,
+            arms=arms,
+            min_air_center=min_air_center,
+            max_air_center=max_air_center,
+            min_air_edge=min_air_edge,
+            min_glass_center=min_glass_center,
+            max_glass_center=max_glass_center,
+            min_glass_edge=min_glass_edge,
+            target_efl=target_efl,
+            efl_weight=efl_weight,
+            max_totr=max_totr,
+            totr_weight=totr_weight,
+            max_internal_air=max_internal_air,
+            max_barrel_length=max_barrel_length,
+            barrel_weight=barrel_weight,
+            field_weights=field_weights,
+        )
+
+    def add_operand(
+        self,
+        type_code: str,
+        target: float,
+        weight: float,
+        param1: int = 0,
+        param2: int = 0,
+        param3: int = 0,
+        param4: int = 0,
+        position: Optional[int] = None,
+        params: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, Any]:
+        return self._mfe.add_operand(
+            type_code=type_code,
+            target=target,
+            weight=weight,
+            param1=param1,
+            param2=param2,
+            param3=param3,
+            param4=param4,
+            position=position,
+            params=params,
+        )
+
+    def add_operands(self, operands: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return self._mfe.add_operands(operands=operands)
+
+    def substitute_preferred_glasses(
+        self,
+        *,
+        whitelist: Optional[List[str]] = None,
+        surfaces: Optional[List[int]] = None,
+        maxiter: int = 20,
+        forbid_soft_outer_glass: bool = True,
+    ) -> Dict[str, Any]:
+        return _m4_substitute_preferred_glasses(
+            self,
+            whitelist=whitelist,
+            surfaces=surfaces,
+            maxiter=maxiter,
+            forbid_soft_outer_glass=forbid_soft_outer_glass,
+        )
+
+    def asphere_warm_start(
+        self,
+        *,
+        surface_indices: Optional[List[int]] = None,
+        steps: int = 20,
+        lr: float = 1e-3,
+        release_conic: bool = True,
+        max_even_order: int = 6,
+        polish_dls_iter: int = 20,
+    ) -> Dict[str, Any]:
+        return _m4_asphere_warm_start(
+            self,
+            surface_indices=surface_indices,
+            steps=steps,
+            lr=lr,
+            release_conic=release_conic,
+            max_even_order=max_even_order,
+            polish_dls_iter=polish_dls_iter,
+        )
+
+    # ------------------------------------------------------------------
     # EngineWorker adapter factory (for workbench.py --engine optiland)
     # ------------------------------------------------------------------
 
@@ -2665,12 +3329,23 @@ class OptilandEngine(OpticalEngine):
             engine.model_project = get_active_project_name()
             return res
 
-        def _save_file(filepath: Optional[str] = None):
+        def _save_file(
+            filepath: Optional[str] = None,
+            project_name: Optional[str] = None,
+            skip_quality_gates: bool = False,
+        ):
+            from tools.project_manager import set_active_project
+
+            if project_name:
+                set_active_project(project_name)
+            active_proj = get_active_project_name()
             target = filepath or os.path.join(
-                get_project_dir(get_active_project_name()),
-                f"{get_active_project_name()}.json",
+                get_project_dir(active_proj),
+                f"{active_proj}.json",
             )
-            return engine.save_file(target)
+            res = engine.save_file(target)
+            engine.model_project = active_proj
+            return res
 
         def _validate():
             return run_diagnostics(engine.get_snapshot()).to_dict()
@@ -2693,19 +3368,24 @@ class OptilandEngine(OpticalEngine):
             "zemax_system_info": lambda: {
                 "status": "success",
                 "engine": "optiland",
+                "configuration": engine._mce.current_config,
+                "configuration_count": engine._mce.n_configs,
                 "capabilities": engine.capabilities.to_dict(),
                 **engine.get_system_data().get("paraxial", {}),
             },
             "zemax_get_system_data": engine.get_system_data,
             "zemax_get_workbench_snapshot": engine.get_snapshot,
             "zemax_get_envelope": engine.get_envelope,
+            "zemax_mce_get": engine.mce_get,
             "zemax_validate_design_rules": _validate,
+            "zemax_audit_retroreflection": engine.audit_retroreflection,
+            "zemax_generate_folded_drawing": engine.generate_folded_drawing,
             # File & template replacements
             "zemax_new_file": _guarded_mutation(engine.new_system, sets_project=True),
             "zemax_load_file": _load_file,
             "zemax_load_template": _guarded_mutation(engine.load_template, sets_project=True),
             "zemax_save_file": _save_file,
-            # Guarded modeling & optimization mutations
+            # Guarded modeling, MCE, MFE & optimization mutations
             "zemax_apply_prescription": _guarded_mutation(engine.apply_prescription, sets_project=True),
             "zemax_set_aperture": _guarded_mutation(engine.set_aperture),
             "zemax_set_fields": _guarded_mutation(engine.set_fields),
@@ -2714,17 +3394,30 @@ class OptilandEngine(OpticalEngine):
             "zemax_surface_operations": _guarded_mutation(engine.surface_operations),
             "zemax_insert_surface": _guarded_mutation(engine.insert_surface),
             "zemax_delete_surface": _guarded_mutation(engine.delete_surface),
+            "zemax_set_solve": _guarded_mutation(engine.set_solve),
+            "zemax_set_surface_type": _guarded_mutation(engine.set_surface_type),
+            "zemax_set_surface_params": _guarded_mutation(engine.set_surface_params),
             "zemax_add_fold_mirror": _guarded_mutation(engine.add_fold_mirror),
+            "zemax_add_scan_mirror": _guarded_mutation(engine.add_scan_mirror),
+            "zemax_mce_setup": _guarded_mutation(engine.mce_setup),
+            "zemax_mce_set_operand": _guarded_mutation(engine.mce_set_operand),
+            "zemax_setup_tissue_stack": _guarded_mutation(engine.setup_tissue_stack),
+            "zemax_setup_merit_function": _guarded_mutation(engine.setup_merit_function),
+            "zemax_add_operand": _guarded_mutation(engine.add_operand),
+            "zemax_add_operands": _guarded_mutation(engine.add_operands),
             "zemax_quick_focus": _guarded_mutation(engine.quick_focus),
             "zemax_run_optimization": _guarded_mutation(engine.optimize),
             "zemax_run_hammer": _guarded_mutation(engine.run_hammer),
-            # Standalone analyses & tolerancing
+            # Standalone analyses, confocal & tolerancing
             "zemax_run_spot_diagram": engine.run_spot_diagram,
             "zemax_run_fft_mtf": engine.run_fft_mtf,
             "zemax_run_ray_fan": engine.run_ray_fan,
             "zemax_run_wavefront_map": engine.run_wavefront_map,
             "zemax_run_field_curvature_distortion": engine.run_field_curvature_distortion,
             "zemax_run_huygens_psf": engine.run_huygens_psf,
+            "zemax_confocal_response": engine.confocal_response,
+            "zemax_fiber_coupling": engine.fiber_coupling,
+            "zemax_scan_pupil_check": engine.scan_pupil_check,
             "zemax_run_analysis_suite": engine.run_analysis,
             "zemax_export_spot_diagram_plot": engine.export_spot_diagram_plot,
             "zemax_run_tolerance_analysis": engine.run_tolerance,

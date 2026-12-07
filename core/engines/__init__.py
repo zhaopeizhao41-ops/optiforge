@@ -14,6 +14,12 @@ from core.engines.base import (
     OpticalEngine,
     UnsupportedCapabilityError,
 )
+from core.engines.m4_capabilities import (
+    DEFAULT_PREFERRED_GLASS_WHITELIST,
+    SOFT_OUTER_FORBIDDEN_GLASSES,
+    OptilandMCEManager,
+    OptilandMFEManager,
+)
 from core.engines.optiland_engine import OptilandEngine
 from core.engines.tolerance_bridge import (
     assert_single_standard_overrides,
@@ -29,11 +35,15 @@ from core.engines.zos_session_adapter import (
 
 __all__ = [
     "BackendCapabilities",
+    "DEFAULT_PREFERRED_GLASS_WHITELIST",
     "EngineError",
     "ExtendedAGFGlass",
     "OpticalEngine",
     "OptilandEngine",
+    "OptilandMCEManager",
+    "OptilandMFEManager",
     "OptilandZOSSessionAdapter",
+    "SOFT_OUTER_FORBIDDEN_GLASSES",
     "SnapshotZOSSessionAdapter",
     "UnsupportedCapabilityError",
     "ZemaxEngine",

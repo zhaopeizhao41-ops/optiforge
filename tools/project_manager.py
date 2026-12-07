@@ -11,15 +11,27 @@ Standard directory layout:
     └── project.json                             (Project metadata and configuration)
 """
 
+from functools import wraps
 import datetime
 import json
 import os
 import re
 import tempfile
+import threading
 import ntpath
-from core.zos_session import synchronized
 from core.design_workflow import project_selection
 from typing import Any, Dict, List, Optional
+
+_PROJECT_LOCK = threading.RLock()
+
+
+def _project_synchronized(fn):
+    """Serialize filesystem project metadata reads/writes without ZOS-API lock."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _PROJECT_LOCK:
+            return fn(*args, **kwargs)
+    return wrapped
 
 WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUTPUT_BASE_DIR = os.path.join(WORKSPACE_ROOT, "output")
@@ -114,7 +126,7 @@ def get_output_base_dir() -> str:
     return OUTPUT_BASE_DIR
 
 
-@synchronized
+@_project_synchronized
 def get_active_project_name() -> str:
     """Retrieve the currently active project name from persistent file or default."""
     if os.path.exists(ACTIVE_PROJECT_FILE):
@@ -129,7 +141,7 @@ def get_active_project_name() -> str:
     return DEFAULT_PROJECT_NAME
 
 
-@synchronized
+@_project_synchronized
 @project_selection
 def set_active_project(
     project_name: str,
@@ -224,7 +236,7 @@ def get_active_project_info() -> Dict[str, Any]:
     }
 
 
-@synchronized
+@_project_synchronized
 def get_project_dir(project_name: Optional[str] = None, subfolder: Optional[str] = None) -> str:
     """
     Get the absolute path to a project directory or subfolder.
@@ -248,7 +260,7 @@ def get_project_dir(project_name: Optional[str] = None, subfolder: Optional[str]
     return target_dir
 
 
-@synchronized
+@_project_synchronized
 def resolve_project_file_path(
     user_path: Optional[str],
     default_filename: str,
@@ -286,7 +298,7 @@ def _project_relative_target(candidate: str, subfolder: Optional[str], project_n
     return target
 
 
-@synchronized
+@_project_synchronized
 def resolve_project_directory_path(
     user_path: Optional[str],
     subfolder: Optional[str] = "drawings",
@@ -300,7 +312,7 @@ def resolve_project_directory_path(
     return target
 
 
-@synchronized
+@_project_synchronized
 def list_projects() -> List[Dict[str, Any]]:
     """List all projects currently stored under output/."""
     base = get_output_base_dir()

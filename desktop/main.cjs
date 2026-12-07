@@ -18,6 +18,8 @@ function resolveAppIconPath() {
 const WORKTREE_ROOT = path.resolve(__dirname, '..');
 const MAIN_VENV_PYTHON = 'd:\\optiforge\\.venv\\Scripts\\python.exe';
 const LOCAL_VENV_PYTHON = path.join(WORKTREE_ROOT, '.venv', 'Scripts', 'python.exe');
+const OPTILAND_VENV_PYTHON = 'D:\\optiland\\.venv\\Scripts\\python.exe';
+const SIBLING_OPTILAND_PYTHON = path.resolve(WORKTREE_ROOT, '..', 'optiland', '.venv', 'Scripts', 'python.exe');
 
 const TITLEBAR_THEMES = {
   dark: { color: '#0d0f12', symbolColor: '#e6eaf0', height: 42 },
@@ -32,8 +34,18 @@ if (
   app.disableHardwareAcceleration();
 }
 
-function resolvePython() {
-  for (const candidate of [process.env.OPTIFORGE_PYTHON, MAIN_VENV_PYTHON, LOCAL_VENV_PYTHON]) {
+function resolvePython(opts) {
+  const candidates = opts && opts.engine === 'optiland'
+    ? [
+      process.env.OPTIFORGE_OPTILAND_PYTHON,
+      process.env.OPTIFORGE_PYTHON,
+      OPTILAND_VENV_PYTHON,
+      SIBLING_OPTILAND_PYTHON,
+      MAIN_VENV_PYTHON,
+      LOCAL_VENV_PYTHON,
+    ]
+    : [process.env.OPTIFORGE_PYTHON, MAIN_VENV_PYTHON, LOCAL_VENV_PYTHON];
+  for (const candidate of candidates) {
     if (candidate && fs.existsSync(candidate)) return candidate;
   }
   return 'python';
@@ -41,7 +53,15 @@ function resolvePython() {
 
 function parseCliArgs(argv) {
   const args = argv.slice(app.isPackaged ? 1 : 2);
-  const out = { demo: false, workflowOnly: false, smokeTest: false, model: null, captureDir: null };
+  const out = {
+    demo: false,
+    workflowOnly: false,
+    smokeTest: false,
+    model: null,
+    captureDir: null,
+    engine: 'zemax',
+    agfDirs: [],
+  };
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
     if (token === '--demo') out.demo = true;
@@ -49,6 +69,8 @@ function parseCliArgs(argv) {
     else if (token === '--smoke-test') out.smokeTest = true;
     else if (token === '--model' && i + 1 < args.length) out.model = args[++i];
     else if (token === '--capture-dir' && i + 1 < args.length) out.captureDir = args[++i];
+    else if (token === '--engine' && i + 1 < args.length) out.engine = args[++i];
+    else if (token === '--agf-dir' && i + 1 < args.length) out.agfDirs.push(args[++i]);
   }
   return out;
 }
@@ -88,8 +110,14 @@ function stopBackend() {
 
 function startBackend(opts) {
   return new Promise((resolve, reject) => {
-    const py = resolvePython();
+    const py = resolvePython(opts);
     const pyArgs = ['-B', path.join(WORKTREE_ROOT, 'workbench_v2.py'), '--desktop', '--port', '0'];
+    if (opts.engine && opts.engine !== 'zemax') pyArgs.push('--engine', opts.engine);
+    if (Array.isArray(opts.agfDirs)) {
+      for (const dir of opts.agfDirs) {
+        if (dir) pyArgs.push('--agf-dir', dir);
+      }
+    }
     if (opts.demo) pyArgs.push('--demo');
     if (opts.workflowOnly) pyArgs.push('--workflow-only');
     if (opts.model) pyArgs.push('--model', opts.model);

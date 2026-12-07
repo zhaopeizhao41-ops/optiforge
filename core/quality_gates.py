@@ -570,3 +570,18 @@ def print_gate_report(result: Dict[str, Any]) -> None:
         print("\n✗ Design FAILED quality gates. Fix issues above before saving.")
 
     print("="*70)
+
+
+def run_quality_gates_on_snapshot(
+    snapshot_or_model: Dict[str, Any], enforce_warnings: bool = False
+) -> Dict[str, Any]:
+    """Engine-neutral quality gate runner operating on a prescription snapshot/model.
+
+    Delegates to ``core.diagnostics.run_diagnostics`` so both Zemax and Optiland
+    backends (or preflight checks before modeling) share the exact same DFM rules.
+    """
+    from core.diagnostics import run_diagnostics
+
+    report = run_diagnostics(snapshot_or_model)
+    return report.to_dict(enforce_warnings=enforce_warnings)
+

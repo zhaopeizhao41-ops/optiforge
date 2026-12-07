@@ -16,6 +16,20 @@ export function canAdopt(current, incoming, instance) {
     || incoming.state_version === current.state_version && incoming.event_seq >= current.event_seq;
 }
 
+const WORKFLOW_TOOLS = new Set([
+  'zemax_design_workflow',
+  'zemax_register_design_proposal',
+  'zemax_confirm_design_proposal',
+  'zemax_claim_design_task',
+  'zemax_update_design_task',
+  'zemax_set_project',
+  'zemax_load_file',
+]);
+export const isWorkflowEvent = (event) =>
+  event?.kind === 'task_changed'
+  || event?.kind === 'state_changed'
+  || (event?.kind === 'finished' && WORKFLOW_TOOLS.has(event.tool));
+
 function defaultWebSocketFactory(token) {
   if (typeof globalThis.WebSocket !== 'function' || typeof globalThis.location !== 'object') return null;
   const proto = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -29,7 +43,7 @@ export class WorkbenchSync {
     this.listeners = new Set(); this.chatListeners = new Set(); this.epoch = 0; this.active = false; this.runGeneration = 0;
     this.view = {
       phase: 'connecting', transportConnected: false, transportMode: 'http',
-      engine: null, snapshot: null, stale: true, error: '', importing: false, canImportModel: true,
+      engine: null, snapshot: null, stale: true, error: '', importing: false, canImportModel: true, workflowEventSeq: 0,
     };
   }
   subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
@@ -106,11 +120,18 @@ export class WorkbenchSync {
             return;
           }
           if (msg.reset_required || (Array.isArray(msg.events) && msg.events.length > 0)) {
-            queueStateSync().catch((err) => {
-              cleanup();
-              try { ws.close(); } catch { /* ignore */ }
-              reject(err);
-            });
+            const hasWorkflow = Boolean(msg.reset_required || (Array.isArray(msg.events) && msg.events.some(isWorkflowEvent)));
+            queueStateSync()
+              .then(() => {
+                if (hasWorkflow && this.active && epoch === this.epoch && !signal.aborted) {
+                  this.emit({ workflowEventSeq: this.view.workflowEventSeq + 1 });
+                }
+              })
+              .catch((err) => {
+                cleanup();
+                try { ws.close(); } catch { /* ignore */ }
+                reject(err);
+              });
           }
           if (Number.isSafeInteger(msg.next_seq)) {
             this.cursor = Math.max(this.cursor || 0, msg.next_seq);
@@ -170,6 +191,9 @@ export class WorkbenchSync {
             const state = await this.api.readState(signal);
             if (state.service_instance_id !== this.instance) throw new Error('服务已重启，正在重新连接');
             this.adopt(state, epoch);
+            if (events.reset_required || events.events.some(isWorkflowEvent)) {
+              this.emit({ workflowEventSeq: this.view.workflowEventSeq + 1 });
+            }
           }
           this.cursor = Math.max(this.cursor, events.next_seq);
         }

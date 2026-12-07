@@ -14,6 +14,29 @@ from core.workbench_effects import TOOL_EFFECTS, ToolEffect
 from core.workbench_state import CONTEXT_KEYS, PROTOCOL_VERSION
 
 SERVICE_FILE = Path(__file__).resolve().parents[1] / "output" / "workbench_service" / "service.json"
+HANDSHAKE_TIMEOUT_S = 10.0
+DEFAULT_TOOL_TIMEOUT_S = 300.0
+LONG_TOOL_TIMEOUT_S = 1200.0
+LONG_TIMEOUT_TOOLS = frozenset({
+    "zemax_run_optimization",
+    "zemax_run_hammer",
+    "zemax_run_analysis_suite",
+    "zemax_run_tolerance_analysis",
+    "zemax_export_cad",
+    "zemax_export_solidworks_assembly",
+    "zemax_export_optical_drawing",
+    "zemax_new_file",
+    "zemax_load_file",
+    "zemax_load_template",
+    "zemax_apply_prescription",
+})
+
+
+def loopback_connect_url(url: str) -> str:
+    """Prefer numeric 127.0.0.1 for outbound loopback sockets to avoid Windows ::1 stalls."""
+    if isinstance(url, str) and url.startswith("http://localhost:"):
+        return "http://127.0.0.1:" + url[len("http://localhost:"):]
+    return url
 
 
 def encode_tool_arguments(value):
@@ -48,10 +71,11 @@ class WorkbenchClient:
         self.credential_instance = None
         self.generation = 0
 
-    def _request(self, path, credentials, content=None):
-        request = urllib.request.Request(self.url + path, method="GET" if content is None else "POST", data=content,
+    def _request(self, path, credentials, content=None, timeout=DEFAULT_TOOL_TIMEOUT_S):
+        target = loopback_connect_url(self.url) + path
+        request = urllib.request.Request(target, method="GET" if content is None else "POST", data=content,
             headers={"Content-Type": "application/json", "X-OptiForge-Token": credentials["token"]})
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=3600) as response:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout) as response:
             return json.load(response)
 
     def _adopt(self, context, generation):
@@ -86,7 +110,7 @@ class WorkbenchClient:
                 generation = self.generation
             with self.handshake_lock:
                 if self.context is None:
-                    state = self._request("/api/state", credentials)
+                    state = self._request("/api/state", credentials, timeout=HANDSHAKE_TIMEOUT_S)
                     if state.get("protocol_version") != PROTOCOL_VERSION:
                         return {"status": "error", "code": "WORKBENCH_PROTOCOL_INCOMPATIBLE", "message": "工程状态协议不兼容。"}
                     self._adopt(state, generation)
@@ -94,7 +118,8 @@ class WorkbenchClient:
                 expected = self.context.copy() if self.context else None
             content = json.dumps({"protocol_version": PROTOCOL_VERSION, "name": name, "arguments": encoded,
                                   "expected_context": expected}, allow_nan=False).encode("utf-8")
-            envelope = self._request("/api/tool", credentials, content)
+            timeout = LONG_TOOL_TIMEOUT_S if name in LONG_TIMEOUT_TOOLS else DEFAULT_TOOL_TIMEOUT_S
+            envelope = self._request("/api/tool", credentials, content, timeout=timeout)
             if envelope.get("protocol_version") != PROTOCOL_VERSION or "result" not in envelope:
                 return {"status": "error", "code": "WORKBENCH_PROTOCOL_INCOMPATIBLE", "message": "工具响应协议不兼容。"}
             result = envelope["result"]
@@ -110,7 +135,7 @@ class WorkbenchClient:
                     "message": f"本地工程服务不可用，请核对服务状态：{error}"}
         except (OSError, ValueError, KeyError, urllib.error.URLError) as error:
             return {"status": "error", "code": "WORKBENCH_UNAVAILABLE",
-                    "message": f"本地工程服务不可用，请运行 workbench.py：{error}"}
+                    "message": f"本地工程服务不可用，请启动 OptiForge Studio（start-desktop.bat / workbench_v2.py）：{error}"}
 
     def wrap(self, function):
         signature = inspect.signature(function)

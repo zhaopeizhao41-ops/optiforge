@@ -12,6 +12,7 @@ import json
 import time
 import urllib.request
 
+from core.workbench_client import loopback_connect_url
 from core.workbench_control import PROTOCOL_VERSION, WorkbenchControlError
 
 HTTP_TIMEOUT_SECONDS = 5
@@ -79,7 +80,7 @@ class WorkbenchTaskWaiter:
             "arguments": {"action": "view", "project_name": project},
             "expected_context": expected,
         }
-        request = urllib.request.Request(self.control.url + "/api/tool", method="POST",
+        request = urllib.request.Request(loopback_connect_url(self.control.url) + "/api/tool", method="POST",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers={
                 "Content-Type": "application/json", "X-OptiForge-Token": self.control.token,
                 "X-OptiForge-Protocol": str(PROTOCOL_VERSION),

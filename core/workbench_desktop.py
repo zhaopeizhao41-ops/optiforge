@@ -185,8 +185,10 @@ def _collector_files():
     # Only this installed MCP source tree supplies code; the target tree supplies
     # credentials/profile location, never a script or executable to execute.
     trusted_root = Path(__file__).parent.parent
-    script = _canonical_path(str(trusted_root / "get-workbench-window.ps1"))
-    _canonical_path(str(trusted_root / "start-workbench.ps1"))
+    candidate = trusted_root / "get-workbench-window.ps1"
+    if not candidate.is_file():
+        raise _Failure("collector_unavailable")
+    script = _canonical_path(str(candidate))
     return executable, script, system
 
 

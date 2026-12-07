@@ -19,6 +19,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from core.workbench_client import loopback_connect_url
+
 PROTOCOL_VERSION = 2
 PAGES = frozenset({"workflow", "design", "analysis"})
 # Read-only visualization access: workflow view and immutable archive reads only.
@@ -220,7 +222,7 @@ class WorkbenchControlClient:
             raise WorkbenchControlError("WORKBENCH_UNAVAILABLE", "无法连接工作台服务") from None
 
     def _verify_instance(self):
-        request = urllib.request.Request(self.url + "/api/session", headers={
+        request = urllib.request.Request(loopback_connect_url(self.url) + "/api/session", headers={
             "X-OptiForge-Token": self.token,
         })
         session = self._open(request, 5)
@@ -234,7 +236,7 @@ class WorkbenchControlClient:
     def _request(self, method, path, body=None, timeout=5):
         self._verify_instance()
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
-        request = urllib.request.Request(self.url + path, data=data, method=method, headers={
+        request = urllib.request.Request(loopback_connect_url(self.url) + path, data=data, method=method, headers={
             "X-OptiForge-Token": self.token,
             "X-OptiForge-Protocol": str(PROTOCOL_VERSION),
             "Content-Type": "application/json",
@@ -254,7 +256,7 @@ class WorkbenchControlClient:
         if not isinstance(path, str) or not (path == "/api/state" or READ_RESULT_PATH.fullmatch(path)):
             raise WorkbenchControlError("WORKBENCH_HTTP_ERROR", "只允许读取状态或缓存结果")
         self._verify_instance()
-        request = urllib.request.Request(self.url + path, headers={
+        request = urllib.request.Request(loopback_connect_url(self.url) + path, headers={
             "X-OptiForge-Token": self.token, "X-OptiForge-Protocol": str(PROTOCOL_VERSION)})
         result = self._open(request, 10)
         if not isinstance(result, dict) or result.get("protocol_version") != PROTOCOL_VERSION:
@@ -275,7 +277,7 @@ class WorkbenchControlClient:
         if payload is not None:
             arguments["payload"] = payload
         body = {"protocol_version": PROTOCOL_VERSION, "name": "zemax_design_workflow", "arguments": arguments}
-        request = urllib.request.Request(self.url + "/api/tool", method="POST",
+        request = urllib.request.Request(loopback_connect_url(self.url) + "/api/tool", method="POST",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers={
                 "Content-Type": "application/json", "X-OptiForge-Token": self.token,
                 "X-OptiForge-Protocol": str(PROTOCOL_VERSION)})

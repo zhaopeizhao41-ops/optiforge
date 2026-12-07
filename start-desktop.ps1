@@ -1,6 +1,9 @@
 param(
     [switch]$Demo,
     [string]$Model,
+    [ValidateSet('zemax', 'optiland')]
+    [string]$Engine = 'zemax',
+    [string[]]$AgfDir,
     [switch]$WorkflowOnly,
     [switch]$SkipBuild,
     [switch]$SmokeTest,
@@ -35,8 +38,15 @@ if (-not (Test-Path $ElectronExe)) {
 }
 
 $ElectronArgs = @($DesktopDir)
-if ($Demo -or $WorkflowOnly -or $Model -or $SmokeTest -or $CaptureDir) {
+$HasExtra = ($Demo -or $WorkflowOnly -or $Model -or $SmokeTest -or $CaptureDir -or ($Engine -ne 'zemax') -or ($AgfDir -and $AgfDir.Count -gt 0))
+if ($HasExtra) {
     $ElectronArgs += '--'
+    if ($Engine -and $Engine -ne 'zemax') { $ElectronArgs += @('--engine', $Engine) }
+    if ($AgfDir) {
+        foreach ($d in $AgfDir) {
+            if (-not [string]::IsNullOrWhiteSpace($d)) { $ElectronArgs += @('--agf-dir', $d) }
+        }
+    }
     if ($Demo) { $ElectronArgs += '--demo' }
     if ($WorkflowOnly) { $ElectronArgs += '--workflow-only' }
     if ($Model) { $ElectronArgs += @('--model', $Model) }

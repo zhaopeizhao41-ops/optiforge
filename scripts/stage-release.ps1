@@ -30,18 +30,16 @@ $SharedRootFiles = @(
     'connect_agent.py'
 )
 
-$StudioExtraDirs = @('workbench_v2', 'assets', 'docs', 'scripts')
+$StudioExtraDirs = @('workbench_v2', 'assets', 'scripts')
 $StudioExtraRootFiles = @(
     'AGENTS.md',
     'GEMINI.md',
     'CLAUDE.md',
-    'workbench.py',
     'workbench_v2.py',
     'start-desktop.ps1',
     'start-desktop.bat',
-    'start-desktop-demo.bat',
-    'start-workbench.ps1',
-    'get-workbench-window.ps1'
+    'start-desktop-optiland.bat',
+    'start-desktop-demo.bat'
 )
 
 $ExcludedSubdirNames = @('__pycache__', '.pytest_cache', 'node_modules', '.git', '.venv', 'output', 'scratch')

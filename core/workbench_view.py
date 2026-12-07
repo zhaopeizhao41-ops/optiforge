@@ -30,7 +30,15 @@ def _figure(width, height):
     logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
     from matplotlib.figure import Figure
     from matplotlib import rcParams
-    rcParams["font.family"] = ["Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei", "DejaVu Sans"]
+    rcParams["font.family"] = [
+        "Noto Sans SC",
+        "PingFang SC",
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Noto Sans CJK SC",
+        "SimHei",
+        "DejaVu Sans",
+    ]
     rcParams["axes.unicode_minus"] = False
     figure = Figure(figsize=(width, height), dpi=110, facecolor="white")
     return figure

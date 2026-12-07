@@ -744,6 +744,26 @@ class TestCaseDrivenOptomechGates(unittest.TestCase):
         self.assertEqual(len(prof_bulged["components"]), 8)
         with self.assertRaises(ValueError):
             build_optomech_assembly_profiles(bulged_elems, rear_retainer_mode="integral_shoulder")
+
+        # 3. Real Nikon 5E5G artifact on disk auto-selects 11-body integral rear shoulder
+        nikon_zmx = os.path.join(
+            REPO_ROOT,
+            "output",
+            "nikon16x_5e5g_optomech_assembly_test",
+            "nikon16x_5e5g_optomech_assembly_test.zmx",
+        )
+        if os.path.exists(nikon_zmx):
+            nspec = parse_zmx_sequential_spec(nikon_zmx)
+            nprof = build_optomech_assembly_profiles(
+                nspec["elements_spec"],
+                ray_envelope=nspec.get("ray_envelope"),
+                min_ray_clearance_mm=0.25,
+                check_grid_res_mm=0.015,
+            )
+            self.assertEqual(len(nprof["components"]), 11)
+            self.assertEqual(nprof["barrel_envelope"]["rear_retention_mode"], "integral_shoulder")
+            self.assertEqual(nprof["barrel_envelope"]["retaining_ring_count"], 1)
+            self.assertEqual(nprof["meridional_grid_interferences"], [])
             for row in nprof["ray_clearance_audit"]:
                 self.assertEqual(row["status"], "CLEAR")
 
@@ -952,7 +972,7 @@ class TestMechanicalStandardsUpgrades(unittest.TestCase):
 
 
 class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
-    """Offline regression gates for optomechanical CNC undercuts, drop-in assembly, and 2D drawing audits."""
+    """Offline regression gates codified from nikon16x_830nm_scan_relay_v5 optomechanical refactoring."""
 
     @staticmethod
     def _build_two_group_relay_with_paraxial_zmx() -> str:
@@ -1310,6 +1330,16 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
                     elif ent.dxf.text == "+0.011":
                         self.assertGreater(eb.extmin.y, 134.0)
 
+        # 3. Regression sweep over delivered optomech project drawings (if present)
+        for proj_dxfs in (
+            Path(REPO_ROOT) / "output" / "nikon16x_830nm_scan_relay_v5_optomech" / "drawings",
+            Path(REPO_ROOT) / "output" / "nikon16x_5e5g_optomech_assembly_test" / "drawings",
+        ):
+            if proj_dxfs.is_dir():
+                for dp in sorted(proj_dxfs.glob("*/*.dxf")):
+                    res = audit_dxf_drawing_collisions(str(dp))
+                    self.assertEqual(res["issue_count"], 0, msg=f"{proj_dxfs.parent.name}/{dp.name}: {res['issues']}")
+
     def test_mechanical_drawing_template_and_extended_collision_gates(self):
         from ezdxf.enums import TextEntityAlignment
         from tools.cad_export_tools import (
@@ -1324,13 +1354,13 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             # 1. Clean mechanical drawing uses Ra 3.2 and '材料' header -> PASS
-            mech_ok = os.path.join(tmp, "T01-M99.dxf")
+            mech_ok = os.path.join(tmp, "SL20-M99.dxf")
             doc_ok, msp_ok = _setup_gbt13323_dxf_document(language="zh", drawing_kind="mechanical")
             _draw_dxf_title_block(
                 msp_ok,
                 {
                     "title_name": "测试压圈",
-                    "title_code": "T01-M99",
+                    "title_code": "SL20-M99",
                     "material": "6061-T6",
                     "drawing_kind": "mechanical",
                 },
@@ -1346,11 +1376,11 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
 
             # 2. Bad mechanical DXF with optical '0.05', '光学材料', callout/dim crossing,
             #    crossing R* lines, and roughness/leader collision -> FAIL all 4 new gates
-            mech_bad = os.path.join(tmp, "T01-M98.dxf")
+            mech_bad = os.path.join(tmp, "SL20-M98.dxf")
             doc_b, msp_b = _setup_gbt13323_dxf_document(language="zh", drawing_kind="optical")
             _draw_dxf_title_block(
                 msp_b,
-                {"title_name": "测试主镜筒", "title_code": "T01-M98", "material": "6061-T6"},
+                {"title_name": "SL20 主镜筒", "title_code": "SL20-M98", "material": "6061-T6"},
                 is_assembly=False,
             )
             _draw_dxf_linear_dim_gbt(msp_b, (130.0, 140.0), (190.0, 140.0), y_dim=155.0, text="60.00")
@@ -1412,6 +1442,16 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
         fit_chk = fit_annotations_inside_axes(fig, ax, pad_frac=0.05)
         self.assertTrue(fit_chk["passed"], msg=fit_chk)
         plt.close(fig)
+
+        # 3. Verify delivered RFQ PDF is vendor-neutral and free of custom pitch M2.5x0.35
+        rfq_pdf = Path(REPO_ROOT) / "output" / "nikon16x_830nm_scan_relay_v5_optomech" / "rfq" / "RFQ_SL20_TL100_v5_optomech.pdf"
+        if rfq_pdf.is_file():
+            import pypdf
+            full_txt = "\n".join(p.extract_text() or "" for p in pypdf.PdfReader(str(rfq_pdf)).pages)
+            self.assertNotIn("创思致烨", full_txt)
+            self.assertNotIn("BTMT", full_txt)
+            self.assertNotIn("M2.5×0.35", full_txt)
+            self.assertIn("GB/T 77", full_txt)
 
     def test_meridional_polygon_gate_m32_mount_and_table_text_audit(self):
         import matplotlib

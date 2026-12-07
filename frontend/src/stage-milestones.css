@@ -4,7 +4,7 @@
 #optiforge-soft-studio .milestone-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; margin-top:24px; align-items:start; }
 #optiforge-soft-studio .milestone-card { min-width:0; border:1px solid var(--st-line); border-radius:18px; padding:20px; }
 #optiforge-soft-studio .milestone-card-heading,#optiforge-soft-studio .milestone-attempt-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:wrap; }
-#optiforge-soft-studio .milestone-card-heading h3 { margin:5px 0 18px; font-size:16px; font-weight:500; line-height:1.5; }
+#optiforge-soft-studio .milestone-card-heading h3 { margin:5px 0 18px; font-size:16px; font-weight:var(--st-weight-strong); line-height:1.5; }
 #optiforge-soft-studio .milestone-number,#optiforge-soft-studio .milestone-meta,#optiforge-soft-studio .milestone-muted,#optiforge-soft-studio .milestone-attempt-heading { font-size:13px; color:var(--st-muted); line-height:1.7; }
 #optiforge-soft-studio .milestone-status { display:inline-flex; padding:4px 10px; border:1px solid var(--st-line); border-radius:999px; font-size:13px; line-height:1.5; color:var(--st-text); flex-shrink:0; }
 #optiforge-soft-studio .milestone-card[data-milestone-status="running"]>.milestone-card-heading .milestone-status { background:var(--st-accent-soft); }
@@ -16,7 +16,7 @@
 #optiforge-soft-studio .milestone-stale ul { margin:6px 0 0; padding-left:18px; }
 #optiforge-soft-studio .stage-milestones details { padding:14px 0 0; font-size:13px; line-height:1.7; }
 #optiforge-soft-studio .stage-milestones summary { cursor:pointer; color:var(--st-muted); min-height:32px; padding:4px 0; }
-#optiforge-soft-studio .stage-milestones h4 { font-size:13px; font-weight:500; margin:16px 0 10px; }
+#optiforge-soft-studio .stage-milestones h4 { font-size:13px; font-weight:var(--st-weight-strong); margin:16px 0 10px; }
 #optiforge-soft-studio .stage-milestones dl { display:grid; gap:9px; font-size:13px; line-height:1.65; }
 #optiforge-soft-studio .stage-milestones dl>div { display:grid; grid-template-columns:minmax(74px,.7fr) minmax(0,1.4fr); gap:12px; }
 #optiforge-soft-studio .stage-milestones dt { color:var(--st-muted); }

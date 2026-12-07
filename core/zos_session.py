@@ -4,6 +4,9 @@ Singleton managing the ZOS-API connection and application lifecycle.
 """
 
 import atexit
+from contextlib import contextmanager
+from contextvars import ContextVar
+import glob
 import os
 import sys
 import threading
@@ -11,6 +14,19 @@ import uuid
 import winreg
 from functools import wraps
 from typing import Any, Optional
+
+
+_SESSION_OVERRIDE: ContextVar[Any] = ContextVar("optiforge_zos_session_override", default=None)
+
+
+@contextmanager
+def zos_session_override(session_like: Any):
+    """Temporarily bind ``ZOSSession.get_instance()`` in the current execution context."""
+    token = _SESSION_OVERRIDE.set(session_like)
+    try:
+        yield session_like
+    finally:
+        _SESSION_OVERRIDE.reset(token)
 
 
 class ZOSSession:
@@ -36,6 +52,9 @@ class ZOSSession:
 
     @classmethod
     def get_instance(cls, opticstudio_path: Optional[str] = None) -> "ZOSSession":
+        override = _SESSION_OVERRIDE.get()
+        if override is not None:
+            return override
         with cls._lock:
             if cls._instance is None or not cls._instance.is_connected:
                 cls._instance = cls(opticstudio_path)
@@ -58,11 +77,13 @@ class ZOSSession:
         except Exception:
             pass
 
-        # Try default install paths if not found in registry
+        # Try default install paths and versioned Program Files folders
         default_paths = [
             r"C:\Program Files\Ansys Zemax OpticStudio 2024 R1.00",
             r"C:\Program Files\Zemax OpticStudio",
         ]
+        default_paths.extend(sorted(glob.glob(r"C:\Program Files\Ansys Zemax OpticStudio*"), reverse=True))
+        default_paths.extend(sorted(glob.glob(r"C:\Program Files\Zemax OpticStudio*"), reverse=True))
         
         target_dir = self.opticstudio_path
         if not target_dir:

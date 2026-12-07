@@ -10,7 +10,7 @@
   --conv-stage-1:#256abf; --conv-stage-2:#3987e5; --conv-stage-3:#6da7ec; --conv-stage-4:#b7d3f6;
 }
 #optiforge-soft-studio .convergence-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; flex-wrap:wrap; }
-#optiforge-soft-studio .convergence-heading h3 { margin:0 0 6px; font-size:16px; font-weight:500; }
+#optiforge-soft-studio .convergence-heading h3 { margin:0 0 6px; font-size:16px; font-weight:var(--st-weight-strong); }
 #optiforge-soft-studio .convergence-heading p, #optiforge-soft-studio .stage-convergence > p { font-size:13px; line-height:1.7; color:var(--st-muted); margin:0; }
 #optiforge-soft-studio .convergence-heading .studio-button { min-height:40px; padding:9px 14px; border:1px solid var(--st-line); border-radius:12px; background:color-mix(in srgb,var(--st-text) 4%,transparent); font-size:14px; }
 #optiforge-soft-studio .convergence-engine { margin-top:14px !important; }
@@ -45,9 +45,9 @@
 #optiforge-soft-studio .convergence-chart svg { width:100%; height:auto; display:block; overflow:visible; touch-action:none; }
 #optiforge-soft-studio .convergence-chart.is-empty p { font-size:13px; color:var(--st-muted); }
 #optiforge-soft-studio .convergence-grid line { stroke:var(--st-line); stroke-width:1; }
-#optiforge-soft-studio .convergence-grid text, #optiforge-soft-studio .convergence-axis { fill:var(--st-muted); font-size:11px; font-variant-numeric:tabular-nums; }
+#optiforge-soft-studio .convergence-grid text, #optiforge-soft-studio .convergence-axis { fill:var(--st-muted); font-family:var(--st-font-sans); font-size:12px; font-variant-numeric:tabular-nums; }
 #optiforge-soft-studio .convergence-reference line { stroke:var(--st-muted); stroke-width:1; stroke-dasharray:4 4; }
-#optiforge-soft-studio .convergence-reference text { fill:var(--st-muted); font-size:11px; }
+#optiforge-soft-studio .convergence-reference text { fill:var(--st-muted); font-family:var(--st-font-sans); font-size:12px; }
 #optiforge-soft-studio .convergence-crosshair { stroke:var(--st-edge); stroke-width:1; }
 #optiforge-soft-studio .convergence-series path { stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
 #optiforge-soft-studio .convergence-series :is(circle,rect,path:not([fill="none"])) { stroke:var(--st-panel); stroke-width:2; }
@@ -57,7 +57,7 @@
 #optiforge-soft-studio .convergence-series.is-1 :is(circle,rect,path:not([fill="none"])) { fill:var(--conv-series-1); }
 #optiforge-soft-studio .convergence-series.is-2 :is(circle,rect,path:not([fill="none"])) { fill:var(--conv-series-2); }
 #optiforge-soft-studio .convergence-series.is-3 :is(circle,rect,path:not([fill="none"])) { fill:var(--conv-series-3); }
-#optiforge-soft-studio .convergence-label { fill:var(--st-text); font-size:11px; }
+#optiforge-soft-studio .convergence-label { fill:var(--st-text); font-family:var(--st-font-sans); font-size:12px; }
 #optiforge-soft-studio .convergence-tooltip { position:absolute; top:28px; right:4px; display:grid; gap:2px; padding:8px 10px; border-radius:10px; background:var(--st-panel); box-shadow:var(--st-popover-shadow); font-size:12px; pointer-events:none; }
 #optiforge-soft-studio .convergence-tooltip.is-left { right:auto; left:56px; }
 #optiforge-soft-studio .convergence-tooltip span { display:flex; align-items:center; gap:6px; font-variant-numeric:tabular-nums; }

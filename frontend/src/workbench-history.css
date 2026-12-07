@@ -15,7 +15,7 @@
 #optiforge-soft-studio .history-timeline-mark { width:8px; height:8px; border-radius:50%; background:var(--st-muted); flex-shrink:0; margin-top:7px; }
 #optiforge-soft-studio .history-timeline .studio-button[aria-pressed=true] .history-timeline-mark { background:var(--st-text); }
 #optiforge-soft-studio .history-timeline-copy { display:grid; gap:6px; min-width:0; font-size:13px; line-height:1.5; color:var(--st-muted); }
-#optiforge-soft-studio .history-timeline-copy strong { color:var(--st-text); font-size:14px; font-weight:500; overflow-wrap:anywhere; }
+#optiforge-soft-studio .history-timeline-copy strong { color:var(--st-text); font-size:14px; font-weight:var(--st-weight-strong); overflow-wrap:anywhere; }
 #optiforge-soft-studio .history-detail { min-width:0; }
 #optiforge-soft-studio .history-selectors { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
 #optiforge-soft-studio .history-selector { display:grid; gap:9px; font-size:14px; min-width:0; }
@@ -23,13 +23,13 @@
 #optiforge-soft-studio .history-scenes.is-comparing { grid-template-columns:repeat(2,minmax(0,1fr)); }
 #optiforge-soft-studio .history-scene-card { margin:0; min-width:0; border:1px solid var(--st-line); border-radius:18px; padding:18px; overflow:hidden; }
 #optiforge-soft-studio .history-scene-card figcaption { display:grid; gap:8px; font-size:14px; line-height:1.5; }
-#optiforge-soft-studio .history-scene-card figcaption strong { font-weight:500; }
+#optiforge-soft-studio .history-scene-card figcaption strong { font-weight:var(--st-weight-strong); }
 #optiforge-soft-studio .history-scene-card figcaption>span,#optiforge-soft-studio .history-source { color:var(--st-muted); font-size:13px; line-height:1.6; }
 #optiforge-soft-studio .history-source { margin:7px 0 0; }
 #optiforge-soft-studio .history-scene-stage { position:relative; height:340px; margin-top:16px; border-radius:12px; background:color-mix(in srgb,var(--st-text) 2%,transparent); overflow:hidden; }
 #optiforge-soft-studio .history-scene-stage .studio-scene { width:100%; height:100%; min-height:0; position:relative; inset:auto; margin:0; }
 #optiforge-soft-studio .history-scene-tools { display:flex; align-items:center; gap:6px; margin-top:10px; }
-#optiforge-soft-studio .history-scene-tools>span { min-width:46px; text-align:center; font-size:13px; color:var(--st-muted); }
+#optiforge-soft-studio .history-scene-tools>span { min-width:46px; text-align:center; font-size:13px; font-variant-numeric:tabular-nums; color:var(--st-muted); }
 #optiforge-soft-studio .history-surface-readout { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; font-size:13px; line-height:1.6; margin:18px 0; }
 #optiforge-soft-studio .history-surface-readout dt { color:var(--st-muted); margin-bottom:4px; }
 #optiforge-soft-studio .history-surface-readout dd { margin:0; overflow-wrap:anywhere; }

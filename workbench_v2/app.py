@@ -200,6 +200,19 @@ def create_app(
         err = _guard_http(request)
         return err or _json_response(engine.state.read())
 
+    async def get_workflow(request: Request):
+        err = _guard_http(request)
+        if err:
+            return err
+        if not collaboration_enabled:
+            return _json_response({"status": "error", "code": "WORKFLOW_UNAVAILABLE", "message": "当前服务未启用工程协作"}, 403)
+        query = urllib.parse.parse_qs(str(request.url.query), keep_blank_values=True)
+        if set(query) - {"project_name"} or any(len(values) != 1 or not values[0].strip() for values in query.values()):
+            return _json_response({"status": "error", "code": "WORKFLOW_INPUT_INVALID", "message": "无效的工程查询参数"}, 400)
+        project_name = query["project_name"][0] if "project_name" in query else None
+        result = await asyncio.to_thread(engine.read_workflow_view, project_name)
+        return _json_response(result)
+
     async def ui_status(request: Request):
         err = _guard_http(request)
         if err:
@@ -798,6 +811,7 @@ def create_app(
         Route("/api/health", health, methods=["GET"]),
         Route("/api/session", session, methods=["GET"]),
         Route("/api/state", get_state, methods=["GET"]),
+        Route("/api/workflow", get_workflow, methods=["GET"]),
         Route("/api/ui/status", ui_status, methods=["GET"]),
         Route("/api/history", get_history, methods=["GET"]),
         Route("/api/history/{entry_id:path}", get_history, methods=["GET"]),

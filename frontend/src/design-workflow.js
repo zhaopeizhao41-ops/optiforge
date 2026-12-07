@@ -5,6 +5,7 @@ export class DesignWorkflowClient {
     this.emit = emit;
     this.epoch = 0;
     this.pending = false;
+    this.refreshing = false;
     this.active = true;
     this.current = null;
     this.saved = null;
@@ -16,15 +17,18 @@ export class DesignWorkflowClient {
     this.current = null;
     this.saved = null;
     this.pending = false;
+    this.refreshing = false;
     this.emit({ view: null, saved: null, error: "", busy: false });
   }
   stop() {
     this.active = false;
+    this.refreshing = false;
     this.epoch++;
   }
   async refresh() {
-    if (this.pending || !this.active) return;
+    if (this.pending || this.refreshing || !this.active) return;
     const generation = ++this.epoch;
+    this.refreshing = generation;
     try {
       const v = await this.api.workflow("view");
       if (
@@ -38,6 +42,8 @@ export class DesignWorkflowClient {
     } catch (e) {
       if (this.active && generation === this.epoch)
         this.emit({ error: e.message });
+    } finally {
+      if (this.refreshing === generation) this.refreshing = false;
     }
   }
   async act(

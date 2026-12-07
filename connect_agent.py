@@ -68,7 +68,7 @@ def service_url():
 
 
 def check(url):
-    lines = [f"凭据文件：{'存在' if SERVICE_FILE.is_file() else '缺失（先运行 workbench.py 或 start-workbench.ps1）'}"]
+    lines = [f"凭据文件：{'存在' if SERVICE_FILE.is_file() else '缺失（先启动 start-desktop.bat 或运行 workbench_v2.py）'}"]
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(url.rstrip("/") + "/api/health", timeout=3) as response:

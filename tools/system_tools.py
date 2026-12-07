@@ -24,7 +24,7 @@ from tools.project_manager import (
     _atomic_text,
     _within,
 )
-from core.operation_guard import model_operation, serialized_operation
+from core.operation_guard import model_operation, serialized_operation, workflow_operation
 from core.proposal_diagram import (
     StructureDiagramError,
     describe_structure_diagram,
@@ -1307,10 +1307,14 @@ zemax_confirm_design_proposal = proposal_confirmation(zemax_confirm_design_propo
 for _name in ("zemax_new_file", "zemax_load_template"):
     globals()[_name] = model_operation(globals()[_name])
 for _name in (
-    "zemax_system_info", "zemax_set_project", "zemax_get_project", "zemax_save_file",
-    "zemax_list_projects", "zemax_load_file", "zemax_get_system_data",
-    "zemax_register_design_proposal", "zemax_audit_requirements", "get_current_design_proposal",
-    "zemax_confirm_design_proposal",
+    "zemax_system_info", "zemax_set_project", "zemax_save_file",
+    "zemax_load_file", "zemax_get_system_data",
+    "zemax_register_design_proposal", "zemax_confirm_design_proposal",
 ):
     globals()[_name] = serialized_operation(globals()[_name])
+for _name in (
+    "zemax_get_project", "zemax_list_projects",
+    "zemax_audit_requirements", "get_current_design_proposal",
+):
+    globals()[_name] = workflow_operation(globals()[_name])
 

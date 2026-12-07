@@ -488,3 +488,33 @@ test("return selects with the current other-project context, then saves with the
   assert.deepEqual(calls[0], ["select", "a", {}, active.context, "s"]);
   assert.deepEqual(calls[1], ["save", "a", editor.draft, returned.context, "s"]);
 });
+
+test("overlapping refresh calls coalesce into a single inflight read while act supersedes refresh", async () => {
+  const first = deferred();
+  let reads = 0;
+  let state = {};
+  const saved = value(2);
+  const c = new DesignWorkflowClient(
+    {
+      workflow: async (action) => {
+        if (action === "view") {
+          reads++;
+          return first.promise;
+        }
+        return saved;
+      },
+    },
+    (v) => (state = { ...state, ...v }),
+  );
+  c.reset("s");
+  c.current = value(1);
+  const r1 = c.refresh();
+  const r2 = c.refresh();
+  assert.equal(reads, 1);
+  const write = c.act("save", {});
+  await write;
+  first.resolve(value(1));
+  await Promise.all([r1, r2]);
+  assert.equal(state.view, saved);
+  assert.equal(c.refreshing, false);
+});

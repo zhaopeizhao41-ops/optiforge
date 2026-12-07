@@ -348,6 +348,14 @@ export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) 
       return value;
     },
     async workflow(action='view',project_name=null,payload={},expected_workflow=null,expectedInstance=null) {
+      if (action === 'view') {
+        const query = project_name ? `?project_name=${encodeURIComponent(project_name)}` : '';
+        const result = await request(`/api/workflow${query}`, { read: true });
+        if (result?.status !== 'success') throw Object.assign(new Error(result?.message || '流程操作未完成'), { code: result?.code });
+        check(result.workflow_schema_version === 1 && result.context && result.draft && result.tasks, '流程数据版本不兼容');
+        check(!expectedInstance || result.service_instance_id === expectedInstance, '服务实例已改变，请重新读取后核对');
+        return result;
+      }
       const state=await request('/api/state',{read:true});
       check(!expectedInstance || expectedInstance===state.service_instance_id,'服务实例已改变，请重新读取后核对');
       const value=await request('/api/tool',{method:'POST',headers:{'Content-Type':'application/json'},

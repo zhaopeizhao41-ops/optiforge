@@ -138,14 +138,16 @@ pip install -r requirements.txt
 ```powershell
 cd frontend; npm ci; npm run build; cd ..
 .\start-desktop.bat          # 正式模式（对接原生 Zemax + 内置多 Agent 抽屉）
+.\start-desktop-optiland.bat # 独立计算模式（Optiland 物理引擎，脱离 Zemax 完成全流程计算与出图）
 .\start-desktop-demo.bat     # 零 Zemax 隔离体验模式（离线体验全部交互界面）
 ```
 
 或使用 PowerShell 脚本传参启动：
 
 ```powershell
-.\start-desktop.ps1 -Demo -SkipBuild     # 离线演示模式
-.\start-desktop.ps1                      # 连接本地 Zemax OpticStudio 启动完整桌面端
+.\start-desktop.ps1 -Demo -SkipBuild               # 离线演示模式
+.\start-desktop.ps1 -Engine optiland -SkipBuild    # Optiland 独立计算引擎桌面模式
+.\start-desktop.ps1                                # 连接本地 Zemax OpticStudio 启动完整桌面端
 ```
 
 ### 方式二：接入 OptiForge MCP（纯无头或双端同步）

@@ -2,7 +2,7 @@
 
 The Agent app starts this file instead of server.py. If the workbench left a
 credential file in ``output/workbench_service/service.json`` (written by
-workbench.py / start-workbench.ps1), its loopback URL is exported as
+workbench_v2.py / start-desktop.ps1), its loopback URL is exported as
 OPTIFORGE_SERVICE_URL / OPTIFORGE_SERVICE_FILE before server.py imports, so
 every tool runs against the same engine the browser shows. Without a credential
 file the process runs exactly like server.py: an independent native session with
@@ -11,12 +11,17 @@ no workbench views (optiforge_* tools report WORKBENCH_CONFIG_MISSING).
 This only *reads* the credential file. It prints no token and never starts,
 stops or reconfigures a service.
 """
+import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parent
+if importlib.util.find_spec("mcp") is None:
+    _base_site = Path(sys.base_prefix) / "Lib" / "site-packages"
+    if _base_site.is_dir() and str(_base_site) not in sys.path:
+        sys.path.append(str(_base_site))
 SERVICE_FILE = ROOT / "output" / "workbench_service" / "service.json"
 
 
@@ -32,8 +37,9 @@ def _alive(url: str) -> bool:
     """
     import urllib.request
     try:
+        target = "http://127.0.0.1:" + url[len("http://localhost:"):] if url.startswith("http://localhost:") else url
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(url.rstrip("/") + "/api/health", timeout=HEALTH_TIMEOUT_S) as response:
+        with opener.open(target.rstrip("/") + "/api/health", timeout=HEALTH_TIMEOUT_S) as response:
             health = json.load(response)
     except Exception:
         return False

@@ -274,6 +274,23 @@ class WorkbenchState:
                 self._event("state_changed", self.pending.get(operation_id))
             return self._context()
 
+    def publish_workflow_metadata(self, active_project, proposal_confirmed, operation_id=None):
+        """Update only workflow-owned metadata without disturbing native snapshots."""
+        confirmed = bool(proposal_confirmed)
+        with self.condition:
+            old = self.data
+            if old.get("active_project") == active_project and old.get("proposal_confirmed") is confirmed:
+                return self._context()
+            old["active_project"] = active_project
+            old["proposal_confirmed"] = confirmed
+            old["state_version"] += 1
+            context = {**self._context(), "model_revision": old["model_revision"]}
+            if old.get("snapshot"):
+                old["snapshot_context"] = context
+                old["snapshot"]["sync"] = context
+            self._event("state_changed", self.pending.get(operation_id) if operation_id else None)
+            return self._context()
+
     def publish_task_changes(self, tasks):
         """Publish bounded task_changed notifications from public task objects.
 

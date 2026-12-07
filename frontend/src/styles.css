@@ -25,7 +25,9 @@
   --st-backdrop: #20262c35;
   color-scheme: light;
   color: var(--st-text);
-  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-family: var(--st-font-sans);
+  font-size: 15px;
+  line-height: 1.58;
   -webkit-font-smoothing: antialiased;
   text-align: left;
   isolation: isolate;
@@ -89,7 +91,7 @@
 #optiforge-soft-studio .studio-icon-button { width: 36px; height: 36px; min-width: 36px; min-height: 36px; padding: 0; border-radius: 12px; }
 #optiforge-soft-studio .studio-icon-button > span { display: inline-flex; }
 #optiforge-soft-studio .studio-topbar { height: 78px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 24px; padding: 0 38px; }
-#optiforge-soft-studio .studio-brand { display: flex; align-items: center; gap: 10px; font-size: 18px; letter-spacing: -.55px; font-weight: 600; white-space: nowrap; }
+#optiforge-soft-studio .studio-brand { display: flex; align-items: center; gap: 10px; font-size: 18px; letter-spacing: -0.02em; font-weight: var(--st-weight-strong); white-space: nowrap; }
 #optiforge-soft-studio .studio-brand-mark { width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--st-accent); background: radial-gradient(ellipse at 50% 50%, var(--st-accent-soft) 30%, transparent 34%); box-shadow: inset 0 0 0 5px var(--st-panel); flex-shrink: 0; }
 #optiforge-soft-studio .studio-navigation { display: flex; padding: 4px; background: var(--st-tint); border-radius: 25px; gap: 1px; }
 #optiforge-soft-studio .studio-navigation .studio-button { min-width: 77px; min-height: 36px; padding: 6px 18px; border-radius: 20px; font-size: 14px; line-height: 20px; }
@@ -100,7 +102,7 @@
 #optiforge-soft-studio .studio-design-page,
 #optiforge-soft-studio .studio-analysis-page { max-width: 1420px; padding: 25px 38px 0; margin: 0 auto; }
 #optiforge-soft-studio .studio-page-heading { display: flex; align-items: end; margin-bottom: 24px; min-height: 46px; }
-#optiforge-soft-studio h1 { font-size: 28px; line-height: 1.35; font-weight: 500; letter-spacing: -.8px; }
+#optiforge-soft-studio h1 { font-size: 28px; line-height: 1.35; font-weight: var(--st-weight-strong); letter-spacing: -0.015em; text-rendering: optimizeLegibility; }
 #optiforge-soft-studio .studio-design-board { display: grid; grid-template-columns: minmax(0, 1fr) 256px; background: var(--st-panel); border: 1px solid color-mix(in srgb, var(--st-line) 72%, transparent); border-radius: 26px; box-shadow: var(--st-shadow); height: 476px; position: relative; }
 #optiforge-soft-studio .studio-design-board.is-focused { grid-template-columns: 1fr; }
 #optiforge-soft-studio .studio-canvas-panel { display: flex; flex-direction: column; min-width: 0; position: relative; padding: 22px 24px 17px; overflow: hidden; }
@@ -116,7 +118,7 @@
 #optiforge-soft-studio .studio-axis { stroke: var(--st-line); stroke-width: 1; }
 #optiforge-soft-studio .studio-glass-edge { stroke: var(--st-edge); stroke-width: 1.2; }
 #optiforge-soft-studio .studio-image-plane { stroke: var(--st-muted); stroke-width: 1.2; opacity: .65; }
-#optiforge-soft-studio .studio-scene-label { font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--st-muted); }
+#optiforge-soft-studio .studio-scene-label { font-family: var(--st-font-sans); font-size: 13px; font-variant-numeric: tabular-nums; fill: var(--st-muted); }
 #optiforge-soft-studio .studio-scene-targets { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
 #optiforge-soft-studio .studio-surface-hit { position: absolute; width: 44px; height: 65%; padding: 0; translate: -50% -50%; pointer-events: auto; border-radius: 24px; min-height: 0; }
 #optiforge-soft-studio .studio-surface-hit:hover { background: color-mix(in srgb, var(--st-accent) 4%, transparent); }
@@ -137,7 +139,7 @@
 #optiforge-soft-studio .studio-inspector { margin: 25px 0; padding: 0 26px; border-left: 1px solid var(--st-line); min-width: 0; display: flex; flex-direction: column; }
 #optiforge-soft-studio .studio-section-title { color: var(--st-muted); font-size: 14px; margin-bottom: 24px; }
 #optiforge-soft-studio .studio-object-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-#optiforge-soft-studio .studio-object-button { font-size: 24px; line-height: 1.25; padding: 0 8px 0 0; gap: 13px; border-radius: 8px; min-height: 36px; letter-spacing: -1px; }
+#optiforge-soft-studio .studio-object-button { font-size: 24px; line-height: 1.25; padding: 0 8px 0 0; gap: 13px; border-radius: 8px; min-height: 36px; letter-spacing: -0.01em; }
 #optiforge-soft-studio .studio-object-button > svg { color: var(--st-muted); }
 #optiforge-soft-studio .studio-stepper { display: flex; gap: 2px; color: var(--st-muted); }
 #optiforge-soft-studio .studio-stepper .studio-icon-button { width: 36px; height: 36px; min-width: 36px; min-height: 36px; padding: 0; border-radius: 9px; }
@@ -149,10 +151,10 @@
 #optiforge-soft-studio .studio-surface-menu .studio-button[aria-pressed="true"] { color: var(--st-accent); background: var(--st-accent-soft); }
 #optiforge-soft-studio .studio-properties { display: flex; flex-direction: column; gap: 22px; font-variant-numeric: tabular-nums; }
 #optiforge-soft-studio .studio-properties dt { font-size: 14px; color: var(--st-muted); margin-bottom: 6px; }
-#optiforge-soft-studio .studio-property-value { display: flex; gap: 8px; align-items: baseline; font-size: 20px; font-weight: 400; line-height: 1.2; letter-spacing: -.55px; min-height: 26px; }
+#optiforge-soft-studio .studio-property-value { display: flex; gap: 8px; align-items: baseline; font-size: 20px; font-weight: var(--st-weight-strong); line-height: 1.2; letter-spacing: -0.015em; min-height: 26px; }
 #optiforge-soft-studio .studio-properties > div:first-child .studio-property-value { font-size: 24px; }
 #optiforge-soft-studio .studio-property-value > span { display: inline-block; }
-#optiforge-soft-studio .studio-property-value > .studio-unit { font-size: 13px; font-weight: 400; letter-spacing: 0; color: var(--st-muted); }
+#optiforge-soft-studio .studio-property-value > .studio-unit { font-size: 13px; font-weight: var(--st-weight-regular); letter-spacing: 0; color: var(--st-muted); }
 #optiforge-soft-studio .studio-details-button { margin-top: auto; padding: 0; min-height: 36px; justify-content: space-between; color: var(--st-text); font-size: 14px; border-radius: 7px; }
 #optiforge-soft-studio .studio-workspace-footer { height: 68px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 16px; padding: 0 3px; }
 #optiforge-soft-studio .studio-about { grid-column: 3; justify-self: end; color: var(--st-muted); }
@@ -184,7 +186,7 @@
 #optiforge-soft-studio .studio-analysis-plot { height: 338px; position: relative; margin-top: 24px; }
 #optiforge-soft-studio .studio-analysis-plot > svg { position: absolute; width: 100%; height: 100%; }
 #optiforge-soft-studio .studio-analysis-plot text,
-#optiforge-soft-studio .studio-spot-plot text { fill: var(--st-muted); font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+#optiforge-soft-studio .studio-spot-plot text { fill: var(--st-muted); font-family: var(--st-font-sans); font-size: 13px; font-variant-numeric: tabular-nums; }
 #optiforge-soft-studio .studio-chart-grid { stroke: var(--st-line); stroke-width: 1; }
 #optiforge-soft-studio .studio-chart-line { fill: none; stroke: var(--chart-color); stroke-width: 1.8; }
 #optiforge-soft-studio .studio-chart-legend { display: flex; justify-content: center; flex-wrap: wrap; gap: 24px; color: var(--st-muted); font-size: 14px; margin-top: 12px; }
@@ -192,7 +194,7 @@
 #optiforge-soft-studio .studio-spot-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; margin-top: 28px; }
 #optiforge-soft-studio .studio-spot-grid:has(> :only-child) { grid-template-columns: 1fr; }
 #optiforge-soft-studio .studio-spot-pane { min-width: 0; }
-#optiforge-soft-studio .studio-spot-pane h2 { font-size: 16px; font-weight: 500; text-align: center; }
+#optiforge-soft-studio .studio-spot-pane h2 { font-size: 16px; font-weight: var(--st-weight-strong); letter-spacing: -0.01em; text-align: center; }
 #optiforge-soft-studio .studio-spot-plot { height: 290px; position: relative; margin-top: 12px; }
 #optiforge-soft-studio .studio-spot-plot > svg { position: absolute; width: 100%; height: 100%; }
 #optiforge-soft-studio .studio-wavelength-swatch { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
@@ -205,7 +207,7 @@
 #optiforge-soft-studio .studio-dialog { color: var(--st-text); background: var(--st-panel); border: 1px solid var(--st-line); border-radius: 25px; padding: 28px; width: min(440px, calc(100% - 32px)); max-width: 100%; box-shadow: var(--st-popover-shadow); margin: auto; }
 #optiforge-soft-studio .studio-dialog::backdrop { background: var(--st-backdrop); backdrop-filter: blur(8px); }
 #optiforge-soft-studio .studio-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 25px; }
-#optiforge-soft-studio .studio-dialog h2 { font-size: 20px; font-weight: 500; letter-spacing: -.35px; }
+#optiforge-soft-studio .studio-dialog h2 { font-size: 20px; font-weight: var(--st-weight-strong); letter-spacing: -0.01em; }
 #optiforge-soft-studio .studio-modal-label { color: var(--st-muted); font-size: 14px; margin-bottom: 12px; }
 #optiforge-soft-studio .studio-theme-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
 #optiforge-soft-studio .studio-theme-options .studio-button { flex-direction: column; padding: 16px 8px; gap: 10px; border: 1px solid var(--st-line); border-radius: 16px; font-size: 14px; }
@@ -232,7 +234,7 @@
 #optiforge-soft-studio .studio-native-surface { fill: none; stroke: var(--st-edge); stroke-width: 1.2; }
 #optiforge-soft-studio .studio-native-stop { stroke: var(--st-text); stroke-width: 2.5; }
 #optiforge-soft-studio .studio-native-hit { fill: none; stroke: transparent; stroke-width: 18; }
-#optiforge-soft-studio .studio-native-picker { border: 1px solid var(--st-line); background: var(--st-soft); color: var(--st-text); font-size: 14px; font-weight: 500; line-height: 1.4; max-width: 180px; min-width: 0; padding: 4px 8px; border-radius: 8px; cursor: pointer; outline: none; text-overflow: ellipsis; white-space: nowrap; }
+#optiforge-soft-studio .studio-native-picker { border: 1px solid var(--st-line); background: var(--st-soft); color: var(--st-text); font-size: 14px; font-weight: var(--st-weight-regular); line-height: 1.4; max-width: 180px; min-width: 0; padding: 4px 8px; border-radius: 8px; cursor: pointer; outline: none; text-overflow: ellipsis; white-space: nowrap; }
 #optiforge-soft-studio .studio-native-picker:hover { border-color: var(--st-accent); }
 #optiforge-soft-studio .studio-native-picker:focus-visible { border-color: var(--st-accent); box-shadow: 0 0 0 2px var(--st-accent-soft); }
 #optiforge-soft-studio .studio-native-picker option { font-size: 14px; font-weight: normal; background: var(--st-panel); color: var(--st-text); padding: 4px 8px; }
@@ -240,11 +242,11 @@
 #optiforge-soft-studio .studio-analysis-pending { min-height: 390px; display: flex; flex-direction: column; gap: 24px; align-items: center; justify-content: center; color: var(--st-muted); }
 #optiforge-soft-studio .studio-model-dialog { max-height: min(85dvh, 760px); overflow-y: auto; }
 #optiforge-soft-studio .studio-detail-list dd { text-align: end; overflow-wrap: anywhere; min-width: 0; }
-#optiforge-soft-studio .studio-data-heading { font-size: 16px; font-weight: 500; margin: 26px 0 12px; }
+#optiforge-soft-studio .studio-data-heading { font-size: 16px; font-weight: var(--st-weight-strong); letter-spacing: -0.01em; margin: 26px 0 12px; }
 #optiforge-soft-studio .studio-data-table { overflow-x: auto; }
 #optiforge-soft-studio .studio-data-table table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
 #optiforge-soft-studio .studio-data-table th, #optiforge-soft-studio .studio-data-table td { padding: 10px 5px; text-align: end; border-bottom: 1px solid var(--st-line); }
-#optiforge-soft-studio .studio-data-table th { font-weight: 500; color: var(--st-muted); }
+#optiforge-soft-studio .studio-data-table th { font-weight: var(--st-weight-regular); font-size: 13px; color: var(--st-muted); }
 #optiforge-soft-studio .studio-refresh-active { animation: studio-sync-turn .85s linear infinite; }
 @media (max-width: 850px) {
   #optiforge-soft-studio .studio-native-picker { max-width: 140px; }

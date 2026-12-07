@@ -1,9 +1,29 @@
 """One operation boundary for MCP handlers and direct Python tool calls."""
 from functools import wraps
 import inspect
+import threading
 
 from core.input_validation import validate_arguments
 from core.zos_session import ZOSSession
+
+WORKFLOW_LOCK = threading.RLock()
+
+
+def workflow_operation(fn):
+    """Serialize non-native workflow/knowledge operations without touching ZOS lock."""
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with WORKFLOW_LOCK:
+            try:
+                bound = signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                validate_arguments(fn.__name__, bound.arguments)
+                return fn(*args, **kwargs)
+            except Exception as error:
+                return {"status": "error", "message": str(error), **({"code": error.code} if hasattr(error, "code") else {})}
+    return wrapped
 
 
 def serialized_operation(fn):

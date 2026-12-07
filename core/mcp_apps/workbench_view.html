@@ -6,12 +6,14 @@
 <title>OptiForge 工作台视图</title>
 <style>
   /* Own fallbacks; host style variables override when provided. */
+  @font-face { font-family:"OptiForge Latin"; src:local("Inter Regular"),local("Inter"),local("Segoe UI Variable Text"),local("Segoe UI"),local("SF Pro Text"),local("Helvetica Neue"); font-weight:400; font-style:normal; size-adjust:96%; unicode-range:U+0000-024F,U+0370-03FF,U+2000-206F,U+2190-22FF,U+FEFF,U+FFFD; }
+  @font-face { font-family:"OptiForge Latin"; src:local("Inter SemiBold"),local("Segoe UI Variable Text Semibold"),local("Segoe UI Semibold"),local("SF Pro Text Semibold"),local("Helvetica Neue Medium"); font-weight:500 600; font-style:normal; size-adjust:96%; unicode-range:U+0000-024F,U+0370-03FF,U+2000-206F,U+2190-22FF,U+FEFF,U+FFFD; }
   :root { color-scheme: light dark; --bg:#ffffff; --text:#202429; --muted:#626970; --line:#dfe3e6; --soft:#f2f3f4; --accent:#2a78d6;
-    --pass:#1a7f37; --fail:#b42318; --warn:#9a6700; font-family: var(--font-sans, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif); }
+    --pass:#1a7f37; --fail:#b42318; --warn:#9a6700; font-family: var(--font-sans, "OptiForge Latin", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif); text-autospace: normal; }
   :root[data-theme="dark"] { --bg:#1d2125; --text:#edf0f2; --muted:#adb6bd; --line:#3b434a; --soft:#2b3035; --accent:#6da7ec;
     --pass:#5aca9b; --fail:#ff7b82; --warn:#e3b341; }
   html, body { margin:0; background:var(--color-background-primary, var(--bg)); color:var(--color-text-primary, var(--text)); }
-  body { font-size:14px; line-height:1.55; }
+  body { font-size:14px; line-height:1.58; -webkit-font-smoothing:antialiased; }
   main { padding:14px 16px 16px; display:grid; gap:12px; }
   header { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; justify-content:space-between; }
   h1 { font-size:15px; font-weight:600; margin:0; }
@@ -28,10 +30,10 @@
   .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:8px; }
   .tile { padding:10px 12px; border-radius:10px; background:var(--soft); display:grid; gap:2px; }
   .tile span, .tile em { font-size:12px; color:var(--muted); font-style:normal; }
-  .tile strong { font-size:18px; font-weight:500; font-variant-numeric:tabular-nums; }
+  .tile strong { font-size:18px; font-weight:600; font-variant-numeric:tabular-nums; }
   table { width:100%; border-collapse:collapse; font-size:12px; font-variant-numeric:tabular-nums; }
   th, td { text-align:left; padding:5px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
-  th { color:var(--muted); font-weight:500; }
+  th { color:var(--muted); font-weight:400; }
   .scroll { overflow-x:auto; }
   .verdict { display:inline-block; padding:0 6px; border-radius:6px; font-size:11px; border:1px solid currentColor; }
   .v-PASS { color:var(--pass); } .v-FAIL, .v-ERROR { color:var(--fail); } .v-WARN { color:var(--warn); } .v-INFO { color:var(--muted); }

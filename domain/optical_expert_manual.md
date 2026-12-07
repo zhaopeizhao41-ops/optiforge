@@ -649,7 +649,7 @@ Comment 写 "grating" 的 Standard 面只是一个平面镜：**整个光谱仪�
 
 ### 11.12 深孔车削退刀槽、灵敏元件内框调心与 2D 工程制图零碰撞门禁
 
-> **实践来源（多组光学中继 CNC 工艺与全套工程图全量核查）**：在将多组扫描中继系统重构为可加工光机图纸过程中，排查并彻底修复了四类高发共性问题，现已全面回写固化至 `tools/solidworks_assembly_tools.py`、`tools/cad_export_tools.py` 与 `tests/test_optomech_and_solidworks_cad.py`：
+> **实践来源（SL20+TL100 CNC 工艺与 19 张全套工程图全量核查）**：在将 `nikon16x_830nm_scan_relay_v5` 重构为可加工光机图纸过程中，排查并彻底修复了三类高发共性问题，现已全面回写固化至 `tools/solidworks_assembly_tools.py`、`tools/cad_export_tools.py` 与 `tests/test_optomech_and_solidworks_cad.py`：
 
 1. **内螺纹 `GB/T 3` 可车削退刀槽宽与凸锥面 `DIN 509 Form E` 无倒扣纪律**：
    - 盲端内细牙螺纹（如 `M23×0.5`、`M33×0.5`）终点必须依据 `GB/T 3` 预留宽度 **$\ge 2.5 \sim 3P$（`P=0.5 mm` 时取 `1.3 \sim 1.4 mm`）** 的整幅退刀槽，严禁仅留 `0.1 \sim 0.25 mm` 不可车削微缝导致压圈旋不到位或螺纹刀撞肩；
@@ -669,18 +669,18 @@ Comment 写 "grating" 的 Standard 面只是一个平面镜：**整个光谱仪�
    - **三维剖切展示图与二维原理剖视图一致性**：`270°` 剖视三维渲染的剖口象限必须精确朝向相机坐标系（并经凹多边形三角剖分正确封闭端面），全中继总图须显示光束包络；报告与 RFQ 中的 `2D` 原理剖面图必须直接消费同一套三维元件轮廓 JSON，按真实位置冲出镜筒径向螺孔/注胶孔并叠加紧定顶丝轮廓，严禁出现“总装图有孔而原理剖面/三维图外壳盲死无孔”的图文矛盾。
 4. **外购成品紧固件优先、多供应商询价中立与示意图排版边界零溢出纪律（COTS Set Screws, Vendor-Neutral RFQ & Figure Bounds Audit）**：
    - **优先选用市售标准紧定螺钉（`build_cots_set_screw_profiles`）**：禁止为调心顶丝自设非标微细牙（如 `M2.5×0.35`）逼迫供应商小批量打样定制；必须从 `COTS_SET_SCREW_CATALOG`（`GB/T 77 / DIN 913 / ISO 4026` 粗牙平端内六角紧定螺钉，如 `M2.5×4` `P=0.45 mm`、`M3×4` `P=0.50 mm`，黄铜 `H59/C3604` 或 `304`+尼龙/铜平端现货）选型并校核埋深（严禁高出光滑 `h6` 外圆）；三维 SolidWorks/STEP 与 Blender 须按相位锁定的标准公制 `60°` 内外螺纹及内六角沉孔（`>= 0.025 mm` 牙侧间隙）实体化建模，杜绝光杆圆柱敷衍；
-   - **多厂商 RFQ 禁止绑定单一供应商样板号**：对外报价技术书（RFQ）及通用光学零件图应以国标光圈/曲率公差（`N=3, ΔN=0.5`）为核心约束，明示“允许各厂家匹配自有现货样板并提交复核”，严禁写死任何单一供应商专有样板库编号；
+   - **多厂商 RFQ 禁止绑定单一供应商样板号**：对外报价技术书（RFQ）及通用光学零件图应以国标光圈/曲率公差（`N=3, ΔN=0.5`）为核心约束，明示“允许各厂家匹配自有现货样板并提交复核”，严禁写死单一供应商（如 `BTMT/创思致烨` 等）专有样板库编号；
    - **光学与光机示意图须标全透镜代号、完整轴向间隔链且通过边界防溢出审计（`audit_matplotlib_figure_text_bounds` / `fit_annotations_inside_axes`）**：所有剖面图与布局图必须清晰标注每片透镜代号（`L1..Ln`）及“顶点-空气隙-中心厚”连续标注链，并在保存前用 `fit_annotations_inside_axes` / `audit_matplotlib_figure_text_bounds` 强制校验全部引线与文字位于坐标框内部零裁剪。
-5. **子午轮廓零壁厚顶穿前置门禁、SolidWorks COM 命名隔离与表格单元溢框审计**：
+5. **子午轮廓零壁厚顶穿前置门禁、SolidWorks COM 命名隔离与表格单元溢框审计（Nikon CFI75 LWD 16X W 案例升级）**：
    - **离线子午轮廓几何门禁（`validate_meridional_polygon` / `assert_valid_meridional_polygon` / `simplify_collinear_vertices`）**：在调用 SolidWorks `FeatureRevolve2` 之前离线拦截负半径、退化面积、微短边、自交与非相邻边零壁厚顶穿（例如内腔拐角恰好落在外锥斜面上导致零壁厚失败），并同步去除共线冗余顶点；
    - **SolidWorks COM 隔离与多轴支持**：`build_solidworks_assembly_files` 使用 `DispatchEx` 启动独立实例，旋转特征统一加 `Feat_` 前缀避免与 `IBody2.Name` 冲突并在末尾用 `GetBodies2` 重绑，且支持 `revolution_axis="x"` / `"y"`；
-   - **接口与制图审计扩展**：`zemax_generate_mount_interface` 新增 `M32x0.75`（大口径显微物镜标准接口，OD `35.0 mm`）；`tools/cad_export_tools.py` 将 Matplotlib `font.sans-serif` 首选切为 `Microsoft YaHei`（消除 `STSong` 粗体缺失告警，保留 DXF `STSONG.TTF` 国标字体），同时在 `audit_matplotlib_figure_text_bounds` 中新增 `ax.tables` 单元格文字边界溢框校验。
-6. **SolidWorks 2025 COM 基准面偏置、特征切除极性与多轴包围盒自进化**：
-   - **偏置基准面反转标志与空草图防误删（`create_sw_offset_ref_plane` / `SW_REFPLANE_OPTION_FLIP = 256`）**：`IFeatureManager.InsertRefPlane` 中 `2` 为 `Parallel` 而非反转，传入 `8 | 2` 会失败且负距离 `InsertRefPlane(8, -d)` 会静默坍缩到 `0`（目标焦面基准面会因此滞留在 `Y=0` 而非目标偏置平面）；必须使用 `8 | 256` 并在 `ModelToSketchTransform.ArrayData` 中校验目标点残差 `< 1e-5 m`，同时在清理临时草图前判断 `GetTypeName2 == "ProfileFeature"`，避免 SolidWorks 自动销毁空草图后 `EditDelete()` 误删新建基准面；
+   - **接口与制图审计扩展**：`zemax_generate_mount_interface` 新增 `M32x0.75`（Nikon CFI75 大口径物镜标准接口，OD `35.0 mm`）；`tools/cad_export_tools.py` 将 Matplotlib `font.sans-serif` 首选切为 `Microsoft YaHei`（消除 `STSong` 粗体缺失告警，保留 DXF `STSONG.TTF` 国标字体），同时在 `audit_matplotlib_figure_text_bounds` 中新增 `ax.tables` 单元格文字边界溢框校验。
+6. **SolidWorks 2025 COM 基准面偏置、特征切除极性与多轴包围盒自进化（SS9107-5Y / STRS8K 振镜与 CFI75 焦面复盘）**：
+   - **偏置基准面反转标志与空草图防误删（`create_sw_offset_ref_plane` / `SW_REFPLANE_OPTION_FLIP = 256`）**：`IFeatureManager.InsertRefPlane` 中 `2` 为 `Parallel` 而非反转，传入 `8 | 2` 会失败且负距离 `InsertRefPlane(8, -d)` 会静默坍缩到 `0`（原 `CFI75_LWD_16X_W.SLDPRT` 中 `Focal_Plane_WD3mm` 因此滞留在 `Y=0` 而非 `Y=-75 mm`）；必须使用 `8 | 256` 并在 `ModelToSketchTransform.ArrayData` 中校验目标点残差 `< 1e-5 m`，同时在清理临时草图前判断 `GetTypeName2 == "ProfileFeature"`，避免 SolidWorks 自动销毁空草图后 `EditDelete()` 误删新建基准面；
    - **斜基准面、纯 NumPy 矩阵映射与切除方向极性统一（`create_sw_angled_ref_plane` / `decode_sw_math_transform` / `resolve_sw_feature_flip_dir`）**：3 参数 `CreatePlaneAtAngle3(angle_rad, flip, True)` 构建角度基准面；以纯 NumPy 解码 `IMathTransform.ArrayData` 绕开 `win32com` 下 `GetMathUtility()` 的 COM `RPC_E_SERVERFAULT`；严格区分 `FeatureExtrusion2`（`Dir=False` 沿 `+n_sk`）与 `FeatureCut4`（`Dir=False` 沿 `-n_sk`）相反极性；
    - **Y 轴旋转包围盒换算与三轴 AABB 裁剪（`extract_body_axis_bounds_mm` / `aabb_boxes_overlap` / `verify_sw_part_opendoc6`）**：修正 `build_solidworks_assembly_files(..., revolution_axis="y")` 的 `sw_z_bounds_mm` / `sw_r_outer_mm` 取用 Y 轴坐标、干涉检测补全 X/Y/Z 全三轴 AABB 裁剪，并固化中文路径 `.SLDPRT` 的 `OpenDoc6` 回读核验接口。
 
-### 11.13 机械工程图审查规范与 ISO 286-2 / GB/T 1182 / GB/T 4458.4 自动化门禁
+### 11.13 机械工程图审查规范与 ISO 286-2 / GB/T 1182 / GB/T 4458.4 自动化门禁（SL20/TL100 与 5E5G 机械工程师红线复盘）
 
 1. **ISO 286-2:2010 / GB/T 1800.2 尺寸公差动态查表与混标拦截（`tools/mechanical_tools.py`）**：
    - 全仓库覆盖 `(0, 500] mm` 标准分段与 `IT5..IT8`、`H/h/g/f` 常用基孔/基轴制偏差表（`lookup_iso286_deviations_mm`、`format_iso286_deviation_str`、`validate_iso286_fit_notation`）；

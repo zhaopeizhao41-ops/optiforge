@@ -6,10 +6,10 @@ proposal is still required before a caller invokes the explicit confirm action.
 
 from typing import Any, Dict, Optional
 from core import design_workflow as flow
-from core.operation_guard import serialized_operation
+from core.operation_guard import workflow_operation
 
 
-@serialized_operation
+@workflow_operation
 def zemax_design_workflow(
     action: str = "view",
     project_name: Optional[str] = None,
@@ -20,7 +20,7 @@ def zemax_design_workflow(
 
     Always view first and pass its exact context as expected_workflow on writes.
     select: {create}; save: {system_type,specs,sources,user_prompt,constraints};
-    audit: {}; submit: {request_id,kind,user_text,target?,expected_model?};
+    audit: {}; submit: {request_id,kind,user_text,target?};
     confirm: {request_id} explicitly approves this version AND queues model handoff;
     retry: {request_id,version}. Confirm ONLY after explicit human approval.
     milestone_start: {request_id,version,lease_token,stage_id,attempt_id,note};
@@ -35,9 +35,6 @@ def zemax_design_workflow(
     no proposal authorization or model is required.
     Milestone status is needs_review/failed, never optical acceptance or execution.
     submit kinds: initial_proposal, proposal_revision, surface_question.
-    surface_question target: {kind:"surface",index} or {kind:"context",anchors:[1..12]};
-    anchor = {kind:"surface",index} | {kind:"analysis",tab,result_id,field?} |
-    {kind:"stage",stage}, each with an optional comment (<=2000 chars).
     A pending task has not been delivered to or accepted by any Agent host.
     """
     flow.require(
@@ -82,7 +79,7 @@ def zemax_design_workflow(
     raise flow.WorkflowError("WORKFLOW_INPUT_INVALID", "未知流程操作")
 
 
-@serialized_operation
+@workflow_operation
 def zemax_list_design_tasks(
     project_name: str, history: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -100,7 +97,7 @@ def zemax_list_design_tasks(
     return design_task_history.list_history(project_name, history, source, flow.MODEL_REFERENCE.get())
 
 
-@serialized_operation
+@workflow_operation
 def zemax_claim_design_task(
     project_name: str,
     request_id: str,
@@ -124,7 +121,7 @@ def zemax_claim_design_task(
     )
 
 
-@serialized_operation
+@workflow_operation
 def zemax_update_design_task(
     project_name: str,
     request_id: str,

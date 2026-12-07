@@ -31,6 +31,7 @@ def succeeded(result):
 class EngineWorker:
     def __init__(self, registry=None, *, effects=None, capture=None, metadata=None, state=None, trace=None, analysis=None, native_enabled=True):
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="optiforge-engine")
+        self.workflow_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="optiforge-workflow")
         self.registry = registry
         self.native_enabled = native_enabled
         self.effects = effects
@@ -57,11 +58,19 @@ class EngineWorker:
             "session_identity": fake_session, "recovery_error": None})
 
     def _registry(self):
-        if self.registry is None:
-            import tools
-            check_tool_coverage(tools.__all__)
-            self.registry = {name: getattr(tools, name) for name in tools.__all__}
-        return self.registry
+        with self.submit_lock:
+            if self.registry is None:
+                import tools
+                check_tool_coverage(tools.__all__)
+                self.registry = {name: getattr(tools, name) for name in tools.__all__}
+            return self.registry
+
+    @staticmethod
+    def _is_fast_lane(name, arguments):
+        if name == "zemax_design_workflow":
+            action = (arguments or {}).get("action", "view")
+            return action in {None, "view", "milestone_artifact", "milestone_quality_artifact"}
+        return name in {"zemax_list_design_tasks", "zemax_audit_requirements", "zemax_lookup_manual", "zemax_list_projects"}
 
     def _effect(self, name):
         return (self.effects or {}).get(name, TOOL_EFFECTS.get(name, ToolEffect()))
@@ -81,9 +90,61 @@ class EngineWorker:
                 future.set_result(self._envelope({"status": "error", "code": "WORKBENCH_BUSY",
                                                  "message": "工程任务队列已满或服务正在停止，请稍后读取状态。"}))
                 return None, future
-            future = self.executor.submit(self._execute, operation_id, name, deepcopy(arguments or {}),
-                                          deepcopy(expected_context))
+            pool = self.workflow_executor if self._is_fast_lane(name, arguments) else self.executor
+            future = pool.submit(self._execute, operation_id, name, deepcopy(arguments or {}),
+                                 deepcopy(expected_context))
             return operation_id, future
+
+    def read_workflow_view(self, project_name=None):
+        """Read the authoritative workflow view on the fast lane without queueing task/event churn."""
+        with self.submit_lock:
+            if self.closed:
+                return {"status": "error", "code": "WORKBENCH_BUSY", "message": "工程服务正在停止"}
+            future = self.workflow_executor.submit(self._read_workflow_view_sync, project_name)
+        return future.result()
+
+    def _read_workflow_view_sync(self, project_name=None):
+        from core.design_milestones import OBSERVATION
+        from core.design_workflow import MODEL_REFERENCE
+        registry = self._registry()
+        function = registry.get("zemax_design_workflow")
+        if function is None:
+            return {"status": "error", "code": "UNKNOWN_TOOL", "message": "未知工具"}
+        arguments = {"action": "view", "project_name": project_name}
+        try:
+            bound = inspect.signature(function).bind(**arguments)
+            bound.apply_defaults()
+            if getattr(function, "__module__", "").startswith("tools."):
+                from core.input_validation import validate_arguments
+                validate_arguments("zemax_design_workflow", bound.arguments)
+        except (TypeError, ValueError, KeyError) as error:
+            return {"status": "error", "message": str(error)}
+        cached = self.state.read()
+        model_ref = (
+            {k: cached[k] for k in ("service_instance_id", "model_id", "model_revision", "model_project")}
+            | {"configuration": cached["snapshot"]["model"].get("configuration")}
+        ) if cached.get("snapshot") and cached.get("context_valid") else None
+        token = MODEL_REFERENCE.set(model_ref)
+        observation_token = OBSERVATION.set(self.state.workflow_observation())
+        try:
+            result = json_safe(function(**arguments))
+            if succeeded(result) and isinstance(result, dict):
+                result["service_instance_id"] = cached["service_instance_id"]
+                from tools.project_manager import get_active_project_name
+                from tools.system_tools import get_current_design_proposal
+                active = get_active_project_name()
+                proposal = get_current_design_proposal()
+                self.state.publish_workflow_metadata(
+                    active,
+                    proposal.get("user_confirmed_to_simulate") is True,
+                )
+            return result
+        except Exception as error:
+            return {"status": "error", "message": str(error),
+                    **({"code": error.code} if hasattr(error, "code") else {})}
+        finally:
+            OBSERVATION.reset(observation_token)
+            MODEL_REFERENCE.reset(token)
 
     def call_envelope(self, name, arguments=None, *, expected_context=None, source="mcp"):
         return self.submit(name, arguments, expected_context=expected_context, source=source)[1].result()
@@ -393,35 +454,6 @@ class EngineWorker:
         if self.trace_blocked:
             raise NativeOwnershipError(self.trace_blocked)
 
-    def _check_question_anchors(self, target, cached, model_ref):
-        """Check every anchor of an Agent question against the model the workbench shows.
-
-        The shape check is the workflow's own; this adds what only the service knows:
-        the surface exists, and an analysis anchor names a cached result of this very
-        model (identity, revision and configuration) that contains the tab and field.
-        """
-        from core.design_workflow import FIELD_TABS, require, validate_question_target
-        from core.workbench_analysis_history import summary
-        anchors = validate_question_target(target)
-        snapshot = cached.get("snapshot")
-        require(bool(model_ref) and isinstance(snapshot, dict), "WORKFLOW_TARGET_STALE", "当前没有可提问的模型，请先载入或刷新模型")
-        surfaces = {surface["index"] for surface in snapshot["model"]["surfaces"]}
-        identity = ("service_instance_id", "model_id", "model_revision", "model_project", "configuration")
-        for position, anchor in enumerate(anchors, start=1):
-            if anchor["kind"] == "surface":
-                require(anchor["index"] in surfaces, "WORKFLOW_TARGET_STALE", f"锚点 {position}：S{anchor['index']} 不属于当前模型")
-            elif anchor["kind"] == "analysis":
-                result = self.state.get_analysis(anchor["result_id"])
-                entry = summary(result, model_ref["service_instance_id"], model_ref["model_project"], anchor["result_id"]) if result else None
-                require(entry is not None, "WORKFLOW_TARGET_STALE", f"锚点 {position}：分析结果已淘汰或不属于当前工程，请重新分析后再加入")
-                require(all(entry["source"].get(key) == model_ref[key] for key in identity),
-                        "WORKFLOW_TARGET_STALE", f"锚点 {position}：分析结果来自另一模型修订或配置，请重新分析后再加入")
-                settings = entry["settings"]
-                require(anchor["tab"] == "overview" or anchor["tab"] in settings["analyses"],
-                        "WORKFLOW_TARGET_INVALID", f"锚点 {position}：该分析结果不含 {anchor['tab']}")
-                require("field" not in anchor or anchor["tab"] in FIELD_TABS and anchor["field"] in settings["fields"],
-                        "WORKFLOW_TARGET_INVALID", f"锚点 {position}：该分析结果不含视场 F{anchor.get('field')}")
-
     def _capture(self):
         self._require_native_ownership()
         if self.capture:
@@ -564,7 +596,9 @@ class EngineWorker:
                             model_ref=({k:cached[k] for k in ("service_instance_id","model_id","model_revision","model_project")}
                                        | {"configuration":cached["snapshot"]["model"].get("configuration")}) if cached.get("snapshot") and cached.get("context_valid") else None
                             if name=="zemax_design_workflow" and arguments.get("action")=="submit" and arguments.get("payload",{}).get("kind")=="surface_question":
-                                self._check_question_anchors(arguments["payload"].get("target"), cached, model_ref)
+                                index=arguments["payload"].get("target",{}).get("index")
+                                if not model_ref or not any(s["index"]==index for s in cached["snapshot"]["model"]["surfaces"]):
+                                    raise ValueError("目标表面不属于当前可用模型")
                             token=MODEL_REFERENCE.set(model_ref)
                             from core.design_milestones import OBSERVATION
                             observation_token = OBSERVATION.set(self.state.workflow_observation())
@@ -589,11 +623,11 @@ class EngineWorker:
                                     from tools.system_tools import get_current_design_proposal
                                     active=get_active_project_name()
                                     proposal=get_current_design_proposal()
-                                    snapshot=cached.get("snapshot")
-                                    self.state.publish(metadata={"active_project":active,"model_project":cached["model_project"],
-                                        "proposal_confirmed":proposal.get("user_confirmed_to_simulate") is True},
-                                        snapshot=snapshot,validity=cached["validity"] if snapshot else "unavailable",
-                                        context_valid=cached["context_valid"],error=cached.get("error"),operation_id=operation_id)
+                                    self.state.publish_workflow_metadata(
+                                        active,
+                                        proposal.get("user_confirmed_to_simulate") is True,
+                                        operation_id=operation_id,
+                                    )
                                 if succeeded(result):
                                     action = arguments.get("action") if name == "zemax_design_workflow" else None
                                     if name == "zemax_design_workflow" and action not in {
@@ -692,3 +726,4 @@ class EngineWorker:
             future = self.executor.submit(close_session)
         future.result()
         self.executor.shutdown(wait=True)
+        self.workflow_executor.shutdown(wait=True)

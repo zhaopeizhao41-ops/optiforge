@@ -104,6 +104,16 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                                          "analysis_schema_version": 1 if self.server.engine.analysis_enabled else None}})
         elif path == "/api/state":
             self._json(self.server.engine.state.read())
+        elif path == "/api/workflow":
+            if not self.server.collaboration_enabled:
+                self._json({"status": "error", "code": "WORKFLOW_UNAVAILABLE", "message": "当前服务未启用工程协作"}, 403)
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+            if set(query) - {"project_name"} or any(len(values) != 1 or not values[0].strip() for values in query.values()):
+                self._json({"status": "error", "code": "WORKFLOW_INPUT_INVALID", "message": "无效的工程查询参数"}, 400)
+                return
+            project_name = query["project_name"][0] if "project_name" in query else None
+            self._json(self.server.engine.read_workflow_view(project_name))
         elif path == "/api/ui/status":
             context = self.server.engine.state.context()
             self._json({

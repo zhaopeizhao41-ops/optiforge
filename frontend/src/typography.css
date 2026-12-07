@@ -1,0 +1,82 @@
+/* Harmonized Latin + CJK typography tokens for mixed optical engineering copy.
+   "OptiForge Latin" scopes Latin, digits, Greek optical symbols, punctuation,
+   and math operators with a slight size-adjust so they match CJK cap-height and
+   optical weight without jarring weight jumps on Windows/macOS. */
+
+@font-face {
+  font-family: "OptiForge Latin";
+  src:
+    local("Inter Regular"),
+    local("Inter"),
+    local("Segoe UI Variable Text"),
+    local("Segoe UI"),
+    local("SF Pro Text"),
+    local("Helvetica Neue");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 96%;
+  unicode-range: U+0000-024F, U+0370-03FF, U+2000-206F, U+2190-22FF, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "OptiForge Latin";
+  src:
+    local("Inter SemiBold"),
+    local("Segoe UI Variable Text Semibold"),
+    local("Segoe UI Semibold"),
+    local("SF Pro Text Semibold"),
+    local("Helvetica Neue Medium");
+  font-weight: 500 600;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 96%;
+  unicode-range: U+0000-024F, U+0370-03FF, U+2000-206F, U+2190-22FF, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "OptiForge Latin";
+  src:
+    local("Inter Bold"),
+    local("Segoe UI Variable Text Bold"),
+    local("Segoe UI Bold"),
+    local("SF Pro Text Bold"),
+    local("Helvetica Neue Bold");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 96%;
+  unicode-range: U+0000-024F, U+0370-03FF, U+2000-206F, U+2190-22FF, U+FEFF, U+FFFD;
+}
+
+#optiforge-soft-studio {
+  --st-font-sans:
+    "OptiForge Latin",
+    "PingFang SC",
+    "HarmonyOS Sans SC",
+    "MiSans",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  --st-font-mono:
+    "Cascadia Mono",
+    "JetBrains Mono",
+    "SF Mono",
+    "Consolas",
+    "PingFang SC",
+    "Noto Sans SC",
+    "Microsoft YaHei UI",
+    monospace;
+  --st-weight-regular: 400;
+  --st-weight-strong: 600;
+  font-family: var(--st-font-sans);
+  font-size: 15px;
+  line-height: 1.58;
+  font-kerning: normal;
+  font-optical-sizing: auto;
+  text-autospace: normal;
+}

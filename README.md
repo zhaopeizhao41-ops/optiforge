@@ -138,14 +138,16 @@ pip install -r requirements.txt
 ```powershell
 cd frontend; npm ci; npm run build; cd ..
 .\start-desktop.bat          # Production mode (connects to Zemax ZOS-API + built-in Agent Drawer)
+.\start-desktop-optiland.bat # Standalone Optiland physics engine mode (full calculation without Zemax)
 .\start-desktop-demo.bat     # Simulated offline demo mode (no Zemax license required)
 ```
 
 Or via PowerShell with options:
 
 ```powershell
-.\start-desktop.ps1 -Demo -SkipBuild     # Offline SIM preview
-.\start-desktop.ps1                      # Full OpticStudio + Studio desktop session
+.\start-desktop.ps1 -Demo -SkipBuild               # Offline SIM preview
+.\start-desktop.ps1 -Engine optiland -SkipBuild    # Standalone Optiland engine + Studio desktop
+.\start-desktop.ps1                                # Full OpticStudio + Studio desktop session
 ```
 
 ### Option B — Connect OptiForge MCP (Headless Mode or Live Sync)

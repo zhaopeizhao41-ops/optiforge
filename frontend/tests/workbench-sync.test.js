@@ -206,3 +206,50 @@ test('API import with malformed result is reported without replay', async () => 
   const api = createWorkbenchApi(async () => { count++; return response({ protocol_version: 2, status: 'success' }); });
   await assert.rejects(api.importModel({ name: 's.zmx', size: 1 }, state())); assert.equal(count, 1);
 });
+
+test('API workflow(view) uses GET /api/workflow while mutations keep POST /api/tool', async () => {
+  const calls = [];
+  const workflowPayload = {
+    protocol_version: 2,
+    status: 'success',
+    workflow_schema_version: 1,
+    service_instance_id: 'instance-a',
+    project_name: '中文项目',
+    context: { requirements_revision: 1 },
+    draft: { revision: 1 },
+    tasks: [],
+  };
+  const api = createWorkbenchApi(async (path, options) => {
+    calls.push({ path, method: options?.method || 'GET', body: options?.body ? JSON.parse(options.body) : null });
+    if (path === '/api/session') return response({ protocol_version: 2, token: 'token', service_instance_id: 'instance-a' });
+    if (path.startsWith('/api/workflow')) return response(workflowPayload);
+    if (path === '/api/state') return response(state());
+    return response({ protocol_version: 2, result: workflowPayload });
+  });
+  await api.handshake();
+  const viewed = await api.workflow('view', '中文项目');
+  assert.equal(viewed.project_name, '中文项目');
+  await api.workflow('audit', '中文项目', {}, { requirements_revision: 1 }, 'instance-a');
+  assert.equal(calls[1].path, '/api/workflow?project_name=%E4%B8%AD%E6%96%87%E9%A1%B9%E7%9B%AE');
+  assert.equal(calls[1].method, 'GET');
+  assert.equal(calls[2].path, '/api/state');
+  assert.equal(calls[3].path, '/api/tool');
+  assert.equal(calls[3].method, 'POST');
+});
+
+test('WorkbenchSync increments workflowEventSeq only on workflow/task/state events', async (t) => {
+  const { sync, api } = await running(t);
+  assert.equal(sync.view.workflowEventSeq, 0);
+  api.current = state(1, 'instance-a', 'model-a', 5);
+  api.notify({ events: [{ seq: 5, kind: 'queued', tool: 'zemax_run_optimization' }], next_seq: 5 });
+  await flush();
+  assert.equal(sync.view.workflowEventSeq, 0);
+  api.current = state(1, 'instance-a', 'model-a', 6);
+  api.notify({ events: [{ seq: 6, kind: 'task_changed', design_task: { request_id: 'r1' } }], next_seq: 6 });
+  await flush();
+  assert.equal(sync.view.workflowEventSeq, 1);
+  api.current = state(2, 'instance-a', 'model-a', 7);
+  api.notify({ events: [{ seq: 7, kind: 'state_changed' }], next_seq: 7 });
+  await flush();
+  assert.equal(sync.view.workflowEventSeq, 2);
+});

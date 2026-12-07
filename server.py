@@ -18,6 +18,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
+import urllib.request
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import StrictInt, StrictStr
 
@@ -98,10 +100,100 @@ from tools import (
 from domain.operand_kb import OPERAND_DATABASE
 from domain.zemax_rules import OpticalRuleCheck
 from tools.workbench_tools import zemax_get_workbench_snapshot as _get_workbench_snapshot
-from core.workbench_client import route_tool_aliases
+from core.workbench_client import loopback_connect_url, route_tool_aliases
 
 # Opt-in shared execution; no automatic fallback to a different native session.
 route_tool_aliases(globals())
+
+PROGRESS_INITIAL_DELAY_S = 2.0
+PROGRESS_INTERVAL_S = 2.5
+
+
+def _workbench_progress_note(tool_name: str, elapsed_s: float) -> str:
+    """Best-effort cached progress note from the running workbench; never touches ZOS-API."""
+    elapsed_i = int(elapsed_s)
+    default = f"正在执行 {tool_name}（已耗时 {elapsed_i}s）"
+    url = os.environ.get("OPTIFORGE_SERVICE_URL")
+    service_file = os.environ.get("OPTIFORGE_SERVICE_FILE")
+    if not url or not service_file:
+        return default
+    try:
+        credentials = json.loads(Path(service_file).read_text(encoding="utf-8"))
+        token = credentials.get("token")
+        if not token:
+            return default
+        request = urllib.request.Request(
+            loopback_connect_url(url).rstrip("/") + "/api/state",
+            headers={"X-OptiForge-Token": token},
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=2.0) as response:
+            state = json.load(response)
+        pending = (state.get("tasks") or {}).get("pending") or []
+        running = next((t for t in pending if t.get("status") == "running"), None)
+        if running:
+            progress = running.get("progress")
+            if isinstance(progress, dict) and progress.get("round"):
+                r = progress.get("round")
+                rounds = progress.get("rounds")
+                mf = progress.get("merit_after")
+                round_text = f"第 {r}/{rounds} 轮" if rounds else f"第 {r} 轮"
+                mf_text = f"，MF {mf}" if mf is not None else ""
+                return f"正在运行 {tool_name}：{round_text}{mf_text}（已耗时 {elapsed_i}s）"
+            running_tool = running.get("tool")
+            matched = running_tool == tool_name or (tool_name == "zemax_run_analysis_suite" and running_tool == "__analysis__")
+            if running_tool and not matched:
+                return f"正在排队执行 {tool_name}，等待 {running_tool} 完成（已耗时 {elapsed_i}s）"
+        for summary in reversed(state.get("analysis_summary") or []):
+            if summary.get("status") == "running" and summary.get("current_item"):
+                item = summary.get("current_item")
+                field = summary.get("current_field")
+                field_text = f" F{field}" if field is not None else ""
+                return f"正在运行 {tool_name}：{item}{field_text}（已耗时 {elapsed_i}s）"
+    except Exception:
+        pass
+    return default
+
+
+class _OptiForgeMCPServer(MCPServer):
+    """Emit periodic MCP progress notifications while long tools run."""
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Any = None
+    ) -> Any:
+        if context is None or getattr(context, "request_context", None) is None:
+            return await super().call_tool(name, arguments, context)
+        import anyio
+
+        started = time.monotonic()
+        result: Any = None
+        caught: BaseException | None = None
+
+        async def _heartbeat() -> None:
+            await anyio.sleep(PROGRESS_INITIAL_DELAY_S)
+            while True:
+                elapsed = max(0.0, time.monotonic() - started)
+                try:
+                    note = await anyio.to_thread.run_sync(_workbench_progress_note, name, elapsed)
+                except Exception:
+                    note = f"正在执行 {name}（已耗时 {int(elapsed)}s）"
+                try:
+                    await context.report_progress(progress=float(round(elapsed, 1)), total=None, message=note)
+                except Exception:
+                    pass
+                await anyio.sleep(PROGRESS_INTERVAL_S)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(_heartbeat)
+            try:
+                result = await super().call_tool(name, arguments, context)
+            except BaseException as exc:
+                caught = exc
+            finally:
+                group.cancel_scope.cancel()
+        if caught is not None:
+            raise caught
+        return result
 
 MANDATORY_WORKFLOW_INSTRUCTIONS = """
 === ZEMAX OPTICSTUDIO AUTONOMOUS OPTICAL DESIGN STANDARD OPERATING PROCEDURE (SOP) ===
@@ -279,7 +371,7 @@ async def _workbench_lifespan(_server):
             group.cancel_scope.cancel()
 
 
-app = MCPServer(
+app = _OptiForgeMCPServer(
     name="optiforge",
     instructions=MANDATORY_WORKFLOW_INSTRUCTIONS,
     subscriptions=_resource_bus,

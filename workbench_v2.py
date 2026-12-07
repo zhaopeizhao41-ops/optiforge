@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -10,6 +11,11 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+if importlib.util.find_spec("starlette") is None:
+    _base_site = Path(sys.base_prefix) / "Lib" / "site-packages"
+    if _base_site.is_dir() and str(_base_site) not in sys.path:
+        sys.path.append(str(_base_site))
+
 from workbench_v2.app import run_server
 
 
@@ -17,6 +23,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="OptiForge Visual Workbench v2 (ASGI + WebSocket)")
     parser.add_argument("--port", type=int, default=8765, help="监听端口（0 为自动分配）")
     parser.add_argument("--model", help="读取已有 .zmx/.zos（不会自动授权仿真）")
+    parser.add_argument("--engine", choices=["zemax", "optiland"], default="zemax", help="选择光学计算引擎（默认 zemax）")
+    parser.add_argument("--agf-dir", action="append", default=None, help="Optiland 后端加载 .agf 玻璃库的目录（可重复指定）")
     parser.add_argument("--workflow-only", action="store_true", help="只启动需求/提案/Agent 协作，不连接原生软件")
     parser.add_argument("--demo", action="store_true", help="启动隔离 SIMULATED 四阶段演示工作台（不连接 Zemax）")
     parser.add_argument("--desktop", action="store_true", help="标记为桌面端宿主模式（启用本地路径打开能力）")
@@ -27,8 +35,10 @@ def main() -> None:
         raise SystemExit("启动工程服务时请取消 OPTIFORGE_SERVICE_URL；该变量仅供 MCP 桥接入口使用。")
     if args.workflow_only and args.model:
         parser.error("--workflow-only 不能与 --model 同用")
-    if args.demo and (args.model or args.workflow_only):
-        parser.error("--demo 不能与 --model 或 --workflow-only 同用")
+    if args.workflow_only and args.engine != "zemax":
+        parser.error("--workflow-only 不能与 --engine optiland 同用")
+    if args.demo and (args.model or args.workflow_only or args.engine != "zemax"):
+        parser.error("--demo 不能与 --model、--workflow-only 或 --engine optiland 同用")
 
     credential_path = None
     if args.service_file:
@@ -59,12 +69,25 @@ def main() -> None:
     from core.workbench_engine import EngineWorker
     from tools.project_manager import get_active_project_name
 
+    optiland_engine = None
     if args.workflow_only:
         import tools
         from core.workbench_effects import CONTEXT_READS, CONTEXT_WRITES, KNOWLEDGE
         engine = EngineWorker(
             {name: getattr(tools, name) for name in KNOWLEDGE | CONTEXT_WRITES | CONTEXT_READS},
             native_enabled=False,
+        )
+    elif args.engine == "optiland":
+        from core.engines import OptilandEngine
+
+        optiland_engine = OptilandEngine(agf_dirs=args.agf_dir)
+        registry, metadata_fn, trace_fn, analysis_fn = optiland_engine.build_workbench_adapters()
+        engine = EngineWorker(
+            registry,
+            metadata=metadata_fn,
+            trace=trace_fn,
+            analysis=analysis_fn,
+            native_enabled=True,
         )
     else:
         engine = EngineWorker()
@@ -86,16 +109,20 @@ def main() -> None:
                 source="startup",
             )
 
-    run_server(
-        engine,
-        port=args.port,
-        model_import=not args.workflow_only,
-        desktop_mode=args.desktop,
-        demo_mode=False,
-        output_root=ROOT / "output",
-        service_file=credential_path,
-        startup_callback=_on_ready if args.model else None,
-    )
+    try:
+        run_server(
+            engine,
+            port=args.port,
+            model_import=not args.workflow_only,
+            desktop_mode=args.desktop,
+            demo_mode=False,
+            output_root=ROOT / "output",
+            service_file=credential_path,
+            startup_callback=_on_ready if args.model else None,
+        )
+    finally:
+        if optiland_engine is not None:
+            optiland_engine.close()
 
 
 if __name__ == "__main__":

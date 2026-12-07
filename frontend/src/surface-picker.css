@@ -1,5 +1,5 @@
 #optiforge-soft-studio .studio-surface-picker { position: relative; flex: 1; min-width: 0; }
-#optiforge-soft-studio .studio-surface-picker .studio-picker-trigger { width: 100%; justify-content: space-between; gap: 8px; padding: 10px 12px; min-height: 44px; border: 1px solid transparent; background: var(--st-soft); border-radius: 12px; font-size: 14px; font-weight: 500; color: var(--st-text); transition: background .18s ease, box-shadow .18s ease; }
+#optiforge-soft-studio .studio-surface-picker .studio-picker-trigger { width: 100%; justify-content: space-between; gap: 8px; padding: 10px 12px; min-height: 44px; border: 1px solid transparent; background: var(--st-soft); border-radius: 12px; font-size: 14px; font-weight: var(--st-weight-regular); color: var(--st-text); transition: background .18s ease, box-shadow .18s ease; }
 #optiforge-soft-studio .studio-surface-picker .studio-picker-trigger:hover,
 #optiforge-soft-studio .studio-surface-picker .studio-picker-trigger[aria-expanded="true"] { background: var(--st-accent-soft); }
 #optiforge-soft-studio .studio-surface-picker .studio-picker-trigger:focus { outline: none; }

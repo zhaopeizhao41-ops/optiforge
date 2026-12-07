@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from domain.operand_kb import get_operand_info, search_operands
 from domain.zemax_rules import OpticalRuleCheck
 from tools.system_tools import zemax_get_system_data
-from core.operation_guard import serialized_operation
+from core.operation_guard import serialized_operation, workflow_operation
 
 
 def zemax_validate_design_rules() -> Dict[str, Any]:
@@ -67,4 +67,4 @@ def zemax_lookup_manual(query: str) -> Dict[str, Any]:
 
 
 zemax_validate_design_rules = serialized_operation(zemax_validate_design_rules)
-zemax_lookup_manual = serialized_operation(zemax_lookup_manual)
+zemax_lookup_manual = workflow_operation(zemax_lookup_manual)

@@ -216,7 +216,7 @@ def _draft(db, project):
         if row
         else {
             "revision": 0,
-            "system_type": "imaging_lens",
+            "system_type": "custom_optical_system",
             "specs": {},
             "sources": {},
             "user_prompt": "",
@@ -517,35 +517,56 @@ def save_requirements(
     )
     text(user_prompt, "需求描述")
     text(constraints, "约束")
-    fields = {
-        f["key"]: f
-        for g in ("mandatory", "recommended")
-        for f in SYSTEM_SPEC_TEMPLATES[system_type][g]
-    }
-    require(
-        not set(specs) - set(fields) and set(specs) == set(sources),
-        "WORKFLOW_INPUT_INVALID",
-        "需求字段或来源不符",
-    )
-    for key, value in specs.items():
+    if system_type == "custom_optical_system":
         require(
-            value is not None
-            and not isinstance(value, (dict, list, bool))
-            and value != "",
+            len(specs) <= 64 and set(specs) == set(sources),
             "WORKFLOW_INPUT_INVALID",
-            "空值请留空，不要填零",
+            "需求字段或来源不符",
         )
-        require(
-            sources[key] in ("user", "recommended"),
-            "WORKFLOW_INPUT_INVALID",
-            "需求来源无效",
-        )
-        if sources[key] == "recommended":
+        for key, value in specs.items():
+            text(key, "指标名称", 80, True)
             require(
-                value == recommended_value(system_type, fields[key]),
+                value is not None
+                and not isinstance(value, (dict, list, bool))
+                and str(value).strip() != "",
                 "WORKFLOW_INPUT_INVALID",
-                "推荐值必须与模板一致",
+                "空值请直接移除该项，不要保留空指标",
             )
+            require(
+                sources[key] == "user",
+                "WORKFLOW_INPUT_INVALID",
+                "自由定义模式下指标来源须为用户输入",
+            )
+    else:
+        fields = {
+            f["key"]: f
+            for g in ("mandatory", "recommended")
+            for f in SYSTEM_SPEC_TEMPLATES[system_type][g]
+        }
+        require(
+            not set(specs) - set(fields) and set(specs) == set(sources),
+            "WORKFLOW_INPUT_INVALID",
+            "需求字段或来源不符",
+        )
+        for key, value in specs.items():
+            require(
+                value is not None
+                and not isinstance(value, (dict, list, bool))
+                and value != "",
+                "WORKFLOW_INPUT_INVALID",
+                "空值请留空，不要填零",
+            )
+            require(
+                sources[key] in ("user", "recommended"),
+                "WORKFLOW_INPUT_INVALID",
+                "需求来源无效",
+            )
+            if sources[key] == "recommended":
+                require(
+                    value == recommended_value(system_type, fields[key]),
+                    "WORKFLOW_INPUT_INVALID",
+                    "推荐值必须与模板一致",
+                )
     encoded(specs)
     with transaction() as db:
         check_context(db, project, expected)
@@ -926,7 +947,7 @@ def _template_for(specs):
         return len({f["key"] for f in item[1]["mandatory"]} & set(specs))
 
     best = max(SYSTEM_SPEC_TEMPLATES.items(), key=overlap)
-    return (best[0] if overlap(best) else "imaging_lens"), SYSTEM_SPEC_TEMPLATES
+    return (best[0] if overlap(best) else "custom_optical_system"), SYSTEM_SPEC_TEMPLATES
 
 
 def conversation_requirements(d, target_specs):
@@ -941,9 +962,22 @@ def conversation_requirements(d, target_specs):
     if not isinstance(target_specs, dict):
         return None
     system_type, templates = _template_for(target_specs)
-    keys = {f["key"] for g in ("mandatory", "recommended") for f in templates[system_type][g]}
-    specs = {k: v for k, v in target_specs.items()
-             if k in keys and v not in (None, "") and not isinstance(v, (dict, list, bool))}
+    if system_type == "custom_optical_system":
+        specs = {
+            k.strip(): v
+            for k, v in target_specs.items()
+            if isinstance(k, str)
+            and 0 < len(k.strip()) <= 80
+            and not any(ord(c) < 32 for c in k)
+            and v not in (None, "")
+            and not isinstance(v, (dict, list, bool))
+        }
+        if len(specs) < 2:
+            return None
+    else:
+        keys = {f["key"] for g in ("mandatory", "recommended") for f in templates[system_type][g]}
+        specs = {k: v for k, v in target_specs.items()
+                 if k in keys and v not in (None, "") and not isinstance(v, (dict, list, bool))}
     result = zemax_audit_requirements(system_type=system_type, specs=specs)
     if not isinstance(result, dict) or result.get("is_complete") is not True:
         return None

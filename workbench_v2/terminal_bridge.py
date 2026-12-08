@@ -24,10 +24,12 @@ class TerminalManager:
         *,
         service_url_provider: Callable[[], str] | None = None,
         service_file: Path | str = SERVICE_FILE,
+        ensure_credentials: Callable[[], None] | None = None,
     ) -> None:
         self.workspace_root = Path(workspace_root)
         self.service_url_provider = service_url_provider
         self.service_file = str(service_file)
+        self.ensure_credentials = ensure_credentials
         self.proc: asyncio.subprocess.Process | None = None
         self._clients: set[Any] = set()
         self._lock = asyncio.Lock()
@@ -79,6 +81,8 @@ class TerminalManager:
             pass
 
     async def ensure_started(self) -> None:
+        if self.ensure_credentials is not None:
+            await asyncio.to_thread(self.ensure_credentials)
         if self.proc is not None and self.proc.returncode is None:
             return
         self._closing = False

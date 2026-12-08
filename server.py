@@ -14,17 +14,98 @@ This module exposes that platform as MCP tools, resources and prompts, so any
 MCP-compliant agent (Claude, Gemini, Antigravity, Codex, ...) can drive it.
 """
 
+import importlib.util
 import json
 import os
 from pathlib import Path
+import site
 import sys
 import time
 import urllib.request
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import StrictInt, StrictStr
 
 # Ensure project root is in path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_ROOT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(_ROOT_DIR))
+
+
+def _mcp_runtime_ready() -> bool:
+    for mod in ("mcp", "pydantic"):
+        if importlib.util.find_spec(mod) is None:
+            return False
+    if os.name == "nt" and importlib.util.find_spec("pywintypes") is None:
+        return False
+    return True
+
+
+def _ensure_mcp_runtime_paths() -> None:
+    if _mcp_runtime_ready():
+        return
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    candidates = [
+        Path(sys.base_prefix) / "Lib" / "site-packages",
+        Path(sys.base_prefix) / "lib" / py_ver / "site-packages",
+        _ROOT_DIR / ".venv" / "Lib" / "site-packages",
+        _ROOT_DIR / ".venv" / "lib" / py_ver / "site-packages",
+    ]
+    for cand in candidates:
+        if cand.is_dir():
+            site.addsitedir(str(cand))
+            if _mcp_runtime_ready():
+                return
+
+
+_ensure_mcp_runtime_paths()
+
+from pydantic import StrictInt, StrictStr
+
+
+def _apply_cli_engine_args(argv: list[str]) -> None:
+    """Parse --engine / --agf-dir from CLI argv before route_tool_aliases() binds tools."""
+    selected_engine: Optional[str] = None
+    agf_dirs: List[str] = []
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--engine":
+            if i + 1 >= len(argv):
+                print("[optiforge] --engine requires 'zemax' or 'optiland'", file=sys.stderr, flush=True)
+                raise SystemExit(2)
+            selected_engine = argv[i + 1].strip().lower()
+            i += 2
+            continue
+        if token.startswith("--engine="):
+            selected_engine = token.split("=", 1)[1].strip().lower()
+            i += 1
+            continue
+        if token == "--agf-dir":
+            if i + 1 >= len(argv):
+                print("[optiforge] --agf-dir requires a directory path", file=sys.stderr, flush=True)
+                raise SystemExit(2)
+            agf_dirs.append(argv[i + 1])
+            i += 2
+            continue
+        if token.startswith("--agf-dir="):
+            agf_dirs.append(token.split("=", 1)[1])
+            i += 1
+            continue
+        i += 1
+
+    if selected_engine is not None:
+        if selected_engine not in {"zemax", "optiland"}:
+            print(
+                f"[optiforge] Unsupported --engine '{selected_engine}'. Expected 'zemax' or 'optiland'.",
+                file=sys.stderr,
+                flush=True,
+            )
+            raise SystemExit(2)
+        os.environ["OPTIFORGE_ENGINE"] = selected_engine
+    if agf_dirs:
+        os.environ["OPTIFORGE_AGF_DIRS"] = os.pathsep.join(agf_dirs)
+
+
+if __name__ == "__main__":
+    _apply_cli_engine_args(sys.argv[1:])
 
 from mcp.server.mcpserver import Image, MCPServer
 from core.workbench_control import WorkbenchControlClient, WorkbenchControlError, public_control_error
@@ -323,18 +404,10 @@ _apps.add_html_resource(
 def optiforge_workbench_view(service_instance_id: StrictStr,
                              view: Literal['layout', 'stages', 'analysis'] = 'layout',
                              project_name: Optional[StrictStr] = None) -> list[str | Image]:
-    """Show the user what the workbench shows: a text summary plus a PNG picture.
-
-    view=layout: current 2D lens section (+ cached real rays for this model, if any).
-    view=stages: four optimization stages from their immutable archives (lens overlay,
-      wavefront RMS / MTF@30 / spot RMS per stage). view=analysis: newest cached
-      analysis (MTF curves, worst-field spot with Airy circle).
-    Read-only: never runs a trace, analysis or native call, never changes approval.
-    Pictures of archived or cached results are not an optical acceptance; spot vs
-    Airy is diagnostic INFO. Get service_instance_id from optiforge_workbench_status.
-    The summary includes workbench_url so the user can open the live page.
-    Hosts with MCP Apps render it as an interactive read-only panel
-    (ui://optiforge/workbench-view.html); others get the same text + PNG.
+    """Show the user what the workbench shows: JSON summary + PNG picture (read-only).
+    view: 'layout' (2D lens + cached rays), 'stages' (4 archived optimization stages), or
+    'analysis' (newest cached MTF + worst-field spot). Never runs native calls or changes approval.
+    Spot vs Airy is diagnostic INFO; get service_instance_id from optiforge_workbench_status.
     """
     from core.workbench_view import ViewError, render
     try:
@@ -438,15 +511,9 @@ def optiforge_workbench_events(service_instance_id: str, after_seq: int = 0, tim
 @app.tool()
 def optiforge_workbench_wait_for_task(service_instance_id: StrictStr, project_name: StrictStr,
                                     after_seq: StrictInt = 0, timeout_ms: StrictInt = 20000) -> str:
-    """Wait for existing design task candidates in the explicitly active project.
-
-    The host must call this tool; it does not wake a host or claim/execute work.
-    Returns ready/idle, pending task summaries, the exact workflow context and
-    next_seq. Events are hints; timeout/reset always re-read current authority.
-    timeout_ms is a strict integer 0..20000. Candidates are not optical
-    authorization: re-read/list and atomically claim their current versions,
-    then recheck proposal authorization and model identity before any handoff.
-    Only the configured loopback service is read; there is no native fallback.
+    """Wait for pending design task candidates in the active project (timeout_ms 0..20000).
+    Returns ready/idle, task summaries, workflow context, and next_seq. Candidates are hints, not
+    authorization: re-read/list and claim current versions before executing.
     """
     try:
         client = WorkbenchControlClient.from_environment()
@@ -461,18 +528,10 @@ def optiforge_workbench_wait_for_task(service_instance_id: StrictStr, project_na
 def optiforge_workbench_navigate(service_instance_id: str, ui_session_id: str,
                                   page: str, request_id: str,
                                   focus: Optional[Dict[str, Any]] = None) -> str:
-    """Request one online frontend session to switch page, optionally to a target.
-
-    page is workflow/design/analysis. focus (optional) points inside the page:
-    design {"surface": 3}; analysis {"tab": "overview|mtf|wavefront|spot|ray_fan|
-    field_curvature", "field": 2}; workflow {"tab": "requirements|proposal|tasks|
-    milestones", "stage": "stage_1".."stage_4"} (stage only with milestones).
-    The receipt's actual_focus is what the browser really focused; a target the
-    current model/result lacks is reported as partial with a reason. Returns accepted + command_id only; verify
-    applied/rejected/expired through optiforge_workbench_status().commands.
-    optiforge_workbench_events only carries existing task/model events and does
-    not contain UI receipts. The service cannot ACK a command itself, and
-    accepted is not success.
+    """Request an online frontend session to switch page ('workflow'|'design'|'analysis') with optional focus:
+    design {"surface": 3}; analysis {"tab": "overview|mtf|wavefront|spot|ray_fan|field_curvature", "field": 2};
+    workflow {"tab": "requirements|proposal|tasks|milestones", "stage": "stage_1".."stage_4"}.
+    Returns accepted + command_id; check applied/rejected status via optiforge_workbench_status().commands.
     """
     return _control_result("navigate", service_instance_id, ui_session_id, page, request_id, focus)
 
@@ -525,31 +584,12 @@ def zemax_register_design_proposal(
     structure_diagram: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
-    Register, format, and audit a comprehensive optical design proposal before Zemax simulation.
-    MANDATORY GATE:
-    1. Search web for initial patent/literature baseline structures.
-    2. Perform deep optical thinking (first-order power distribution, Seidel aberration budget, glass pairing).
-    3. Output this structured proposal to the user for formal review.
-    4. Explicitly obtain user confirmation before setting user_confirmed_to_simulate=True and launching simulation.
-
-    structure_diagram (optional) is a non-proportional review diagram: labels only,
-    no coordinates, rays or markup. It is validated as a whole before anything is
-    written and never changes the confirmation gate. Omit it or pass None for
-    older proposals; inside the object, optional fields must have their exact
-    type and an explicit null is rejected.
-
-        {"schema_version": 1,
-         "nodes": [{"kind": "object", "label": "物方"},
-                   {"kind": "lens_group", "label": "前组", "element_count": 2},
-                   {"kind": "stop", "label": "光阑"},
-                   {"kind": "image", "label": "像方"}],
-         "caption": "optional text"}
-
-    kind: object | lens_group | stop | mirror | grating | module | image.
-    Rules: 2-24 nodes; first node object, last node image; at most one stop;
-    element_count only on lens_group, integer 1-64; label <=80, note <=240,
-    caption <=500 characters (Unicode code points). Invalid input is rejected
-    before any project activation or file write.
+    Register, format, and audit an optical design proposal before Zemax simulation (Step 3 gate).
+    Requires prior web/patent search and first-order + Seidel + glass pairing deduction; keep
+    user_confirmed_to_simulate=False on new task claims and await user gate approval.
+    structure_diagram (optional): {"schema_version": 1, "nodes": [{"kind": "object", "label": "物方"},
+    {"kind": "lens_group", "label": "前组", "element_count": 2}, {"kind": "stop", "label": "光阑"},
+    {"kind": "image", "label": "像方"}], "caption": "..."} with kind in object|lens_group|stop|mirror|grating|module|image.
     """
     res = _register_design_proposal(
         project_name=project_name,
@@ -592,26 +632,14 @@ def zemax_confirm_design_proposal(
 @app.tool()
 def zemax_design_workflow(action: str = 'view', project_name: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None, expected_workflow: Optional[Dict[str, Any]] = None) -> str:
-    """Persistent native-independent project/requirements/proposal workflow.
-
-    View first; use returned context as expected_workflow on writes.
+    """Persistent project/requirements/proposal/milestone workflow (native-independent).
+    View first and pass returned context as expected_workflow on writes.
     Actions: view, select ({create}), save ({system_type,specs,sources,user_prompt,constraints}),
-    audit, submit ({request_id,kind,user_text,target?}), confirm ({request_id}), retry ({request_id,version}).
-    Sources are user/recommended. Submit kinds: initial_proposal, proposal_revision, surface_question.
-    confirm explicitly authorizes this exact proposal and queues a model handoff;
-    invoke ONLY after explicit human approval. Pending != delivered to any host.
-    milestone_start: {request_id,version,lease_token,stage_id,attempt_id,note};
-    milestone_report: {request_id,version,lease_token,attempt_id,status,operation_ids,note,
-    archive_geometry?,quality_result_id?}.
-    archive_geometry defaults false; true preserves existing cached geometry for
-    needs_review without new native observation or simulation.
-    quality_result_id defaults null; an explicit existing analysis result_id computed
-    after this stage started, on the reported model revision, is stored verbatim.
-    Never picks the latest result or runs analysis; archiving is not a quality pass.
-    milestone_artifact / milestone_quality_artifact: {source:{service_instance_id,project_name},
-    artifact_id} read a persistent immutable artifact without a model or approval.
-    Stages stage_1..stage_4 are explicit records, never automatic optical passes.
-    Reports are needs_review/failed; they do not run native tools or grant approval.
+    audit, submit ({request_id,kind,user_text,target?}), confirm ({request_id}, ONLY after human approval),
+    retry ({request_id,version}), milestone_start ({request_id,version,lease_token,stage_id,attempt_id,note}),
+    milestone_report ({request_id,version,lease_token,attempt_id,status,operation_ids,note,archive_geometry?,quality_result_id?}),
+    milestone_artifact / milestone_quality_artifact ({source:{service_instance_id,project_name},artifact_id}).
+    Submit kinds: initial_proposal | proposal_revision | surface_question. Stages: stage_1..stage_4.
     """
     return json.dumps(_design_workflow(action,project_name,payload,expected_workflow),ensure_ascii=False)
 
@@ -677,17 +705,8 @@ def zemax_load_file(filepath: str) -> str:
 @app.tool()
 def zemax_set_project(project_name: str, description: Optional[str] = None) -> str:
     """
-    Set or create the active optical design project workspace.
-    Initializes a dedicated isolated project directory structure under 'output/<project_name>/':
-      output/<project_name>/
-        ├── <project_name>.zmx / .zos  (Sequential optical model)
-        ├── cad/                       (STEP, IGES, STL 3D models)
-        ├── drawings/                  (ISO 10110 specs & 2D cross-section plots)
-        ├── optomech/                  (SolidWorks bridge JSON payloads)
-        └── reports/                   (Proposal, MTF, spot, analysis charts)
-
-    All subsequent design saves, CAD models, ISO 10110 drawings, and optomechanical exports
-    will be neatly isolated inside this project folder.
+    Set or create the active optical project workspace under 'output/<project_name>/' with isolated
+    cad/, drawings/, optomech/, and reports/ subdirectories for all subsequent saves and exports.
     """
     res = _set_project(project_name, description=description)
     return json.dumps(res, ensure_ascii=False, indent=2)
@@ -814,19 +833,9 @@ def zemax_surface_operations(
     is_stop: Optional[bool] = None,
 ) -> str:
     """
-    Modify parameters of an optical surface in the Lens Data Editor (LDE).
-    surface_index: 0-based surface index (0 is Object, 1..N are lenses/mirrors, last is Image).
-    radius: Curvature radius in mm (positive if center of curvature is towards image).
-    thickness: Axial distance to next surface in mm.
-    material: Glass name from catalog (e.g. 'N-BK7', 'N-SF11', 'H-K9L') or '' for air.
-    semi_diameter: Clear aperture semi-diameter in mm.
-    mechanical_semi_diameter: Mechanical outer semi-diameter (MEMA) in mm for optomechanical margin reservation.
-    conic: Conic constant (0 for spherical, -1 for paraboloid).
-    comment: Surface label/comment.
-    is_stop: True to make this surface the optical Stop.
-
-    [SOP PREREQUISITE GATE]: If constructing or altering a new design, prior web search,
-    deep optical thinking, proposal review, and explicit user confirmation are required.
+    Modify a single LDE surface (0=Object, 1..N=optics, last=Image; prefer zemax_apply_prescription for full tables).
+    Parameters: radius (mm), thickness (mm), material (glass name or '' for air), semi_diameter (mm),
+    mechanical_semi_diameter (MEMA, mm), conic, comment, is_stop (bool). Requires confirmed proposal gate.
     """
     res = _surface_operations(
         surface_index=surface_index,
@@ -943,36 +952,14 @@ def zemax_apply_prescription(
     allow_warnings: bool = False,
 ) -> str:
     """
-    PREFERRED WAY TO BUILD A MODEL: write the entire prescription in ONE call -- the whole
-    surface table (Object to Image) plus fields, wavelengths, aperture, ray aiming and the
-    stop -- under a single snapshot and a single gate check. Use this instead of looping
-    zemax_surface_operations once per surface; that loop costs ~4 round trips per surface.
-
-    The whole prescription is checked against the shared design rules BEFORE anything is
-    written (glass center/edge thickness, internal air gap, barrel aspect ratio, surface
-    steepness, near-flat sag, ray aiming). Any CRITICAL finding refuses the entire
-    prescription and writes nothing, so an infeasible design never lands in the model.
-
-    surfaces, in order, Object first and Image last. Each entry:
-      radius (number, or 'flat'/'inf' for a plane; omit/null keeps the LDE's current value),
-      thickness (mm; required for every surface except the Object; 0.0 for a dummy plane),
-      material (glass name from the CDGM/Schott preferred list; omit, null or 'AIR' is air),
-      semi_diameter (mm), mechanical_semi_diameter (optional MEMA mounting half-OD, mm),
-      conic (float), comment (str),
-      type ('Standard', 'EvenAspheric', 'CoordinateBreak', 'DiffractionGrating', ...),
-      params (par1..par12, or the type's aliases -- see zemax_set_surface_params), is_stop (bool).
-    fields: [{"x": .., "y": .., "weight": ..}] with field_type 'Angle', 'ObjectHeight',
-      'ParaxialImageHeight' or 'RealImageHeight'. Omit both to leave fields untouched.
-    wavelengths: [{"wavelength_um": .., "weight": ..}]; primary_wavelength_index is 1-based.
-    aperture_type / aperture_value: 'EPD', 'ImageSpaceFNum', 'ObjectSpaceNA', 'FloatByStopSize'.
-    ray_aiming: 'Off', 'Paraxial' or 'Real'. 'Real' is required when a CoordinateBreak sits at or
-      before the stop, or when the field angle exceeds 20 degrees.
-    stop_surface: 0-based index of the aperture stop, applied after the surfaces are written.
-    allow_warnings: write despite WARNING-level findings. CRITICAL findings always refuse.
-
-    Returns the written surface table and the residual WARNING list. If it returns
-    status=rejected, fix the listed findings and call again -- nothing was written, so there is
-    no recovery file and no cleanup to do.
+    PREFERRED WAY TO BUILD A MODEL: write the complete prescription (Object..Image surfaces, fields,
+    wavelengths, aperture, ray aiming, stop) in ONE atomic call; pre-validates DFM rules and rejects
+    CRITICAL violations cleanly before writing (allow_warnings=True allows WARNINGs).
+    surfaces: ordered list (Object..Image) of {radius (float|'flat'|'inf'), thickness (mm), material,
+      semi_diameter, mechanical_semi_diameter, conic, comment, type, params, is_stop}.
+    fields: [{"x", "y", "weight"}] with field_type ('Angle'|'ObjectHeight'|'ParaxialImageHeight'|'RealImageHeight').
+    wavelengths: [{"wavelength_um", "weight"}]; aperture_type: 'EPD'|'ImageSpaceFNum'|'ObjectSpaceNA'|'FloatByStopSize';
+    ray_aiming: 'Off'|'Paraxial'|'Real'; stop_surface: 0-based index.
     """
     res = _apply_prescription(
         surfaces, fields, field_type, wavelengths, primary_wavelength_index,
@@ -1280,18 +1267,10 @@ def zemax_setup_merit_function(
     barrel_weight: float = 20.0,
 ) -> str:
     """
-    Build a standard Merit Function with strict manufacturing and optomechanical compactness controls.
-    Automatically configures:
-    - Gaussian Quadrature pupil integration (rings, arms)
-    - Fabrication boundary constraints (MNCA/MXCA/MNEA for air, MNCG/MXCG/MNEG for glass)
-    - Strict internal element-to-element air gap constraint (MXCA <= 12.0 mm) preventing runaway air spaces
-    - Optional upper bounds max_barrel_length (TTHI) and max_totr (TOTR), enforced by OPLT.
-      Lengths below these maxima incur no penalty; bounds and their weights must be finite and positive.
-    - Optional first-order focal length equality target (EFFL).
-    criterion: 'RMS_Spot' (for geometric aberrations) or 'RMS_Wavefront' (near diffraction limit).
-    reference: 'Centroid' or 'ChiefRay'.
-
-    [SOP PREREQUISITE GATE]: Requires user approval of the design proposal before setting up optimization.
+    Build standard Merit Function with Gaussian Quadrature (rings, arms), fabrication & compactness
+    bounds (MNCA/MXCA/MNEA for air with MXCA<=max_internal_air, MNCG/MXCG/MNEG for glass), and optional
+    EFFL target, max_barrel_length (TTHI), and max_totr (TOTR).
+    criterion: 'RMS_Spot' or 'RMS_Wavefront'; reference: 'Centroid' or 'ChiefRay'. Requires confirmed proposal.
     """
     res = _setup_merit_function(
         criterion=criterion,
@@ -1353,29 +1332,11 @@ def zemax_add_operand(
 @app.tool()
 def zemax_add_operands(operands: List[Dict[str, Any]]) -> str:
     """
-    PREFERRED WAY TO WRITE A BLOCK OF OPERANDS: insert many merit-function operands in one call,
-    then recalculate the merit function once. Use this for the AGENTS.md barrier matrix
-    (EFLA / REAA / REAY / RAID / MXCA / MNEG / MNEA ...) instead of calling zemax_add_operand
-    once per row.
-
-    Cost: each zemax_add_operand is its own model operation (its own model snapshot) and ends
-    with a full merit-function ray trace. A 10-row matrix therefore pays 10 snapshots and 10
-    full evaluations; this call pays one of each.
-
-    operands: a list of objects, each with the same fields as zemax_add_operand:
-      type_code (str, required)  -- 'REAY', 'EFLA', 'MXCA', ...
-      target (float)             -- defaults to 0.0
-      weight (float)             -- defaults to 0.0
-      param1..param4 (int)       -- legacy shortcuts, written only when non-zero
-      params (object)            -- any of Param1..Param8 by name or column header, e.g. {"Py": 1.0}
-      position (int, optional)   -- insert at an absolute row instead of appending
-    Example:
-      [{"type_code": "EFLA", "target": 35.0, "weight": 100.0, "param1": 2, "param2": 6},
-       {"type_code": "REAY", "target": 0.0, "weight": 500.0, "param1": 9, "params": {"Py": 1.0}}]
-
-    Transactional: every operand code is validated before anything is written, so one bad code
-    rejects the whole block with nothing inserted. If a row fails mid-write, the rows this call
-    already added are removed and the result reports rolled_back.
+    PREFERRED WAY TO WRITE OPERAND BLOCKS: insert multiple MFE operands in one transactional call
+    and recalculate MF once (e.g. EFLA/REAA/REAY/RAID/MXCA/MNEG/MNEA barrier matrix).
+    Each item in operands takes: type_code (str, required), target (float, default 0),
+    weight (float, default 0), param1..param4 (int), params (dict of Param1..Param8 or Hx/Hy/Px/Py),
+    and position (optional row index). Validates all codes upfront and rolls back on mid-write error.
     """
     res = _add_operands(operands=operands)
     return json.dumps(res, ensure_ascii=False, indent=2)
@@ -1404,17 +1365,10 @@ def zemax_run_optimization(
     round_timeout_seconds: float = 120.0,
 ) -> str:
     """
-    Run Local Optimization on the current optical system.
-    algorithm: 'DLS' (Damped Least Squares) or 'OD' (Orthogonal Descent).
-    cycles: 'Automatic', '1', '5', '10', '50'.
-    stagnation_threshold: In 'Automatic' mode, stop when a 10-cycle round improves MF by less than this fraction (0.005 = 0.5%).
-    max_rounds: In 'Automatic' mode, maximum number of 10-cycle rounds (1..50).
-    round_timeout_seconds: Per-round wall-clock budget (default 120 s); the whole call is also capped
-      at 900 s. On timeout the native optimizer is cancelled, the model is restored to the start of
-      that round, and the call returns status "partial" with the rounds completed.
-
-    [SOP PREREQUISITE GATE]: Optimization runs MUST be preceded by web search of initial structures,
-    deep optical thinking, design proposal review, and explicit user approval.
+    Run Local Optimization ('DLS' or 'OD'; cycles: 'Automatic'|'1'|'5'|'10'|'50').
+    In 'Automatic' mode, runs up to max_rounds of 10 cycles until improvement < stagnation_threshold,
+    with per-round round_timeout_seconds (default 120s, total cap 900s; restores round start on timeout).
+    Requires confirmed proposal gate.
     """
     res = _run_optimization(
         algorithm=algorithm,
@@ -1530,25 +1484,15 @@ def zemax_run_analysis_suite(
     include_details: bool = False,
 ) -> str:
     """
-    PREFERRED WAY TO JUDGE IMAGE QUALITY: run the whole analysis battery in ONE call and get back a
-    compact PASS/WARN/FAIL verdict table, instead of five raw analysis dumps you then have to
-    interpret. Use this after every optimization round. Drop to the individual analysis tools only
-    when a row FAILs and you need the numbers behind it.
-
-    analyses: any of 'wavefront', 'spot', 'mtf', 'ray_fan', 'field_curvature'. Default: the first
-      three, run in the order given.
-    max_frequency / sample_size: passed through to the FFT MTF run.
-    max_wavefront_fields: run on at most this many magnitude-spaced actual fields, including endpoints; the
-      verdict is taken from the worst field. Bounds the suite's cost on a many-field system.
-    mtf_min_at_30lp_mm: optional tangential/sagittal MTF floor at 30 lp/mm. Omit it and the MTF row
-      is reported as INFO (raw numbers, no verdict) -- pass it when the spec sets an MTF target.
-    distortion_max_pct: optional |distortion| limit; the field-curvature row FAILs above it.
-    config: Optional 1-based multi-configuration index for the whole suite (restored afterwards).
-
-    Rows are judged on the project acceptance criteria -- Marechal lambda/14 RMS wavefront,
-    Strehl >= 0.8, Rayleigh lambda/4 P-V as reference -- NOT on the Airy disk. Spot radius versus
-    Airy radius is reported as INFO: geometric spot size is not an acceptance criterion here, so
-    do not read an INFO spot row as a failure.
+    PREFERRED WAY TO JUDGE IMAGE QUALITY: run the analysis battery in ONE call and return a
+    PASS/WARN/FAIL verdict table.
+    analyses: subset of ['wavefront', 'spot', 'mtf', 'ray_fan', 'field_curvature'] (default first 3).
+    max_wavefront_fields: cap evaluated fields (worst-field verdict).
+    mtf_min_at_30lp_mm: optional MTF@30lp/mm floor (INFO if omitted).
+    distortion_max_pct: optional |distortion|% ceiling.
+    config: optional 1-based MCE config.
+    Acceptance gates: Marechal RMS wavefront <= lambda/14 and Strehl >= 0.8 (plus MTF floor if set).
+    Geometric spot vs Airy disk is always diagnostic INFO, never a FAIL gate.
     """
     res = _run_analysis_suite(
         analyses=analyses,
@@ -1585,21 +1529,9 @@ def zemax_export_spot_diagram_plot(
 @app.tool()
 def zemax_validate_design_rules() -> str:
     """
-    Perform a complete optical manufacturing and design integrity audit on the current system
-    based on the criteria set forth in the Zemax OpticStudio User Manual.
-    
-    Checks include:
-    - Knife-edge / negative edge thickness (lens geometry self-intersection)
-    - Minimum glass center thickness (polishing fracture risk)
-    - Minimum glass edge thickness (mounting & beveling feasibility)
-    - Minimum center & edge air clearance (element collision risk)
-    - Element aspect ratio (rigidity check)
-    - Diameter:center-thickness ratio (thin-blank polishing cost)
-    - Karow centering factor |D1/R1 + D2/R2| (automated bell-chuck centering feasibility)
-    - Concentric radii margin (centering feasibility for same-sign radii)
-    - Hemispheric and near-flat surface forms (unmakeable / untestable shapes)
-    - High-field / large NA Ray Aiming requirement
-    - Ray aiming when a CoordinateBreak sits at or before the stop
+    Audit current system against DFM & optical integrity rules: negative/knife-edge ET, min glass
+    CT/ET, min air center/edge clearance, aspect & D:CT ratios, Karow centering factor, concentric
+    margin, hemispheric/near-flat testability, and Real Ray Aiming for wide-FOV or tilted stops.
     """
     res = _validate_design_rules()
     return json.dumps(res, ensure_ascii=False, indent=2)
@@ -1638,25 +1570,10 @@ def zemax_export_cad(
     tolerance: float = 0.001,
 ) -> str:
     """
-    Export the current Zemax optical design to a standard 3D CAD file (STEP, IGES, SAT, STL).
-    Specially optimized for SolidWorks MCP linkage: exports solid bodies (surfaces_as_solids=True)
-    that can be directly opened, measured, and assembled into lens barrels in SolidWorks.
-
-    Args:
-        filepath: Destination file path. If omitted, saves to 'output/<project_name>/cad/<system_name>.<ext>'.
-        project_name: Optional target project name to associate with this export.
-        file_type: CAD format ('STEP', 'IGES', 'SAT', 'STL'). Default is 'STEP' (ISO 10303).
-        surfaces_as_solids: If True, exports closed volumes as solid bodies for SolidWorks.
-        first_surface: First surface to export (1-based).
-        last_surface: Last surface to export.
-        export_dummy_surfaces: Whether to export zero-thickness dummy surfaces / stops.
-        dummy_thickness: Virtual thickness assigned to dummy surfaces if exported.
-        export_rays: If True, traces and exports ray geometry into the CAD model.
-        num_rays: Number of rays across pupil when export_rays is True.
-        wavelength_index: Wavelength to trace (0 = all).
-        field_index: Field to trace (0 = all).
-        spline_segments: Spline curve interpolation segments (16, 32, 64, 128, 256, 512).
-        tolerance: Chordal tolerance for NURBS tessellation (mm).
+    Export current Zemax optical design to 3D CAD ('STEP', 'IGES', 'SAT', 'STL'; default STEP solid
+    bodies for SolidWorks). Defaults to 'output/<project_name>/cad/<system_name>.<ext>'.
+    Supports optional surface range (first_surface..last_surface), dummy surfaces, and 3D ray export
+    (export_rays, num_rays, wavelength_index=0 all, field_index=0 all, spline_segments, tolerance).
     """
     res = _export_cad(
         filepath=filepath,
@@ -1694,20 +1611,11 @@ def zemax_export_optical_drawing(
     language: str = "zh",
 ) -> str:
     """
-    Export pure single-standard optical CAD drawings (DXF/PNG/MD) keeping the fixed A4 layout and
-    blank '单位'/'Company' value cell.
-    IMPORTANT: Choose ONE pure drawing_standard ('GB/T 13323' or 'ISO 10110', NEVER mixed),
-    and set language ('zh' for Chinese or 'en' for English) to match the user's conversation language.
-    Args:
-        element_index: 1-based element index (omit for all elements + assembly).
-        output_dir / project_name: Target folder/project.
-        drawing_standard: Pure standard 'GB/T 13323' (default) or 'ISO 10110'.
-        iso_tolerance_grade: 'Commercial', 'Precision' (default), or 'High-Precision'.
-        generate_2d_plot / export_dxf: Export PNG and editable ezdxf DXF.
-        od_source: 'standard' or 'model' (uses MechanicalSemiDiameter + concave flat land).
-        first_surface / last_surface: Optional sub-group range; split_cemented splits cemented parts.
-        overrides_file: Optional UTF-8 JSON {"common": {...}, "elements": {...}, "assembly": {...}}.
-        language: 'zh' (default) or 'en' — match the user's input language.
+    Export pure single-standard optical drawings (DXF/PNG/MD) in fixed A4 layout with blank Company cell.
+    Choose ONE pure drawing_standard ('GB/T 13323' or 'ISO 10110', never mixed) and set language
+    ('zh' or 'en') matching the user's conversation. Supports element_index (omit for all + assembly),
+    iso_tolerance_grade ('Commercial'|'Precision'|'High-Precision'), od_source ('standard'|'model'),
+    first_surface..last_surface, split_cemented, and overrides_file JSON path.
     """
     res = _export_optical_drawing(
         element_index=element_index,
@@ -1990,6 +1898,10 @@ def main():
     # Configure stdout for utf-8 stdio communication
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
+    _apply_cli_engine_args(sys.argv[1:])
+    mode = "workbench" if os.environ.get("OPTIFORGE_SERVICE_URL") else "standalone"
+    engine_name = (os.environ.get("OPTIFORGE_ENGINE") or "zemax").strip().lower() or "zemax"
+    print(f"[optiforge] mcp server: mode={mode}, engine={engine_name}", file=sys.stderr, flush=True)
     app.run(transport="stdio")
 
 

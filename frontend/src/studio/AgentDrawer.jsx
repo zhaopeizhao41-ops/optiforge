@@ -8,9 +8,11 @@ import {
   Copy,
   Download,
   FileText,
+  History,
   Link2,
   Loader2,
   MessageSquare,
+  Plus,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -85,6 +87,33 @@ function fmtUsd(v) {
   return n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`;
 }
 
+function fmtThreadTime(isoStr) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear()
+    && d.getMonth() === now.getMonth()
+    && d.getDate() === now.getDate();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (sameDay) return `${hh}:${mm}`;
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const da = String(d.getDate()).padStart(2, '0');
+  return `${mo}-${da}`;
+}
+
+const ACTIVE_AGENT_STORAGE_KEY = 'optiforge.studio.activeAgentId';
+
+function loadSavedAgentId() {
+  try {
+    const raw = window.localStorage?.getItem(ACTIVE_AGENT_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : 'antigravity';
+  } catch {
+    return 'antigravity';
+  }
+}
+
 const STATUS_DOT = {
   ready: 'dot-pass',
   adapter_via_npx: 'dot-pass',
@@ -102,13 +131,16 @@ export default function AgentDrawer({
 }) {
   const { locale, t } = useLocale();
   const [drawerMode, setDrawerMode] = useState('chat'); // 'chat' | 'agents' | 'usage' | 'terminal'
-  const [agentId, setAgentId] = useState('antigravity');
+  const [agentId, setAgentId] = useState(() => loadSavedAgentId());
   const [doctor, setDoctor] = useState(null);
   const [loadingDoc, setLoadingDoc] = useState(false);
   const [mcpFormat, setMcpFormat] = useState('antigravity_json');
   const [mcpOpen, setMcpOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   const [messages, setMessages] = useState([]);
+  const [currentThreadId, setCurrentThreadId] = useState(null);
+  const [threads, setThreads] = useState([]);
   const [runStatus, setRunStatus] = useState('idle');
   const [sessionAlive, setSessionAlive] = useState(false);
   const [sessionTransport, setSessionTransport] = useState('acp');
@@ -151,15 +183,20 @@ export default function AgentDrawer({
   const [usageWindow, setUsageWindow] = useState('last_7d'); // 'today' | 'last_7d' | 'last_30d' | 'all_time'
   const [usageWinTouched, setUsageWinTouched] = useState(false);
 
-  const [input, setInput] = useState(typeof initialPrompt === 'string' ? initialPrompt : (initialPrompt?.text || ''));
+  const [input, setInput] = useState(
+    typeof initialPrompt === 'string' ? initialPrompt : (initialPrompt?.autoSend ? '' : (initialPrompt?.text || '')),
+  );
   const [slashIndex, setSlashIndex] = useState(0);
   const [attachContext, setAttachContext] = useState(true);
   const [sending, setSending] = useState(false);
   const [copiedKey, setCopiedKey] = useState('');
   const [showScrollDown, setShowScrollDown] = useState(false);
+  const [autoSendTick, setAutoSendTick] = useState(0);
   const streamBoxRef = useRef(null);
   const streamEndRef = useRef(null);
   const isNearBottomRef = useRef(true);
+  const handledSeedRef = useRef(null);
+  const pendingAutoSendRef = useRef(null);
 
   const slashMatches = useMemo(() => filterSlashCommands(input), [input]);
   useEffect(() => {
@@ -172,16 +209,26 @@ export default function AgentDrawer({
   };
 
   useEffect(() => {
+    const isObj = initialPrompt && typeof initialPrompt === 'object';
     const nextText = typeof initialPrompt === 'string' ? initialPrompt : initialPrompt?.text;
-    if (nextText) {
-      setDrawerMode('chat');
-      setInput(nextText);
+    const nextDisplay = isObj && initialPrompt?.displayText ? String(initialPrompt.displayText) : '';
+    const seedKey = isObj && initialPrompt.seq != null ? initialPrompt.seq : nextText;
+    if (!nextText || handledSeedRef.current === seedKey) return;
+    handledSeedRef.current = seedKey;
+    setDrawerMode('chat');
+    if (isObj && initialPrompt.autoSend) {
+      pendingAutoSendRef.current = { prompt: nextText, displayText: nextDisplay };
+      setAutoSendTick((n) => n + 1);
+    } else {
+      setInput(nextDisplay || nextText);
     }
   }, [initialPrompt]);
 
   const applyChatState = (res) => {
     if (!res) return;
     setMessages(res.messages || []);
+    if (res.current_thread_id !== undefined) setCurrentThreadId(res.current_thread_id || null);
+    if (Array.isArray(res.threads)) setThreads(res.threads);
     setRunStatus(res.run_status || 'idle');
     setSessionAlive(Boolean(res.session_alive));
     setSessionTransport(res.transport || 'acp');
@@ -220,6 +267,8 @@ export default function AgentDrawer({
       applyChatState(await sync.api.getAgentChatState(aid));
     } catch {
       setMessages([]);
+      setCurrentThreadId(null);
+      setThreads([]);
       setRunStatus('idle');
       setSessionAlive(false);
       setAvailableModels([]);
@@ -250,6 +299,18 @@ export default function AgentDrawer({
     if (!sync.engine?.service_instance_id) return;
     loadDoctor(false);
   }, [sync.engine?.service_instance_id]);
+
+  useEffect(() => {
+    try {
+      window.localStorage?.setItem(ACTIVE_AGENT_STORAGE_KEY, agentId);
+    } catch { /* ignore */ }
+  }, [agentId]);
+
+  useEffect(() => {
+    if (!doctor || !Array.isArray(doctor.agents)) return;
+    const known = doctor.agents.some((a) => a.id === agentId) || PINNED_AGENTS.some(([id]) => id === agentId);
+    if (!known) setAgentId('antigravity');
+  }, [doctor, agentId]);
 
   useEffect(() => {
     if (!sync.engine?.service_instance_id) return;
@@ -291,8 +352,14 @@ export default function AgentDrawer({
       if (evt.agent_id !== agentId) return;
       if (evt.event === 'reset') {
         setMessages([]);
+        if (evt.current_thread_id !== undefined) setCurrentThreadId(evt.current_thread_id || null);
+        if (Array.isArray(evt.threads)) setThreads(evt.threads);
         setRunStatus('idle');
         setSessionAlive(false);
+        return;
+      }
+      if (evt.event === 'thread_changed') {
+        applyChatState(evt);
         return;
       }
       if (evt.event === 'session_state') {
@@ -321,6 +388,8 @@ export default function AgentDrawer({
       }
       if (evt.session_usage) setSessionUsage(evt.session_usage);
       if (evt.current_model) setCurrentModel(evt.current_model);
+      if (evt.current_thread_id !== undefined) setCurrentThreadId(evt.current_thread_id || null);
+      if (Array.isArray(evt.threads)) setThreads(evt.threads);
       if (evt.message) {
         setMessages((prev) => {
           const idx = prev.findIndex((m) => m.id === evt.message.id);
@@ -536,6 +605,44 @@ export default function AgentDrawer({
     }
   };
 
+  const handleNewThread = async () => {
+    try {
+      const res = await sync.api.newAgentChatThread(agentId);
+      applyChatState(res);
+      setHistoryOpen(false);
+      toast.success(t('agent.new_chat_toast'));
+    } catch (err) {
+      toast.error(err.message || 'Failed to start new chat');
+    }
+  };
+
+  const handleSelectThread = async (threadId) => {
+    if (!threadId) return;
+    if (threadId === currentThreadId) {
+      setHistoryOpen(false);
+      return;
+    }
+    try {
+      const res = await sync.api.selectAgentChatThread({ agentId, threadId });
+      applyChatState(res);
+      setHistoryOpen(false);
+    } catch (err) {
+      toast.error(err.message || 'Failed to load conversation');
+    }
+  };
+
+  const handleDeleteThread = async (e, threadId) => {
+    e.stopPropagation();
+    if (!threadId) return;
+    try {
+      const res = await sync.api.deleteAgentChatThread({ agentId, threadId });
+      applyChatState(res);
+      toast.success(t('agent.history_deleted_toast'));
+    } catch (err) {
+      toast.error(err.message || 'Failed to delete conversation');
+    }
+  };
+
   const handleConnect = async (targetId, overrideCmd = null, openChatOnOk = false) => {
     const targetMeta = allAgents.find((a) => a.id === targetId);
     const label = targetMeta?.name || targetId;
@@ -703,15 +810,22 @@ export default function AgentDrawer({
     }
   };
 
-  const sendPrompt = async (overrideText = null) => {
+  const sendPrompt = async (overrideText = null, overrideDisplayText = null) => {
     const prompt = (overrideText ?? input).trim();
     if (!prompt || sending || runStatus === 'running' || runStatus === 'awaiting_permission') return;
     if (overrideText == null) setInput('');
     setSending(true);
     try {
-      const res = await sync.api.sendAgentChat({ agentId, prompt, attachContext });
+      const res = await sync.api.sendAgentChat({
+        agentId,
+        prompt,
+        displayText: overrideDisplayText || null,
+        attachContext,
+      });
       setRunStatus(res.run_status || 'idle');
       if (res.session_alive != null) setSessionAlive(Boolean(res.session_alive));
+      if (res.current_thread_id !== undefined) setCurrentThreadId(res.current_thread_id || null);
+      if (Array.isArray(res.threads)) setThreads(res.threads);
       setMessages((prev) => {
         const next = [...prev];
         for (const msg of [res.user_message, res.assistant_message]) {
@@ -728,6 +842,19 @@ export default function AgentDrawer({
       setSending(false);
     }
   };
+
+  useEffect(() => {
+    if (!pendingAutoSendRef.current) return;
+    if (!sync.engine?.service_instance_id || loadingDoc || Boolean(connecting)) return;
+    const item = pendingAutoSendRef.current;
+    pendingAutoSendRef.current = null;
+    if (sending || runStatus === 'running' || runStatus === 'awaiting_permission') {
+      setInput(item.displayText || item.prompt);
+      toast.info(t('agent.busy_prefilled_toast'));
+      return;
+    }
+    sendPrompt(item.prompt, item.displayText || null);
+  }, [autoSendTick, sync.engine?.service_instance_id, loadingDoc, connecting, sending, runStatus]);
 
   const respondPerm = async (requestId, optionId, cancelled = false) => {
     try {
@@ -775,7 +902,10 @@ export default function AgentDrawer({
 
   const findPrecedingUserPrompt = (idx) => {
     for (let k = idx - 1; k >= 0; k -= 1) {
-      if (messages[k]?.role === 'user' && messages[k]?.content) return messages[k].content;
+      const m = messages[k];
+      if (m?.role === 'user' && (m.raw_prompt || m.content)) {
+        return { prompt: m.raw_prompt || m.content, displayText: m.raw_prompt ? m.content : null };
+      }
     }
     return null;
   };
@@ -936,8 +1066,37 @@ export default function AgentDrawer({
             <>
               <button
                 type="button"
+                data-action="new-chat"
+                className="icon-btn !w-6 !h-6"
+                title={t('agent.new_chat')}
+                disabled={!messages.length && !currentThreadId && !isBusy}
+                onClick={handleNewThread}
+              >
+                <Plus size={14} />
+              </button>
+              <button
+                type="button"
+                data-action="toggle-chat-history"
+                className="relative icon-btn !w-6 !h-6"
+                aria-pressed={historyOpen}
+                title={t('agent.history_title')}
+                onClick={() => {
+                  setHistoryOpen((v) => {
+                    const next = !v;
+                    if (next) setMcpOpen(false);
+                    return next;
+                  });
+                }}
+              >
+                <History size={13} />
+                {threads.length > 0 && !historyOpen && (
+                  <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[var(--st-text)] opacity-55 pointer-events-none" />
+                )}
+              </button>
+              <button
+                type="button"
                 data-action="copy-optical-summary"
-                className="icon-btn"
+                className="icon-btn !w-6 !h-6"
                 title={t('agent.copy_optical_summary')}
                 disabled={!hasLoadedModel}
                 onClick={handleCopyOpticalSummary}
@@ -947,7 +1106,7 @@ export default function AgentDrawer({
               <button
                 type="button"
                 data-action="export-chat-md"
-                className="icon-btn"
+                className="icon-btn !w-6 !h-6"
                 title={t('agent.export_chat')}
                 disabled={!messages.length}
                 onClick={handleExportChatMarkdown}
@@ -956,31 +1115,22 @@ export default function AgentDrawer({
               </button>
               <button
                 type="button"
-                className="icon-btn"
+                className="icon-btn !w-6 !h-6"
                 aria-pressed={mcpOpen}
                 title={t('agent.mcp_bridge_title')}
-                onClick={() => setMcpOpen((v) => !v)}
+                onClick={() => {
+                  setMcpOpen((v) => {
+                    const next = !v;
+                    if (next) setHistoryOpen(false);
+                    return next;
+                  });
+                }}
               >
                 <McpBrandIcon size={13} />
               </button>
-              <button
-                type="button"
-                className="icon-btn"
-                title={t('agent.reset')}
-                disabled={!messages.length && !isBusy && !sessionAlive}
-                onClick={async () => {
-                  try {
-                    const res = await sync.api.resetAgentChat(agentId);
-                    applyChatState(res);
-                    toast.success(t('agent.reset_toast'));
-                  } catch { /* ignore */ }
-                }}
-              >
-                <Trash2 size={13} />
-              </button>
             </>
           )}
-          <button type="button" className="icon-btn" title="Close (A)" onClick={onClose}>
+          <button type="button" className="icon-btn !w-6 !h-6" title="Close (A)" onClick={onClose}>
             <X size={14} />
           </button>
         </div>
@@ -1085,7 +1235,7 @@ export default function AgentDrawer({
                   value={proxyUrl}
                   onChange={(e) => setProxyUrl(e.target.value)}
                   placeholder={t('agent.proxy_placeholder')}
-                  className="flex-1 min-w-0 h-6 px-2 rounded-md bg-[var(--st-soft)] border border-[var(--st-line)] font-mono-tech text-[10.5px] outline-none"
+                  className="flex-1 min-w-0 h-6 px-2 rounded-md bg-[var(--st-panel)] border border-[var(--st-line-strong)] font-mono-tech text-[10.5px] outline-none"
                 />
                 <button
                   type="button"
@@ -1153,20 +1303,20 @@ export default function AgentDrawer({
                     value={regName}
                     onChange={(e) => setRegName(e.target.value)}
                     placeholder={t('agent.name_label')}
-                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-soft)] border border-[var(--st-line)] text-[11px] outline-none"
+                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-panel)] border border-[var(--st-line-strong)] text-[11px] outline-none"
                   />
                   <input
                     value={regCmd}
                     onChange={(e) => setRegCmd(e.target.value)}
                     placeholder={t('agent.custom_placeholder')}
-                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-soft)] border border-[var(--st-line)] font-mono-tech text-[11px] outline-none"
+                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-panel)] border border-[var(--st-line-strong)] font-mono-tech text-[11px] outline-none"
                   />
                   <textarea
                     rows={2}
                     value={regEnvText}
                     onChange={(e) => setRegEnvText(e.target.value)}
                     placeholder={t('agent.env_placeholder')}
-                    className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--st-soft)] border border-[var(--st-line)] font-mono-tech text-[10.5px] outline-none resize-none"
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--st-panel)] border border-[var(--st-line-strong)] font-mono-tech text-[10.5px] outline-none resize-none"
                   />
                   <button
                     type="button"
@@ -1209,26 +1359,26 @@ export default function AgentDrawer({
                     value={regName}
                     onChange={(e) => setRegName(e.target.value)}
                     placeholder={t('agent.name_label')}
-                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-soft)] border border-[var(--st-line)] text-[11px] outline-none"
+                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-panel)] border border-[var(--st-line-strong)] text-[11px] outline-none"
                   />
                   <input
                     value={regBaseUrl}
                     onChange={(e) => setRegBaseUrl(e.target.value)}
                     placeholder={t('agent.base_url')}
-                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-soft)] border border-[var(--st-line)] font-mono-tech text-[11px] outline-none"
+                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-panel)] border border-[var(--st-line-strong)] font-mono-tech text-[11px] outline-none"
                   />
                   <input
                     type="password"
                     value={regApiKey}
                     onChange={(e) => setRegApiKey(e.target.value)}
                     placeholder={t('agent.api_key')}
-                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-soft)] border border-[var(--st-line)] font-mono-tech text-[11px] outline-none"
+                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-panel)] border border-[var(--st-line-strong)] font-mono-tech text-[11px] outline-none"
                   />
                   <input
                     value={regDefaultModel}
                     onChange={(e) => setRegDefaultModel(e.target.value)}
                     placeholder={t('agent.default_model')}
-                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-soft)] border border-[var(--st-line)] font-mono-tech text-[11px] outline-none"
+                    className="w-full h-7 px-2.5 rounded-lg bg-[var(--st-panel)] border border-[var(--st-line-strong)] font-mono-tech text-[11px] outline-none"
                   />
                   <button
                     type="button"
@@ -1547,6 +1697,102 @@ export default function AgentDrawer({
             )}
           </div>
 
+          {/* Optional Inline Conversation History Drawer */}
+          <AnimatePresence initial={false}>
+          {historyOpen && (
+            <motion.div
+              key="history-drawer"
+              data-testid="agent-history-drawer"
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.16, ease: PANEL_EASE }}
+              className="overflow-hidden border-b border-[var(--st-line)] bg-[var(--st-panel)] flex-shrink-0"
+            >
+              <div className="px-3 py-2.5 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold text-[var(--st-text)]">
+                    {t('agent.history_title')}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      data-action="history-new-chat"
+                      disabled={!messages.length && !currentThreadId && !isBusy}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={handleNewThread}
+                      className="chip-btn is-subtle-active !h-6 !px-2 text-[11px]"
+                    >
+                      <Plus size={11} />
+                      <span>{t('agent.new_chat')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn !w-5 !h-5"
+                      onClick={() => setHistoryOpen(false)}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                </div>
+
+                {threads.length === 0 ? (
+                  <div className="py-4 text-center text-[11.5px] text-[var(--st-muted)]">
+                    {t('agent.history_empty')}
+                  </div>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto space-y-0.5 pr-0.5">
+                    {threads.map((thr) => {
+                      const isCurrent = thr.id === currentThreadId;
+                      const timeText = fmtThreadTime(thr.updated_at || thr.created_at);
+                      return (
+                        <div
+                          key={thr.id}
+                          role="button"
+                          tabIndex={0}
+                          data-thread-id={thr.id}
+                          onClick={() => handleSelectThread(thr.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleSelectThread(thr.id);
+                            }
+                          }}
+                          className={`group/thr w-full rounded-xl px-2.5 py-1.5 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                            isCurrent
+                              ? 'bg-[var(--st-accent-soft)] text-[var(--st-text)] font-medium'
+                              : 'hover:bg-[var(--st-soft)] text-[var(--st-text)]'
+                          }`}
+                        >
+                          <span className="text-[12px] truncate min-w-0 flex-1">
+                            {thr.title || t('agent.new_chat')}
+                          </span>
+                          <div className="flex items-center gap-1.5 flex-shrink-0">
+                            {timeText && (
+                              <span className="text-[10.5px] font-mono-tech text-[var(--st-muted)]">
+                                {timeText}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              data-delete-thread={thr.id}
+                              title={t('agent.history_delete')}
+                              onClick={(e) => handleDeleteThread(e, thr.id)}
+                              className="icon-btn !w-5 !h-5 opacity-0 group-hover/thr:opacity-100 focus:opacity-100 transition-opacity"
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </motion.div>
+          )}
+          </AnimatePresence>
+
           {/* Optional Inline MCP Bridge Drawer */}
           <AnimatePresence initial={false}>
           {mcpOpen && mcpSnippetText && (
@@ -1659,7 +1905,7 @@ export default function AgentDrawer({
             <div
               ref={streamBoxRef}
               onScroll={handleStreamScroll}
-              className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-4 text-xs"
+              className={`flex-1 min-h-0 overflow-y-auto px-3 pt-3 ${showScrollDown ? 'pb-12' : 'pb-4'} space-y-4 text-xs`}
             >
               {!messages.length ? (
                 <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-3">
@@ -1818,7 +2064,7 @@ export default function AgentDrawer({
                                         type={propDef?.type === 'number' || propDef?.type === 'integer' ? 'number' : 'text'}
                                         value={val}
                                         onChange={(e) => setElicitValues((prev) => ({ ...prev, [stateKey]: e.target.value }))}
-                                        className="w-full h-6 px-2 rounded-md bg-[var(--st-soft)] border border-[var(--st-line)] text-[11px] outline-none"
+                                        className="w-full h-6 px-2 rounded-md bg-[var(--st-panel)] border border-[var(--st-line-strong)] text-[11px] outline-none"
                                       />
                                     )}
                                   </div>
@@ -1861,7 +2107,7 @@ export default function AgentDrawer({
                             usage={msg.usage}
                             isLatest={isLatest}
                             locale={locale}
-                            onRetry={retryPrompt ? () => sendPrompt(retryPrompt) : null}
+                            onRetry={retryPrompt ? () => sendPrompt(retryPrompt.prompt, retryPrompt.displayText) : null}
                           />
                         )}
                       </div>
@@ -1887,7 +2133,7 @@ export default function AgentDrawer({
                     setShowScrollDown(false);
                     streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
                   }}
-                  className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 glass-surface chip-btn !h-7 !px-2.5 text-[11px] rounded-full shadow-[var(--st-glass-shadow)]"
+                  className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 bg-[var(--st-panel)] border border-[var(--st-line-strong)] chip-btn !h-7 !px-3 text-[11px] rounded-full shadow-md"
                 >
                   <ArrowDown size={11} />
                   <span>{t('agent.scroll_bottom')}</span>
@@ -2059,7 +2305,7 @@ export default function AgentDrawer({
                       sendPrompt();
                     }
                   }}
-                  placeholder={`${t('agent.placeholder', { name: activeName })} (${t('workflow.slash_hint')})`}
+                  placeholder={t('agent.placeholder', { name: activeName })}
                   className="w-full resize-none bg-transparent text-xs text-[var(--st-text)] placeholder:text-[var(--st-muted)] outline-none px-1 leading-relaxed"
                 />
                 <div className="flex items-center justify-between gap-2 pt-0.5">

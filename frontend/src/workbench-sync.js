@@ -43,7 +43,8 @@ export class WorkbenchSync {
     this.listeners = new Set(); this.chatListeners = new Set(); this.epoch = 0; this.active = false; this.runGeneration = 0;
     this.view = {
       phase: 'connecting', transportConnected: false, transportMode: 'http',
-      engine: null, snapshot: null, stale: true, error: '', importing: false, canImportModel: true, workflowEventSeq: 0,
+      engine: null, snapshot: null, stale: true, error: '', importing: false, canImportModel: true,
+      engineBackend: null, workflowEventSeq: 0,
     };
   }
   subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
@@ -170,6 +171,7 @@ export class WorkbenchSync {
           canAnalyze: session.capabilities?.analysis === true && session.capabilities?.analysis_schema_version === 1,
           canDesktopOpenPath: session.capabilities?.desktop_open_path === true,
           demoMode: session.capabilities?.demo_mode === true,
+          engineBackend: session.capabilities?.engine_backend || (session.capabilities?.demo_mode ? 'demo' : 'zemax'),
           capabilities: session.capabilities || {},
         });
         const initial = await this.api.readState(signal);

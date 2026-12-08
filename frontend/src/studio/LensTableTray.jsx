@@ -173,7 +173,7 @@ export default function LensTableTray({ sync, selected, onSelect, onClose, dfm =
           </div>
         </div>
         <div className="flex items-center gap-1.5 flex-shrink-0">
-          <label className="inline-flex items-center gap-1.5 px-2 h-6 rounded-md bg-[var(--st-soft)] border border-[var(--st-line)]">
+          <label className="inline-flex items-center gap-1.5 px-2 h-6 rounded-md bg-[var(--st-panel)] border border-[var(--st-line-strong)]">
             <Search size={11} className="text-[var(--st-muted)]" />
             <input
               value={globalFilter}

@@ -457,6 +457,93 @@ class TestV3M4OptilandCapabilities(unittest.TestCase):
         coeffs = self.engine.optic.surfaces[1].geometry.coefficients
         self.assertLessEqual(len(coeffs), 3, "EvenAsphere coefficients must remain capped at <= 6th order (a2, a4, a6)")
 
+    # ------------------------------------------------------------------
+    # 7. Project-Scoped Save Path & CAD Naming Parity
+    # ------------------------------------------------------------------
+    def test_07_save_file_and_cad_default_project_paths(self) -> None:
+        from tools.project_manager import get_project_dir
+
+        with _isolated_authorized_project("v3_m4_save_paths"):
+            registry, _, _, _ = self.engine.build_workbench_adapters()
+            registry["zemax_load_template"](template_id="singlet_bk7")
+            self.engine.optic.name = "Untitled"
+
+            # Relative filepath must resolve inside project directory, not CWD
+            res_rel = registry["zemax_save_file"](filepath="custom_rel.zmx")
+            self.assertEqual(res_rel["status"], "success")
+            expected_rel = os.path.join(get_project_dir("v3_m4_save_paths"), "custom_rel.zmx")
+            self.assertEqual(os.path.normcase(res_rel["filepath"]), os.path.normcase(expected_rel))
+            self.assertTrue(os.path.isfile(expected_rel))
+
+            # Omitting filepath defaults to <project_name>.zmx inside project directory
+            res_def = registry["zemax_save_file"]()
+            self.assertEqual(res_def["status"], "success")
+            expected_def = os.path.join(get_project_dir("v3_m4_save_paths"), "v3_m4_save_paths.zmx")
+            self.assertEqual(os.path.normcase(res_def["filepath"]), os.path.normcase(expected_def))
+            self.assertTrue(os.path.isfile(expected_def))
+
+            # export_cad with optic.name == "Untitled" falls back to <project_name>.step
+            res_cad = registry["zemax_export_cad"](export_rays=False)
+            self.assertEqual(res_cad["status"], "success")
+            expected_step = os.path.join(get_project_dir("v3_m4_save_paths"), "cad", "v3_m4_save_paths.step")
+            self.assertEqual(os.path.normcase(res_cad["filepath"]), os.path.normcase(expected_step))
+            self.assertTrue(os.path.isfile(expected_step))
+
+            # Cold-start subprocess must deserialize OptiForgeAGFMaterial from saved .json cleanly
+            json_path = os.path.join(get_project_dir("v3_m4_save_paths"), "v3_m4_save_paths.json")
+            res_json = registry["zemax_save_file"](filepath="v3_m4_save_paths.json")
+            self.assertEqual(res_json["status"], "success")
+            import subprocess
+            import sys
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import sys; sys.path.insert(0, r'd:\\optiforge'); "
+                        "from core.engines import OptilandEngine; "
+                        "e = OptilandEngine(); "
+                        f"r = e.load_file({json_path!r}); "
+                        "assert r['status'] == 'success' and r['surface_count'] == 4, r; "
+                        "e.close()"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr or probe.stdout)
+
+    # ------------------------------------------------------------------
+    # 8. Headless Dual-Engine Routing (OPTIFORGE_ENGINE=optiland)
+    # ------------------------------------------------------------------
+    def test_08_standalone_optiland_mcp_routing(self) -> None:
+        from unittest.mock import patch
+        from core.workbench_client import route_tool_aliases
+        from tools.system_tools import zemax_get_system_data, zemax_system_info
+
+        namespace = {
+            "_system_info": zemax_system_info,
+            "_get_system_data": zemax_get_system_data,
+        }
+        with patch.dict(
+            os.environ,
+            {"OPTIFORGE_ENGINE": "optiland"},
+            clear=False,
+        ):
+            os.environ.pop("OPTIFORGE_SERVICE_URL", None)
+            route_tool_aliases(namespace)
+        with patch(
+            "core.zos_session.ZOSSession.get_instance",
+            side_effect=AssertionError("ZOS-API must not be touched in optiland mode"),
+        ):
+            info = namespace["_system_info"]()
+            sys_data = namespace["_get_system_data"]()
+        self.assertEqual(info["status"], "success")
+        self.assertEqual(info["engine"], "optiland")
+        self.assertEqual(sys_data["status"], "success")
+        self.assertEqual(sys_data["engine"], "optiland")
+
 
 if __name__ == "__main__":
     unittest.main()

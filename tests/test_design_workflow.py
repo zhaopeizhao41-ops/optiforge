@@ -771,6 +771,62 @@ print(json.dumps(zemax_claim_design_task('test_a','race',1,sys.argv[2],30)))
         self.assertTrue(v["tasks"][0]["stale"])
         self.native.assert_not_called()
 
+    def test_open_custom_optical_system_freeform_specs_and_brief_roundtrip(self):
+        initial = self.view()
+        self.assertEqual(initial["draft"]["system_type"], "custom_optical_system")
+        self.assertEqual(initial["draft"]["specs"], {})
+
+        # Vague brief without quantitative optical parameters is held for clarification
+        f.save_requirements(
+            "test_a",
+            initial["context"],
+            "custom_optical_system",
+            {},
+            {},
+            user_prompt="帮我设计一个光学系统",
+        )
+        v_vague = f.submit_intent(
+            "test_a",
+            self.view()["context"],
+            "open-vague",
+            "initial_proposal",
+            "帮我设计一个光学系统",
+        )
+        self.assertFalse(v_vague["draft"]["audit"]["result"]["is_complete"])
+        self.assertEqual(v_vague["tasks"], [])
+
+        # Arbitrary non-preset spectrometer parameters + brief pass audit, claim, proposal registration & gate confirm
+        open_specs = {
+            "工作波段": "400–800 nm",
+            "光栅刻线密度": "600 lp/mm",
+            "物方数值孔径": "0.12",
+            "准直焦距": "50 mm",
+        }
+        f.save_requirements(
+            "test_a",
+            self.view()["context"],
+            "custom_optical_system",
+            open_specs,
+            {k: "user" for k in open_specs},
+            user_prompt="紧凑型透射光栅光谱仪，线阵探测器全长 12.8 mm",
+            constraints="全成都光明优选玻璃，总长 ≤ 135 mm",
+        )
+        v_ready = f.submit_intent(
+            "test_a",
+            self.view()["context"],
+            "open-spec-1",
+            "initial_proposal",
+            "请按登记光谱仪规格检索并推演",
+        )
+        self.assertTrue(v_ready["draft"]["audit"]["result"]["is_complete"])
+        claimed = f.claim("test_a", "open-spec-1", 1, "open-test-agent", 300)
+        reg = self.register(claimed)
+        self.assertEqual(reg["status"], "success")
+        self.complete(claimed, reg)
+        confirmed = f.confirm("test_a", self.view()["context"], "open-handoff-1")
+        self.assertTrue(confirmed["proposal"]["user_confirmed_to_simulate"])
+        self.native.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

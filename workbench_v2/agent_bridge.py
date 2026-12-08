@@ -33,6 +33,71 @@ from workbench_v2.dfm_audit import audit_snapshot_dfm
 from workbench_v2.harness_discovery import build_child_env, wrap_windows_command
 
 MAX_HISTORY_MESSAGES = 60
+MAX_SAVED_THREADS = 100
+STREAM_PERSIST_INTERVAL_S = 0.8
+ACP_PROMPT_TIMEOUT_S = 1500.0
+ACP_STREAM_LIMIT_BYTES = 16 * 1024 * 1024  # 16 MiB (default asyncio 64 KiB overflows on large tool outputs)
+
+
+def _derive_thread_title(text: str, max_chars: int = 38) -> str:
+    clean = " ".join(str(text or "").strip().split())
+    if not clean:
+        return "新对话"
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max_chars - 1].rstrip() + "…"
+
+
+def _sanitize_persisted_message(msg: dict[str, Any]) -> dict[str, Any]:
+    out = deepcopy(msg)
+    out["pending_permission"] = None
+    out["pending_elicitation"] = None
+    tcs = out.get("tool_calls")
+    if isinstance(tcs, list):
+        for tc in tcs:
+            if isinstance(tc, dict) and tc.get("status") in {"running", "pending", "in_progress"}:
+                tc["status"] = "cancelled"
+    if out.get("status") in {"streaming", "awaiting_permission"}:
+        has_body = bool(
+            str(out.get("content") or "").strip()
+            or str(out.get("thought") or "").strip()
+            or (isinstance(tcs, list) and len(tcs) > 0)
+        )
+        if has_body:
+            out["status"] = "done"
+        else:
+            out["status"] = "cancelled"
+            out["content"] = "（上次会话已中断）"
+    return out
+
+
+def _format_resumed_history_block(messages: list[dict[str, Any]], *, max_turns: int = 12, max_chars: int = 6000) -> str:
+    entries: list[str] = []
+    for m in messages[-max_turns:]:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        if role == "assistant" and m.get("status") in {"error", "external_only"}:
+            continue
+        body = str(m.get("content") or "").strip()
+        if not body:
+            continue
+        if len(body) > 1200:
+            body = body[:1197] + "..."
+        speaker = "User" if role == "user" else "Assistant"
+        entries.append(f"{speaker}: {body}")
+    if not entries:
+        return ""
+    joined = "\n\n".join(entries)
+    if len(joined) > max_chars:
+        joined = "…\n" + joined[-max_chars:]
+    return (
+        "[历史会话上下文恢复 / Restored Prior Conversation]\n"
+        "以下为桌面端恢复的本轮历史对话记录，请在此上下文基础上继续响应最新请求：\n"
+        f"{joined}"
+    )
 
 
 class _AcpAuthRequiredError(RuntimeError):
@@ -68,13 +133,77 @@ def _latest_analysis_summary(state: dict[str, Any]) -> str | None:
     return None
 
 
-def build_optical_context(state: dict[str, Any], dfm: dict[str, Any] | None = None) -> str:
-    """Build a compact, high-signal optical system prompt prefix for external CLIs."""
+def _format_workflow_context_lines(workflow_view: dict[str, Any] | None) -> list[str]:
+    if not isinstance(workflow_view, dict) or workflow_view.get("status") == "error":
+        return []
+    lines: list[str] = []
+    wf_project = workflow_view.get("project_name")
+    wf_stage = workflow_view.get("stage")
+    proposal = workflow_view.get("proposal") if isinstance(workflow_view.get("proposal"), dict) else None
+    gate_open = bool(proposal and proposal.get("user_confirmed_to_simulate"))
+    if wf_project or wf_stage:
+        lines.append(
+            f"- 流程状态：工程={wf_project or '—'} | 阶段={wf_stage or '—'} | 仿真门禁={'已解锁' if gate_open else '未解锁'}"
+        )
+    draft = workflow_view.get("draft") if isinstance(workflow_view.get("draft"), dict) else {}
+    specs = draft.get("specs") if isinstance(draft.get("specs"), dict) else {}
+    non_empty_specs = [f"{k}={v}" for k, v in specs.items() if v is not None and str(v).strip() != ""]
+    if non_empty_specs:
+        lines.append(f"- 已录入需求规格：{', '.join(non_empty_specs[:12])}")
+    user_goal = str(draft.get("user_prompt") or "").strip()
+    if user_goal:
+        lines.append(f"- 需求草稿目标：{user_goal[:240]}")
+    tasks = workflow_view.get("tasks") if isinstance(workflow_view.get("tasks"), list) else []
+    pending = [t for t in tasks if isinstance(t, dict) and t.get("status") == "pending"]
+    if pending:
+        latest = pending[0]
+        lines.append(
+            f"- 待领取交接任务（共 {len(pending)} 项）：最新 request_id={latest.get('request_id')} "
+            f"(v{latest.get('version')}, kind={latest.get('kind')}) — "
+            "请先调用 zemax_design_workflow(action=\"view\") 与 zemax_list_design_tasks / zemax_claim_design_task 领取并推进。"
+        )
+    return lines
+
+
+def _engine_context_line(engine_backend: str | None) -> str | None:
+    norm = (engine_backend or "").strip().lower()
+    if norm == "optiland":
+        return "- 计算引擎：Optiland 内置独立物理引擎（零 Zemax 依赖）"
+    if norm == "zemax":
+        return "- 计算引擎：Zemax OpticStudio 原生 ZOS-API"
+    if norm == "demo":
+        return "- 计算引擎：隔离演示模拟引擎 (SIMULATED)"
+    if norm == "workflow_only":
+        return "- 计算引擎：仅协作工作流模式"
+    return None
+
+
+def build_optical_context(
+    state: dict[str, Any],
+    dfm: dict[str, Any] | None = None,
+    workflow_view: dict[str, Any] | None = None,
+    engine_backend: str | None = None,
+) -> str:
+    """Build a compact, high-signal optical & workflow context prefix for embedded agents."""
     snap = state.get("snapshot") or {}
     model = snap.get("model") or {}
+    mcp_hint = (
+        "- MCP 联动路由：当前位于 OptiForge Studio 桌面工作台内，请优先调用本会话注入的 "
+        "`optiforge` 服务工具（`mcp_optiforge_*`），确保光路画布、像质图表与五步流程实时同步"
+        "（若客户端全局配置中另有独立的原生会话 MCP 服务，请勿混用）。"
+    )
+    engine_line = _engine_context_line(engine_backend)
+    wf_lines = _format_workflow_context_lines(workflow_view)
     if not model:
-        project = state.get("active_project") or "未指定"
-        return f"[OptiForge Context] Project: {project}; no optical model loaded."
+        project = (workflow_view or {}).get("project_name") or state.get("active_project") or "未指定"
+        lines = [
+            f"[OptiForge Context] Project: {project}; no optical model loaded.",
+            mcp_hint,
+        ]
+        if engine_line:
+            lines.append(engine_line)
+        lines.extend(wf_lines)
+        return "\n".join(lines)
 
     units = model.get("units", "mm")
     settings = model.get("settings") or {}
@@ -86,9 +215,15 @@ def build_optical_context(state: dict[str, Any], dfm: dict[str, Any] | None = No
 
     lines = [
         "[OptiForge 当前光学模型上下文]",
+        mcp_hint,
+    ]
+    if engine_line:
+        lines.append(engine_line)
+    lines.extend([
         f"- 工程：{state.get('active_project') or '—'} | 模型：{model.get('name') or '—'} (rev {state.get('model_revision', 0)})",
         f"- 系统规格：孔径 {aperture_type}={aperture_val} {units} | 表面 {len(surfaces)} 面 | 视场 {len(fields)} 个 | 波长 {', '.join(str(w.get('wavelength_um')) + 'μm' for w in waves[:5])}",
-    ]
+        *wf_lines,
+    ])
 
     if dfm and dfm.get("status") == "success":
         s = dfm.get("summary") or {}
@@ -244,6 +379,7 @@ async def probe_acp_command(
             stderr=asyncio.subprocess.PIPE,
             cwd=str(cwd),
             env=env,
+            limit=ACP_STREAM_LIMIT_BYTES,
             creationflags=creationflags,
         )
 
@@ -421,10 +557,20 @@ class _PersistentAcpSession:
         self._thought_t0: float | None = None
         self._tool_t0: dict[str, float] = {}
         self._write_lock = asyncio.Lock()
+        self.bound_thread_id: str | None = None
 
     @property
     def spec_signature(self) -> Any:
-        return ("acp", tuple(self.cmd), self.child_env.get("HTTPS_PROXY", ""))
+        mcp_sig = tuple(
+            (
+                s.get("name"),
+                s.get("command"),
+                tuple(s.get("args") or ()),
+                tuple((e.get("name"), e.get("value")) for e in (s.get("env") or [])),
+            )
+            for s in (self.mcp_servers or [])
+        )
+        return ("acp", tuple(self.cmd), self.child_env.get("HTTPS_PROXY", ""), mcp_sig)
 
     @property
     def is_alive(self) -> bool:
@@ -918,6 +1064,7 @@ class _PersistentAcpSession:
                 stderr=asyncio.subprocess.PIPE,
                 cwd=str(self.workspace_root),
                 env=self.child_env,
+                limit=ACP_STREAM_LIMIT_BYTES,
                 creationflags=creationflags,
             )
             self._stderr_task = asyncio.create_task(self._drain_stderr())
@@ -969,6 +1116,7 @@ class _PersistentAcpSession:
         if not sid:
             raise RuntimeError("ACP session/new did not return sessionId")
         self.session_id = str(sid)
+        self.bound_thread_id = None
         self.auth_required = False
         self._apply_session_metadata(sess_result)
 
@@ -1134,7 +1282,7 @@ class _PersistentAcpSession:
             resp = await self._rpc("session/prompt", {
                 "sessionId": sid,
                 "prompt": [{"type": "text", "text": full_prompt}],
-            }, timeout=180.0)
+            }, timeout=ACP_PROMPT_TIMEOUT_S)
             if resp.get("error"):
                 raise RuntimeError(resp["error"].get("message") or "ACP prompt error")
             result_obj = resp.get("result") or {}
@@ -1244,7 +1392,18 @@ class _PersistentAcpSession:
             except Exception:
                 pass
 
+    async def rotate_session(self) -> None:
+        await self.cancel_turn()
+        self.bound_thread_id = None
+        if self.proc is not None and self.proc.returncode is None:
+            self.session_id = None
+            try:
+                await self.ensure_ready()
+            except Exception:
+                await self.close()
+
     async def close(self) -> None:
+        self.bound_thread_id = None
         for req_id in list(self._pending_perms.keys()):
             self.resolve_permission(req_id, cancelled=True)
         for req_id in list(self._pending_elicitations.keys()):
@@ -1322,6 +1481,7 @@ class _OpenAiCompatSession:
         }
         self._chat_messages: list[dict[str, str]] = []
         self._cancel_event = threading.Event()
+        self.bound_thread_id: str | None = None
 
     @property
     def cmd(self) -> list[str]:
@@ -1453,6 +1613,8 @@ class _OpenAiCompatSession:
         else:
             self.current_model = models[0]["value"]
         self.session_id = f"http-{uuid.uuid4().hex[:10]}"
+        self._chat_messages.clear()
+        self.bound_thread_id = None
         if self.allow_model_cache and self.available_models:
             try:
                 save_agent_models(self.agent_id, self.available_models, self.current_model, cache_path=self.model_cache_path)
@@ -1631,11 +1793,33 @@ class _OpenAiCompatSession:
                 "run_status": "idle",
             })
 
+    def hydrate_history(self, prior_messages: list[dict[str, Any]]) -> None:
+        hydrated: list[dict[str, str]] = []
+        for m in prior_messages[-24:]:
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            if role == "assistant" and m.get("status") in {"error", "external_only"}:
+                continue
+            body = str(m.get("content") or "").strip()
+            if body:
+                hydrated.append({"role": role, "content": body})
+        self._chat_messages = hydrated
+
+    async def rotate_session(self) -> None:
+        self._cancel_event.set()
+        self._chat_messages.clear()
+        self.bound_thread_id = None
+
     async def cancel_turn(self) -> None:
         self._cancel_event.set()
 
     async def close(self) -> None:
         self._cancel_event.set()
+        self._chat_messages.clear()
+        self.bound_thread_id = None
         self.session_id = None
 
 
@@ -1655,24 +1839,179 @@ class AgentChatManager:
         service_url_provider: Callable[[], str] | None = None,
         broadcast: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         service_file: Path | str = SERVICE_FILE,
+        ensure_credentials: Callable[[], None] | None = None,
         registry: AgentRegistry | None = None,
         model_cache_path: Path | None = None,
+        chat_history_path: Path | str | None = None,
+        engine_backend: str = "zemax",
     ) -> None:
         self.workspace_root = Path(workspace_root)
         self.engine = engine
+        self._engine_backend = (engine_backend or "zemax").strip().lower()
         self.output_root = Path(output_root)
         self.service_url_provider = service_url_provider
         self.broadcast = broadcast
         self.service_file = str(service_file)
+        self.ensure_credentials = ensure_credentials
         self.registry = registry if registry is not None else AgentRegistry()
         self.model_cache_path = Path(model_cache_path) if model_cache_path is not None else None
-        self._histories: dict[str, list[dict[str, Any]]] = {}
+        self.chat_history_path = (
+            Path(chat_history_path)
+            if chat_history_path is not None
+            else (self.output_root / "workbench_service" / "agent_conversations.json")
+        )
+        self._store_lock = threading.RLock()
+        self._threads: dict[str, dict[str, Any]] = {}
+        self._active_threads: dict[str, str | None] = {}
+        self._last_persist_mono: float = 0.0
         self._statuses: dict[str, str] = {}
         self._sessions: dict[str, _PersistentAcpSession | _OpenAiCompatSession] = {}
         self._active_tasks: dict[str, asyncio.Task] = {}
         self._preferred_models: dict[str, str] = {}
         self._preferred_config: dict[str, dict[str, Any]] = {}
         self._custom_commands: dict[str, str] = {}
+        self._load_persisted_state()
+
+    def _load_persisted_state(self) -> None:
+        with self._store_lock:
+            if not self.chat_history_path.exists():
+                return
+            try:
+                raw = json.loads(self.chat_history_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                return
+            if not isinstance(raw, dict):
+                return
+            prefs = raw.get("preferences") if isinstance(raw.get("preferences"), dict) else {}
+            if isinstance(prefs.get("models"), dict):
+                self._preferred_models = {
+                    str(k): str(v) for k, v in prefs["models"].items() if k and isinstance(v, str) and v.strip()
+                }
+            if isinstance(prefs.get("config"), dict):
+                self._preferred_config = {
+                    str(k): dict(v) for k, v in prefs["config"].items() if k and isinstance(v, dict)
+                }
+            if isinstance(prefs.get("custom_commands"), dict):
+                self._custom_commands = {
+                    str(k): str(v) for k, v in prefs["custom_commands"].items() if k and isinstance(v, str) and v.strip()
+                }
+            loaded_threads: dict[str, dict[str, Any]] = {}
+            for item in raw.get("threads") or []:
+                if not isinstance(item, dict):
+                    continue
+                tid = str(item.get("id") or "").strip()
+                aid = str(item.get("agent_id") or "").strip().lower()
+                raw_msgs = item.get("messages")
+                if not tid or not aid or not isinstance(raw_msgs, list):
+                    continue
+                clean_msgs = [
+                    _sanitize_persisted_message(m)
+                    for m in raw_msgs[-MAX_HISTORY_MESSAGES:]
+                    if isinstance(m, dict) and m.get("role") in {"user", "assistant"}
+                ]
+                if not clean_msgs:
+                    continue
+                first_user = next((m for m in clean_msgs if m.get("role") == "user"), None)
+                title = str(item.get("title") or "").strip() or _derive_thread_title(
+                    (first_user or {}).get("content") or ""
+                )
+                created_at = str(item.get("created_at") or clean_msgs[0].get("created_at") or _now_iso())
+                updated_at = str(item.get("updated_at") or clean_msgs[-1].get("created_at") or created_at)
+                loaded_threads[tid] = {
+                    "id": tid,
+                    "agent_id": aid,
+                    "title": title,
+                    "project_name": str(item.get("project_name") or ""),
+                    "model": str(item.get("model") or ""),
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "messages": clean_msgs,
+                }
+            self._threads = loaded_threads
+            raw_active = raw.get("active_threads") if isinstance(raw.get("active_threads"), dict) else {}
+            active_map: dict[str, str | None] = {}
+            for aid_key, tid_val in raw_active.items():
+                aid_norm = str(aid_key or "").strip().lower()
+                if not aid_norm:
+                    continue
+                if tid_val is None:
+                    active_map[aid_norm] = None
+                elif isinstance(tid_val, str) and tid_val in self._threads and self._threads[tid_val]["agent_id"] == aid_norm:
+                    active_map[aid_norm] = tid_val
+            by_agent: dict[str, list[dict[str, Any]]] = {}
+            for thr in self._threads.values():
+                by_agent.setdefault(thr["agent_id"], []).append(thr)
+            for aid_norm, thr_list in by_agent.items():
+                if aid_norm not in active_map:
+                    thr_list.sort(key=lambda t: (t.get("updated_at") or "", t.get("created_at") or ""), reverse=True)
+                    active_map[aid_norm] = thr_list[0]["id"]
+            self._active_threads = active_map
+
+    def _persist_state(self) -> None:
+        with self._store_lock:
+            active_ids = {tid for tid in self._active_threads.values() if tid}
+            all_threads = [t for t in self._threads.values() if t.get("messages")]
+            all_threads.sort(
+                key=lambda t: (t["id"] in active_ids, t.get("updated_at") or "", t.get("created_at") or ""),
+                reverse=True,
+            )
+            if len(all_threads) > MAX_SAVED_THREADS:
+                kept = all_threads[:MAX_SAVED_THREADS]
+                kept_ids = {t["id"] for t in kept}
+                for tid in list(self._threads.keys()):
+                    if tid not in kept_ids:
+                        self._threads.pop(tid, None)
+                all_threads = kept
+            payload = {
+                "version": 1,
+                "active_threads": dict(self._active_threads),
+                "preferences": {
+                    "models": dict(self._preferred_models),
+                    "config": deepcopy(self._preferred_config),
+                    "custom_commands": dict(self._custom_commands),
+                },
+                "threads": deepcopy(all_threads),
+            }
+            try:
+                self.chat_history_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.chat_history_path.with_name(
+                    f"{self.chat_history_path.name}.tmp-{os.getpid()}-{threading.get_ident()}"
+                )
+                tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, self.chat_history_path)
+                self._last_persist_mono = time.monotonic()
+            except OSError:
+                pass
+
+    def _get_active_messages(self, aid: str) -> list[dict[str, Any]]:
+        with self._store_lock:
+            tid = self._active_threads.get(aid)
+            if tid and tid in self._threads:
+                return self._threads[tid]["messages"]
+            return []
+
+    def list_threads(self, agent_id: str | None = None) -> list[dict[str, Any]]:
+        aid = self._normalize_id(agent_id) if agent_id is not None else None
+        with self._store_lock:
+            items = [
+                t
+                for t in self._threads.values()
+                if t.get("messages") and (aid is None or t.get("agent_id") == aid)
+            ]
+            items.sort(key=lambda t: (t.get("updated_at") or "", t.get("created_at") or ""), reverse=True)
+            return [
+                {
+                    "id": t["id"],
+                    "agent_id": t["agent_id"],
+                    "title": t["title"],
+                    "project_name": t.get("project_name") or "",
+                    "model": t.get("model") or "",
+                    "message_count": len(t.get("messages") or []),
+                    "created_at": t.get("created_at") or "",
+                    "updated_at": t.get("updated_at") or "",
+                }
+                for t in items
+            ]
 
     def _normalize_id(self, agent_id: str | None) -> str:
         raw = str(agent_id or "").strip().lower()
@@ -1683,6 +2022,27 @@ class AgentChatManager:
         return "codex"
 
     async def _emit(self, payload: dict[str, Any]) -> None:
+        ev = payload.get("event")
+        aid = payload.get("agent_id")
+        if isinstance(aid, str) and payload.get("message"):
+            with self._store_lock:
+                tid = self._active_threads.get(aid)
+                thr = self._threads.get(tid) if tid else None
+                if thr is not None:
+                    thr["updated_at"] = _now_iso()
+                    if payload.get("current_model"):
+                        thr["model"] = str(payload["current_model"])
+            if ev == "delta":
+                if time.monotonic() - self._last_persist_mono >= STREAM_PERSIST_INTERVAL_S:
+                    await asyncio.to_thread(self._persist_state)
+            else:
+                await asyncio.to_thread(self._persist_state)
+            if ev in {"done", "error"}:
+                payload = {
+                    **payload,
+                    "current_thread_id": self._active_threads.get(aid),
+                    "threads": self.list_threads(aid),
+                }
         if self.broadcast is None:
             return
         try:
@@ -1763,12 +2123,20 @@ class AgentChatManager:
                 if synth is not None:
                     cfg_opts.append(synth)
                     meta["config_options"] = cfg_opts
+        with self._store_lock:
+            active_tid = self._active_threads.get(aid)
+            if active_tid and active_tid not in self._threads:
+                active_tid = None
+                self._active_threads[aid] = None
+            active_messages = deepcopy(self._get_active_messages(aid))
         return {
             "status": "success",
             "agent_id": aid,
             "run_status": self._statuses.get(aid, "idle"),
             "pending_permission": sess.current_permission() if sess else None,
-            "messages": deepcopy(self._histories.get(aid, [])),
+            "current_thread_id": active_tid,
+            "threads": self.list_threads(aid),
+            "messages": active_messages,
             "custom_command": self._custom_commands.get(aid, ""),
             "preferred_config": dict(self._preferred_config.get(aid, {})),
             **meta,
@@ -1784,11 +2152,44 @@ class AgentChatManager:
             out[aid] = usage
         return out
 
-    def _append_message(self, agent_id: str, msg: dict[str, Any]) -> None:
-        bucket = self._histories.setdefault(agent_id, [])
-        bucket.append(msg)
-        if len(bucket) > MAX_HISTORY_MESSAGES:
-            del bucket[: len(bucket) - MAX_HISTORY_MESSAGES]
+    def _append_message(
+        self,
+        agent_id: str,
+        msg: dict[str, Any],
+        *,
+        project_name: str | None = None,
+        model: str | None = None,
+    ) -> str:
+        now = _now_iso()
+        with self._store_lock:
+            tid = self._active_threads.get(agent_id)
+            thr = self._threads.get(tid) if tid else None
+            if thr is None:
+                tid = f"thr_{uuid.uuid4().hex[:12]}"
+                title_src = msg.get("content") if msg.get("role") == "user" else ""
+                thr = {
+                    "id": tid,
+                    "agent_id": agent_id,
+                    "title": _derive_thread_title(str(title_src or "")),
+                    "project_name": str(project_name or ""),
+                    "model": str(model or ""),
+                    "created_at": str(msg.get("created_at") or now),
+                    "updated_at": now,
+                    "messages": [],
+                }
+                self._threads[tid] = thr
+                self._active_threads[agent_id] = tid
+            else:
+                thr["updated_at"] = now
+                if project_name:
+                    thr["project_name"] = str(project_name)
+                if model:
+                    thr["model"] = str(model)
+            bucket = thr["messages"]
+            bucket.append(msg)
+            if len(bucket) > MAX_HISTORY_MESSAGES:
+                del bucket[: len(bucket) - MAX_HISTORY_MESSAGES]
+            return tid
 
     def _build_env_for_agent(
         self,
@@ -1898,6 +2299,47 @@ class AgentChatManager:
         reason = "external_only" if (agent_id == "antigravity" or (agent and not agent.get("supports_acp"))) else "missing_runtime"
         return {"transport": "acp", "cmd": None, "env": {}, "desktop_permissions": None, "report": report, "reason": reason}
 
+    def _build_mcp_servers_for_spec(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
+        report = spec["report"]
+        bridge_script = str((self.workspace_root / "mcp_bridge.py").resolve())
+        svc_url = self.service_url_provider() if self.service_url_provider else None
+        mcp_env = [
+            {"name": "OPTIFORGE_SERVICE_FILE", "value": self.service_file},
+            {"name": "PYTHONIOENCODING", "value": "utf-8"},
+            {"name": "PYTHONUTF8", "value": "1"},
+        ]
+        if svc_url:
+            mcp_env.append({"name": "OPTIFORGE_SERVICE_URL", "value": svc_url})
+        python_exe = (report.get("toolchains") or {}).get("python") or sys.executable
+        return [{
+            "name": "optiforge",
+            "command": python_exe,
+            "args": ["-B", bridge_script],
+            "env": mcp_env,
+        }]
+
+    def _expected_spec_signature(self, spec: dict[str, Any]) -> Any:
+        if spec.get("transport") == "openai_compat":
+            entry = spec["entry"]
+            return (
+                "openai_compat",
+                entry["base_url"],
+                resolve_api_key(entry.get("api_key")),
+                entry.get("default_model", ""),
+                spec.get("proxy_url") or "",
+            )
+        mcp_servers = self._build_mcp_servers_for_spec(spec)
+        mcp_sig = tuple(
+            (
+                s.get("name"),
+                s.get("command"),
+                tuple(s.get("args") or ()),
+                tuple((e.get("name"), e.get("value")) for e in (s.get("env") or [])),
+            )
+            for s in mcp_servers
+        )
+        return ("acp", tuple(spec["cmd"]), spec["env"].get("HTTPS_PROXY", ""), mcp_sig)
+
     def _create_session_from_spec(
         self,
         aid: str,
@@ -1920,19 +2362,7 @@ class AgentChatManager:
             self._sessions[aid] = sess
             return sess
 
-        report = spec["report"]
-        bridge_script = str((self.workspace_root / "mcp_bridge.py").resolve())
-        svc_url = self.service_url_provider() if self.service_url_provider else None
-        mcp_env = [{"name": "OPTIFORGE_SERVICE_FILE", "value": self.service_file}]
-        if svc_url:
-            mcp_env.append({"name": "OPTIFORGE_SERVICE_URL", "value": svc_url})
-        python_exe = (report.get("toolchains") or {}).get("python") or sys.executable
-        mcp_servers = [{
-            "name": "optiforge",
-            "command": python_exe,
-            "args": ["-B", bridge_script],
-            "env": mcp_env,
-        }]
+        mcp_servers = self._build_mcp_servers_for_spec(spec)
         sess = _PersistentAcpSession(
             aid,
             spec["cmd"],
@@ -2031,10 +2461,14 @@ class AgentChatManager:
         auto_install: bool = True,
     ) -> dict[str, Any]:
         aid = self._normalize_id(agent_id)
+        if self.ensure_credentials is not None:
+            await asyncio.to_thread(self.ensure_credentials)
         if custom_command and custom_command.strip():
             self._custom_commands[aid] = custom_command.strip()
         if model_id and str(model_id).strip():
             self._preferred_models[aid] = str(model_id).strip()
+        if (custom_command and custom_command.strip()) or (model_id and str(model_id).strip()):
+            await asyncio.to_thread(self._persist_state)
 
         spec = self._resolve_session_spec(aid, custom_command=custom_command)
         if spec.get("transport") == "acp" and spec.get("cmd") is None and auto_install:
@@ -2055,11 +2489,7 @@ class AgentChatManager:
             )
             return {"status": "error", "code": reason or "UNAVAILABLE", "message": msg, **self.get_state(aid)}
 
-        expected_sig = (
-            ("openai_compat", spec["entry"]["base_url"], resolve_api_key(spec["entry"].get("api_key")), spec["entry"].get("default_model", ""), spec.get("proxy_url") or "")
-            if spec.get("transport") == "openai_compat"
-            else ("acp", tuple(spec["cmd"]), spec["env"].get("HTTPS_PROXY", ""))
-        )
+        expected_sig = self._expected_spec_signature(spec)
         existing = self._sessions.get(aid)
         if existing and existing.spec_signature != expected_sig:
             await existing.close()
@@ -2123,6 +2553,7 @@ class AgentChatManager:
         if not mid:
             return {"status": "error", "message": "model_id is required"}
         self._preferred_models[aid] = mid
+        await asyncio.to_thread(self._persist_state)
         sess = self._sessions.get(aid)
         if sess and sess.is_alive:
             try:
@@ -2140,6 +2571,7 @@ class AgentChatManager:
         if not cid:
             return {"status": "error", "message": "config_id is required"}
         self._preferred_config.setdefault(aid, {})[cid] = value
+        await asyncio.to_thread(self._persist_state)
         sess = self._sessions.get(aid)
         if sess and sess.is_alive:
             try:
@@ -2155,6 +2587,7 @@ class AgentChatManager:
         agent_id: str,
         prompt: str,
         *,
+        display_text: str | None = None,
         attach_context: bool = True,
         custom_command: str | None = None,
         model_id: str | None = None,
@@ -2163,6 +2596,7 @@ class AgentChatManager:
         text = (prompt or "").strip()
         if not text:
             return {"status": "error", "message": "Prompt cannot be empty."}
+        visible_text = (display_text or "").strip() or text
 
         if self._statuses.get(aid) in {"running", "awaiting_permission"}:
             return {"status": "error", "code": "AGENT_BUSY", "message": "Agent is currently busy."}
@@ -2171,21 +2605,45 @@ class AgentChatManager:
             self._custom_commands[aid] = custom_command.strip()
         if model_id and str(model_id).strip():
             self._preferred_models[aid] = str(model_id).strip()
+        if (custom_command and custom_command.strip()) or (model_id and str(model_id).strip()):
+            await asyncio.to_thread(self._persist_state)
+
+        if self.ensure_credentials is not None:
+            await asyncio.to_thread(self.ensure_credentials)
 
         state = self.engine.state.read()
         dfm = audit_snapshot_dfm(state.get("snapshot"), state.get("model_revision"))
-        context_block = build_optical_context(state, dfm) if attach_context else ""
+        workflow_view = None
+        if attach_context and hasattr(self.engine, "read_workflow_view"):
+            try:
+                workflow_view = await asyncio.to_thread(self.engine.read_workflow_view)
+            except Exception:
+                workflow_view = None
+        context_block = (
+            build_optical_context(state, dfm, workflow_view, engine_backend=self._engine_backend)
+            if attach_context else ""
+        )
         full_prompt = f"{context_block}\n\n[User Request]\n{text}" if context_block else text
+        active_project = str(state.get("active_project") or "")
+        prior_messages = deepcopy(self._get_active_messages(aid))
 
-        user_msg = {
+        user_msg: dict[str, Any] = {
             "id": uuid.uuid4().hex[:12],
             "role": "user",
-            "content": text,
+            "content": visible_text,
             "has_context": bool(context_block),
             "created_at": _now_iso(),
             "status": "done",
         }
-        self._append_message(aid, user_msg)
+        if visible_text != text:
+            user_msg["raw_prompt"] = text
+        thread_id = self._append_message(
+            aid,
+            user_msg,
+            project_name=active_project,
+            model=self._preferred_models.get(aid),
+        )
+        await asyncio.to_thread(self._persist_state)
 
         spec = self._resolve_session_spec(aid, custom_command=custom_command)
         if spec.get("transport") == "acp" and spec.get("cmd") is None:
@@ -2203,10 +2661,18 @@ class AgentChatManager:
                     "status": "external_only",
                     "tool_calls": [],
                 }
-                self._append_message(aid, assistant_msg)
+                self._append_message(aid, assistant_msg, project_name=active_project)
                 self._statuses[aid] = "idle"
                 await self._emit({"event": "done", "agent_id": aid, "message": deepcopy(assistant_msg), "run_status": "idle"})
-                return {"status": "success", "agent_id": aid, "run_status": "idle", "user_message": user_msg, "assistant_message": assistant_msg}
+                return {
+                    "status": "success",
+                    "agent_id": aid,
+                    "run_status": "idle",
+                    "current_thread_id": thread_id,
+                    "threads": self.list_threads(aid),
+                    "user_message": user_msg,
+                    "assistant_message": assistant_msg,
+                }
 
             assistant_msg = {
                 "id": uuid.uuid4().hex[:12],
@@ -2217,16 +2683,20 @@ class AgentChatManager:
                 "status": "error",
                 "tool_calls": [],
             }
-            self._append_message(aid, assistant_msg)
+            self._append_message(aid, assistant_msg, project_name=active_project)
             self._statuses[aid] = "idle"
             await self._emit({"event": "error", "agent_id": aid, "message": deepcopy(assistant_msg), "run_status": "idle"})
-            return {"status": "success", "agent_id": aid, "run_status": "idle", "user_message": user_msg, "assistant_message": assistant_msg}
+            return {
+                "status": "success",
+                "agent_id": aid,
+                "run_status": "idle",
+                "current_thread_id": thread_id,
+                "threads": self.list_threads(aid),
+                "user_message": user_msg,
+                "assistant_message": assistant_msg,
+            }
 
-        expected_sig = (
-            ("openai_compat", spec["entry"]["base_url"], resolve_api_key(spec["entry"].get("api_key")), spec["entry"].get("default_model", ""), spec.get("proxy_url") or "")
-            if spec.get("transport") == "openai_compat"
-            else ("acp", tuple(spec["cmd"]), spec["env"].get("HTTPS_PROXY", ""))
-        )
+        expected_sig = self._expected_spec_signature(spec)
         existing = self._sessions.get(aid)
         if existing and existing.spec_signature != expected_sig:
             await existing.close()
@@ -2245,7 +2715,13 @@ class AgentChatManager:
             "created_at": _now_iso(),
             "status": "streaming",
         }
-        self._append_message(aid, assistant_msg)
+        self._append_message(
+            aid,
+            assistant_msg,
+            project_name=active_project,
+            model=existing.current_model or self._preferred_models.get(aid),
+        )
+        await asyncio.to_thread(self._persist_state)
         self._statuses[aid] = "running"
 
         async def _drive() -> None:
@@ -2266,7 +2742,24 @@ class AgentChatManager:
                 return
             except Exception:
                 pass
-            await existing.run_prompt(full_prompt, assistant_msg, user_text=text)
+
+            prompt_for_turn = full_prompt
+            if getattr(existing, "bound_thread_id", None) != thread_id:
+                if isinstance(existing, _OpenAiCompatSession):
+                    existing.hydrate_history(prior_messages)
+                elif prior_messages:
+                    resumed_block = _format_resumed_history_block(prior_messages)
+                    if resumed_block:
+                        if context_block:
+                            prompt_for_turn = f"{context_block}\n\n{resumed_block}\n\n[User Request]\n{text}"
+                        else:
+                            prompt_for_turn = f"{resumed_block}\n\n[User Request]\n{text}"
+                if existing.is_alive:
+                    existing.bound_thread_id = thread_id
+
+            await existing.run_prompt(prompt_for_turn, assistant_msg, user_text=text)
+            if existing.is_alive and getattr(existing, "bound_thread_id", None) is None:
+                existing.bound_thread_id = thread_id
 
         task = asyncio.create_task(_drive(), name=f"optiforge-agent-{aid}")
         self._active_tasks[aid] = task
@@ -2275,6 +2768,8 @@ class AgentChatManager:
             "agent_id": aid,
             "run_status": "running",
             "session_alive": existing.is_alive,
+            "current_thread_id": thread_id,
+            "threads": self.list_threads(aid),
             "user_message": user_msg,
             "assistant_message": assistant_msg,
         }
@@ -2331,16 +2826,82 @@ class AgentChatManager:
         self._statuses[aid] = "idle"
         return self.get_state(aid)
 
+    async def new_thread(self, agent_id: str) -> dict[str, Any]:
+        aid = self._normalize_id(agent_id)
+        await self.cancel(aid)
+        sess = self._sessions.get(aid)
+        if sess is not None:
+            await sess.rotate_session()
+        with self._store_lock:
+            self._active_threads[aid] = None
+        self._statuses[aid] = "idle"
+        await asyncio.to_thread(self._persist_state)
+        state = self.get_state(aid)
+        await self._emit({"event": "thread_changed", **state})
+        return state
+
+    async def select_thread(self, agent_id: str, thread_id: str) -> dict[str, Any]:
+        aid = self._normalize_id(agent_id)
+        tid = str(thread_id or "").strip()
+        with self._store_lock:
+            thr = self._threads.get(tid)
+            if thr is None or thr.get("agent_id") != aid:
+                return {"status": "error", "code": "THREAD_NOT_FOUND", "message": f"Conversation `{tid}` not found."}
+            prev_tid = self._active_threads.get(aid)
+        if prev_tid != tid:
+            await self.cancel(aid)
+            sess = self._sessions.get(aid)
+            if sess is not None:
+                await sess.rotate_session()
+            with self._store_lock:
+                self._active_threads[aid] = tid
+            self._statuses[aid] = "idle"
+            await asyncio.to_thread(self._persist_state)
+        state = self.get_state(aid)
+        await self._emit({"event": "thread_changed", **state})
+        return state
+
+    async def delete_thread(self, agent_id: str, thread_id: str) -> dict[str, Any]:
+        aid = self._normalize_id(agent_id)
+        tid = str(thread_id or "").strip()
+        with self._store_lock:
+            thr = self._threads.get(tid)
+            if thr is None or thr.get("agent_id") != aid:
+                return {"status": "error", "code": "THREAD_NOT_FOUND", "message": f"Conversation `{tid}` not found."}
+            was_active = self._active_threads.get(aid) == tid
+        if was_active:
+            await self.cancel(aid)
+            sess = self._sessions.get(aid)
+            if sess is not None:
+                await sess.rotate_session()
+        with self._store_lock:
+            self._threads.pop(tid, None)
+            if was_active:
+                remaining = [t for t in self._threads.values() if t.get("agent_id") == aid and t.get("messages")]
+                remaining.sort(key=lambda t: (t.get("updated_at") or "", t.get("created_at") or ""), reverse=True)
+                self._active_threads[aid] = remaining[0]["id"] if remaining else None
+        self._statuses[aid] = "idle"
+        await asyncio.to_thread(self._persist_state)
+        state = self.get_state(aid)
+        await self._emit({"event": "thread_changed", **state})
+        return state
+
     async def reset(self, agent_id: str) -> dict[str, Any]:
         aid = self._normalize_id(agent_id)
         await self.cancel(aid)
         sess = self._sessions.pop(aid, None)
         if sess:
             await sess.close()
-        self._histories[aid] = []
+        with self._store_lock:
+            active_tid = self._active_threads.get(aid)
+            if active_tid:
+                self._threads.pop(active_tid, None)
+            self._active_threads[aid] = None
         self._statuses[aid] = "idle"
-        await self._emit({"event": "reset", "agent_id": aid, "run_status": "idle", "messages": []})
-        return self.get_state(aid)
+        await asyncio.to_thread(self._persist_state)
+        state = self.get_state(aid)
+        await self._emit({"event": "reset", **state})
+        return state
 
     async def close(self) -> None:
         for aid in list(self._active_tasks.keys()):
@@ -2349,3 +2910,4 @@ class AgentChatManager:
             await sess.close()
         self._sessions.clear()
         self._active_tasks.clear()
+        await asyncio.to_thread(self._persist_state)

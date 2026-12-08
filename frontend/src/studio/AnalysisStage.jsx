@@ -10,7 +10,7 @@ import AnalysisHistory from '../AnalysisHistory.jsx';
 import EChartBox from './EChartBox.jsx';
 import { MtfCurveIcon, WavefrontMarkIcon } from './OpticalIcons.jsx';
 import { useLocale } from './i18n.js';
-import { buildGlassMapOption, computeOpticalTelemetry, isSimulatedEngine, powerScaleToInverseMeters } from './optical-metrics.js';
+import { buildGlassMapOption, computeOpticalTelemetry, isSimulatedEngine, powerScaleToInverseMeters, resolveEngineBadge } from './optical-metrics.js';
 import { localizeVerdictCriteria } from './analysis-comparison.js';
 import {
   CRAMERI_VIK_GRADIENT,
@@ -416,6 +416,7 @@ export default function AnalysisStage({
 
   const r = analysis.result;
   const simulatedRun = isSimulatedEngine(r?.engine, sync.demoMode);
+  const analysisEngineBadge = resolveEngineBadge(r?.engine, sync.engineBackend, sync.demoMode);
   const settings = draft?.identity === identity ? draft.settings : r?.settings || (model ? defaultAnalysisSettings(model) : null);
   const busy = ['running', 'queued'].includes(analysis.status);
   const resultFields = r?.settings.fields || [];
@@ -480,7 +481,7 @@ export default function AnalysisStage({
 
   const copySummaryMarkdown = async () => {
     if (!r || !metrics) return;
-    const engineTag = simulatedRun ? 'SIMULATED' : 'NATIVE';
+    const engineTag = analysisEngineBadge.longLabel;
     const lines = [
       `## Optical Analysis Summary (${model?.name || r.source?.model_project || 'Model'} · r${r.source?.model_revision ?? 0} · ${engineTag})`,
       '',
@@ -1020,9 +1021,9 @@ export default function AnalysisStage({
                       </div>
                       <span
                         data-testid="analysis-engine-badge"
-                        className={`badge-status flex-shrink-0 ${simulatedRun ? 'badge-warn' : 'badge-info'}`}
+                        className={`badge-status flex-shrink-0 ${analysisEngineBadge.tone === 'pass' ? 'badge-pass' : analysisEngineBadge.tone === 'warn' ? 'badge-warn' : 'badge-info'}`}
                       >
-                        {simulatedRun ? 'SIM' : 'NATIVE'}
+                        {analysisEngineBadge.label}
                       </span>
                     </div>
                   </div>

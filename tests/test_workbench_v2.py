@@ -2091,6 +2091,351 @@ class WorkbenchV2Tests(unittest.TestCase):
         self.assertEqual(len(sm["verts"]), len(sm["norms"]))
         self.assertTrue(all(math.isfinite(v) for v in sm["verts"] + sm["norms"]))
 
+    def test_desktop_service_file_self_healing_isolation_and_python_resolution(self):
+        from workbench_v2.agent_bridge import ACP_PROMPT_TIMEOUT_S, build_optical_context
+        from workbench_v2.agent_doctor import _resolve_python_executable
+        from workbench_v2.app import (
+            cleanup_v2_service_file,
+            create_app,
+            ensure_v2_service_file,
+            write_v2_service_file,
+        )
+
+        self.assertGreaterEqual(ACP_PROMPT_TIMEOUT_S, 1200.0)
+        resolved_py = _resolve_python_executable(ROOT)
+        self.assertEqual(Path(resolved_py).resolve(), Path(sys.executable).resolve())
+
+        svc_file = self.output_root / "isolated_service.json"
+        write_v2_service_file("http://127.0.0.1:64197", "dead-tok", "dead-inst", svc_file)
+
+        # Dead port in service.json is automatically healed back to the live instance
+        healed = ensure_v2_service_file(
+            "http://127.0.0.1:56375",
+            "live-tok",
+            "live-inst",
+            svc_file,
+            probe=lambda _url: False,
+        )
+        self.assertTrue(healed)
+        saved = json.loads(svc_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["url"], "http://127.0.0.1:56375")
+        self.assertEqual(saved["service_instance_id"], "live-inst")
+
+        # Another genuinely alive workbench instance is never clobbered
+        write_v2_service_file("http://127.0.0.1:59999", "other-tok", "other-inst", svc_file)
+        not_clobbered = ensure_v2_service_file(
+            "http://127.0.0.1:56375",
+            "live-tok",
+            "live-inst",
+            svc_file,
+            probe=lambda u: u == "http://127.0.0.1:59999",
+        )
+        self.assertFalse(not_clobbered)
+        cleanup_v2_service_file("live-inst", svc_file)
+        self.assertTrue(svc_file.is_file())
+        cleanup_v2_service_file("other-inst", svc_file)
+        self.assertFalse(svc_file.exists())
+
+        # Custom service_file + ensure_credentials propagate through create_app -> detect_agents & ACP
+        heal_calls = []
+        custom_app = create_app(
+            self.engine,
+            output_root=self.output_root,
+            token=self.token,
+            service_url_provider=lambda: "http://127.0.0.1:56375",
+            service_file=svc_file,
+            ensure_credentials=lambda: (
+                heal_calls.append(1),
+                write_v2_service_file("http://127.0.0.1:56375", self.token, "live-inst", svc_file),
+            )[-1],
+            registry_path=self.output_root / "agent-registry.json",
+            model_cache_path=self.output_root / "acp-models-cache.json",
+        )
+        with TestClient(custom_app) as client:
+            det = client.get("/api/agents/detect", headers=self._headers()).json()
+            self.assertGreaterEqual(len(heal_calls), 1)
+            self.assertTrue(svc_file.is_file())
+            snippet_env = det["mcp_bridge"]["snippet"]["mcpServers"]["optiforge"]["env"]
+            self.assertEqual(Path(snippet_env["OPTIFORGE_SERVICE_FILE"]).resolve(), svc_file.resolve())
+            self.assertNotIn("OPTIFORGE_SERVICE_URL", snippet_env)
+
+        # Workflow specs, pending handoff tasks, and mcp_optiforge_* routing hint appear even with no loaded .zmx
+        wf_ctx = build_optical_context(
+            {"active_project": "opt_test", "snapshot": None},
+            None,
+            {
+                "status": "success",
+                "project_name": "opt_test",
+                "stage": "awaiting_agent",
+                "draft": {
+                    "specs": {"efl_mm": 50, "f_number": 2.8},
+                    "user_prompt": "50mm F/2.8 紧凑工业镜头",
+                },
+                "proposal": None,
+                "tasks": [
+                    {
+                        "request_id": "req-opt-01",
+                        "version": 1,
+                        "kind": "initial_proposal",
+                        "status": "pending",
+                    }
+                ],
+            },
+        )
+        self.assertIn("mcp_optiforge_*", wf_ctx)
+        self.assertIn("opt_test", wf_ctx)
+        self.assertIn("efl_mm=50", wf_ctx)
+        self.assertIn("req-opt-01", wf_ctx)
+
+        # Human-readable display_text stays in user bubble while underlying protocol prompt reaches ACP agent
+        mock_echo = self.output_root / "mock_acp_display_echo.py"
+        mock_echo.write_text(
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    mid = msg.get('id')\n"
+            "    method = msg.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}}) + '\\n')\n"
+            "    elif method == 'session/new':\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's-disp'}}) + '\\n')\n"
+            "    elif method == 'session/prompt':\n"
+            "        txt = msg['params']['prompt'][0]['text']\n"
+            "        has_proto = 'zemax_claim_design_task' in txt\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': f'PROTO={has_proto}'}}}}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        import os
+
+        old_ov = os.environ.get("OPTIFORGE_ACP_TEST_CMD")
+        os.environ["OPTIFORGE_ACP_TEST_CMD"] = json.dumps([sys.executable, str(mock_echo)])
+        try:
+            with TestClient(custom_app) as client:
+                with client.websocket_connect(f"/ws/workbench?token={self.token}", headers={"Host": "127.0.0.1:8765"}) as ws:
+                    ws.receive_json()
+                    send_res = client.post(
+                        "/api/agents/chat/send",
+                        headers=self._headers(),
+                        json={
+                            "agent_id": "codex",
+                            "prompt": "INTERNAL_PROTOCOL: call zemax_claim_design_task(request_id='req-1')",
+                            "display_text": "请为工程「opt_test」检索初始结构并生成光学设计方案。",
+                            "attach_context": False,
+                        },
+                    ).json()
+                    self.assertEqual(send_res["user_message"]["content"], "请为工程「opt_test」检索初始结构并生成光学设计方案。")
+                    self.assertNotIn("zemax_claim_design_task", send_res["user_message"]["content"])
+                    for _ in range(15):
+                        evt = ws.receive_json()
+                        if evt.get("type") == "agent_chat_event" and evt.get("event") == "done":
+                            self.assertEqual(evt["message"]["content"], "PROTO=True")
+                            break
+        finally:
+            if old_ov is None:
+                os.environ.pop("OPTIFORGE_ACP_TEST_CMD", None)
+            else:
+                os.environ["OPTIFORGE_ACP_TEST_CMD"] = old_ov
+
+    def test_persistent_conversation_history_across_restarts_and_multi_thread_resume(self):
+        import os
+
+        mock_resume = self.output_root / "mock_acp_resume.py"
+        mock_resume.write_text(
+            "import json, sys\n"
+            "seq = 0\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    mid = msg.get('id')\n"
+            "    method = msg.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}}) + '\\n')\n"
+            "    elif method == 'session/new':\n"
+            "        seq += 1\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': f's-hist-{seq}'}}) + '\\n')\n"
+            "    elif method == 'session/prompt':\n"
+            "        txt = msg['params']['prompt'][0]['text']\n"
+            "        has_restored = '[历史会话上下文恢复' in txt\n"
+            "        has_prior_turn = '双高斯初始焦距50mm' in txt\n"
+            "        reply = f'RESTORED={has_restored};PRIOR={has_prior_turn}'\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': reply}}}}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+
+        hist_file = self.output_root / "workbench_service" / "agent_conversations.json"
+        old_ov = os.environ.get("OPTIFORGE_ACP_TEST_CMD")
+        os.environ["OPTIFORGE_ACP_TEST_CMD"] = json.dumps([sys.executable, str(mock_resume)])
+        try:
+            # First Desktop lifecycle: create Thread 1, then open New Chat and create Thread 2
+            with TestClient(self.app) as client:
+                client.post(
+                    "/api/agents/model",
+                    headers=self._headers(),
+                    json={"agent_id": "codex", "model_id": "gpt-5.3-codex"},
+                )
+                with client.websocket_connect(f"/ws/workbench?token={self.token}", headers={"Host": "127.0.0.1:8765"}) as ws:
+                    ws.receive_json()
+                    s1 = client.post(
+                        "/api/agents/chat/send",
+                        headers=self._headers(),
+                        json={"agent_id": "codex", "prompt": "设计双高斯初始焦距50mm镜头", "attach_context": False},
+                    ).json()
+                    thr1_id = s1["current_thread_id"]
+                    self.assertTrue(thr1_id.startswith("thr_"))
+                    for _ in range(15):
+                        evt = ws.receive_json()
+                        if evt.get("type") == "agent_chat_event" and evt.get("event") == "done":
+                            break
+
+                    # Start a non-destructive New Chat: Thread 1 stays saved while active view becomes empty
+                    new_res = client.post(
+                        "/api/agents/chat/new",
+                        headers=self._headers(),
+                        json={"agent_id": "codex"},
+                    ).json()
+                    self.assertEqual(new_res["messages"], [])
+                    self.assertIsNone(new_res["current_thread_id"])
+                    self.assertEqual(len(new_res["threads"]), 1)
+                    self.assertEqual(new_res["threads"][0]["id"], thr1_id)
+
+                    # Send message in Thread 2
+                    s2 = client.post(
+                        "/api/agents/chat/send",
+                        headers=self._headers(),
+                        json={"agent_id": "codex", "prompt": "第二个独立会话：检查公差灵敏度", "attach_context": False},
+                    ).json()
+                    thr2_id = s2["current_thread_id"]
+                    self.assertNotEqual(thr2_id, thr1_id)
+                    for _ in range(15):
+                        evt = ws.receive_json()
+                        if evt.get("type") == "agent_chat_event" and evt.get("event") == "done":
+                            break
+
+            self.assertTrue(hist_file.exists())
+            # Simulate abrupt Windows window close mid-stream on Thread 2
+            saved_disk = json.loads(hist_file.read_text(encoding="utf-8"))
+            for t_obj in saved_disk["threads"]:
+                if t_obj["id"] == thr2_id:
+                    t_obj["messages"].append(
+                        {
+                            "id": "interrupted-1",
+                            "role": "assistant",
+                            "content": "半截输出内容",
+                            "tool_calls": [{"id": "tc1", "title": "zemax_system_info", "status": "running"}],
+                            "pending_permission": {"request_id": "p1"},
+                            "status": "streaming",
+                        }
+                    )
+            hist_file.write_text(json.dumps(saved_disk, ensure_ascii=False), encoding="utf-8")
+
+            # Second Desktop lifecycle: brand-new app instance recovers threads, sanitizes streaming status, and resumes context
+            restarted_app = create_app(
+                self.engine,
+                desktop_mode=True,
+                output_root=self.output_root,
+                token=self.token,
+                registry_path=self.output_root / "agent-registry.json",
+                model_cache_path=self.output_root / "acp-models-cache.json",
+            )
+            with TestClient(restarted_app) as client2:
+                st = client2.get("/api/agents/chat/state?agent_id=codex", headers=self._headers()).json()
+                self.assertEqual(st["current_thread_id"], thr2_id)
+                self.assertEqual(st["current_model"], "gpt-5.3-codex")
+                self.assertEqual(len(st["threads"]), 2)
+                recovered_last = st["messages"][-1]
+                self.assertEqual(recovered_last["id"], "interrupted-1")
+                self.assertEqual(recovered_last["status"], "done")
+                self.assertIsNone(recovered_last["pending_permission"])
+                self.assertEqual(recovered_last["tool_calls"][0]["status"], "cancelled")
+
+                # Switch back to Thread 1 and send a follow-up turn
+                sel = client2.post(
+                    "/api/agents/chat/select",
+                    headers=self._headers(),
+                    json={"agent_id": "codex", "thread_id": thr1_id},
+                ).json()
+                self.assertEqual(sel["current_thread_id"], thr1_id)
+                self.assertIn("双高斯初始焦距50mm", sel["messages"][0]["content"])
+
+                with client2.websocket_connect(f"/ws/workbench?token={self.token}", headers={"Host": "127.0.0.1:8765"}) as ws2:
+                    ws2.receive_json()
+                    # First resumed prompt on Thread 1 injects restored conversation block
+                    client2.post(
+                        "/api/agents/chat/send",
+                        headers=self._headers(),
+                        json={"agent_id": "codex", "prompt": "继续优化色差", "attach_context": False},
+                    )
+                    first_reply = ""
+                    for _ in range(15):
+                        evt = ws2.receive_json()
+                        if evt.get("type") == "agent_chat_event" and evt.get("event") == "done":
+                            first_reply = evt["message"]["content"]
+                            break
+                    self.assertEqual(first_reply, "RESTORED=True;PRIOR=True")
+
+                    # Subsequent turn in the SAME live session does not re-inject the restored block
+                    client2.post(
+                        "/api/agents/chat/send",
+                        headers=self._headers(),
+                        json={"agent_id": "codex", "prompt": "再看场曲", "attach_context": False},
+                    )
+                    second_reply = ""
+                    for _ in range(15):
+                        evt = ws2.receive_json()
+                        if evt.get("type") == "agent_chat_event" and evt.get("event") == "done":
+                            second_reply = evt["message"]["content"]
+                            break
+                    self.assertEqual(second_reply, "RESTORED=False;PRIOR=False")
+
+                # Delete Thread 2 and confirm only Thread 1 remains
+                deleted = client2.post(
+                    "/api/agents/chat/delete",
+                    headers=self._headers(),
+                    json={"agent_id": "codex", "thread_id": thr2_id},
+                ).json()
+                self.assertEqual([t["id"] for t in deleted["threads"]], [thr1_id])
+        finally:
+            if old_ov is None:
+                os.environ.pop("OPTIFORGE_ACP_TEST_CMD", None)
+            else:
+                os.environ["OPTIFORGE_ACP_TEST_CMD"] = old_ov
+
+    def test_engine_backend_provenance_across_health_session_and_agent_context(self):
+        from workbench_v2.agent_bridge import build_optical_context
+
+        optiland_app = create_app(
+            self.engine,
+            desktop_mode=True,
+            engine_backend="optiland",
+            output_root=self.output_root,
+            token=self.token,
+            registry_path=self.output_root / "agent-registry.json",
+            model_cache_path=self.output_root / "acp-models-cache.json",
+        )
+        with TestClient(optiland_app) as client:
+            h = client.get("/api/health", headers={"Host": "127.0.0.1:8765"}).json()
+            s = client.get("/api/session", headers={"Host": "127.0.0.1:8765"}).json()
+            self.assertEqual(h["engine"], "optiland")
+            self.assertEqual(s["capabilities"]["engine_backend"], "optiland")
+
+        opt_ctx = build_optical_context(
+            {"active_project": "opt_test", "snapshot": None},
+            None,
+            None,
+            engine_backend="optiland",
+        )
+        zmx_ctx = build_optical_context(
+            {"active_project": "zmx_test", "snapshot": None},
+            None,
+            None,
+            engine_backend="zemax",
+        )
+        self.assertIn("Optiland", opt_ctx)
+        self.assertIn("Zemax OpticStudio", zmx_ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

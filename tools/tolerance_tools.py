@@ -5,20 +5,125 @@ and retroreflection audit for confocal systems.
 """
 
 import math
+import os
+import re
 from typing import Any, Dict, List, Optional
+import uuid
 
 from core.zos_session import ZOSSession
 from core.operation_guard import serialized_operation
 from core.operands import _operand
 
-# Criterion name -> (ZOS-API enum attribute, human label). Resolved lazily so the tool
-# fails with a clear message rather than an AttributeError when the API shape differs.
+# Criterion name -> (ZOS-API enum attribute, human label, OpenTolerancing CriterionIndex).
 _TOLERANCE_CRITERIA = {
-    "RMS_SPOT": ("RMSSpot", "RMS Spot Radius"),
-    "RMS_WAVEFRONT": ("RMSWavefront", "RMS Wavefront"),
-    "MTF": ("MTF", "MTF"),
-    "GEO_SPOT": ("GeometricSpot", "Geometric Spot Radius"),
+    "RMS_SPOT": ("RMSSpot", "RMS Spot Radius", 0),
+    "RMS_WAVEFRONT": ("RMSWavefront", "RMS Wavefront", 3),
+    "MTF": ("MTF", "MTF", 8),
+    "GEO_SPOT": ("GeometricSpot", "Geometric Spot Radius", 0),
 }
+
+
+def _parse_open_tolerancing_report(text: str, is_mtf: bool) -> Dict[str, float]:
+    """Parse localized (EN/ZH) OpticStudio OpenTolerancing text report."""
+    # Focus on the Monte Carlo section at the end of the report if present.
+    mc_idx = max(text.rfind("Monte Carlo"), text.rfind("蒙特卡罗"), text.rfind("蒙特卡洛"))
+    section = text[mc_idx:] if mc_idx >= 0 else text
+
+    def _match_num(patterns: List[str]) -> float:
+        for pat in patterns:
+            m = re.search(pat, section, re.IGNORECASE | re.MULTILINE)
+            if m:
+                try:
+                    return float(m.group(1))
+                except ValueError:
+                    pass
+        return float("nan")
+
+    num = r"([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)"
+    nominal = _match_num([rf"^\s*(?:Nominal|名义)\s+:?\s*{num}"])
+    best = _match_num([rf"^\s*(?:Best|最佳)\s+:?\s*{num}"])
+    worst = _match_num([rf"^\s*(?:Worst|最差)\s+:?\s*{num}"])
+    mean = _match_num([rf"^\s*(?:Mean|平均数|平均)\s+:?\s*{num}"])
+    std = _match_num([rf"^\s*(?:Std\s*Dev|Standard\s*Deviation|标准差|标准偏差)\s+:?\s*{num}"])
+
+    trials = [
+        float(m.group(2))
+        for m in re.finditer(rf"^[ \t]*(\d+)[ \t]+{num}[ \t]+{num}[ \t\r]*$", section, re.MULTILINE)
+    ]
+    yield_pct = float("nan")
+    if trials and not math.isnan(nominal):
+        if is_mtf:
+            passed = sum(1 for v in trials if v >= 0.5 * nominal)
+        else:
+            passed = sum(1 for v in trials if v <= 2.0 * nominal)
+        yield_pct = 100.0 * passed / len(trials)
+    return {
+        "nominal": nominal,
+        "mean": mean,
+        "std": std,
+        "best": best,
+        "worst": worst,
+        "yield_percent": yield_pct,
+    }
+
+
+def _run_open_tolerancing_tool(system, key: str, criterion: str, label: str, tool_idx: int,
+                               num_trials: int, compensators=None) -> Dict[str, Any]:
+    """Run Monte Carlo tolerancing via ZOS-API system.Tools.OpenTolerancing()."""
+    seeded_default_tde = False
+    tde = getattr(system, "TDE", None)
+    if tde is not None and getattr(tde, "NumberOfRows", 0) <= 1:
+        wiz = getattr(tde, "SEQToleranceWizard", None)
+        if wiz is not None and hasattr(wiz, "OK"):
+            wiz.OK()
+            seeded_default_tde = True
+
+    tol = system.Tools.OpenTolerancing()
+    rf = None
+    raw_text = ""
+    try:
+        tol.CriterionIndex = int(tool_idx)
+        tol.NumberOfRuns = int(num_trials)
+        tol.OutputFile = f"_optiforge_tol_{uuid.uuid4().hex[:8]}.txt"
+        tol.RunAndWaitForCompletion()
+        if not getattr(tol, "Succeeded", True):
+            err = getattr(tol, "ErrorMessage", None) or "OpenTolerancing failed"
+            return {"status": "error", "message": str(err)}
+        rf = getattr(tol, "ResultFilename", None)
+        if rf and os.path.exists(rf):
+            raw = open(rf, "rb").read()
+            raw_text = raw.decode("utf-16-le" if raw.startswith(b"\xff\xfe") else "utf-8", errors="replace")
+    finally:
+        try:
+            tol.Close()
+        finally:
+            if rf and os.path.exists(rf):
+                try:
+                    os.remove(rf)
+                except OSError:
+                    pass
+
+    stats = _parse_open_tolerancing_report(raw_text, is_mtf=(key == "MTF"))
+    result: Dict[str, Any] = {
+        "status": "success",
+        "criterion": criterion,
+        "criterion_label": label,
+        "num_trials": num_trials,
+        "nominal_performance": None if math.isnan(stats["nominal"]) else round(stats["nominal"], 6),
+        "mean_performance": None if math.isnan(stats["mean"]) else round(stats["mean"], 6),
+        "std_performance": None if math.isnan(stats["std"]) else round(stats["std"], 6),
+        "best_performance": None if math.isnan(stats["best"]) else round(stats["best"], 6),
+        "worst_performance": None if math.isnan(stats["worst"]) else round(stats["worst"], 6),
+        "yield_percent": None if math.isnan(stats["yield_percent"]) else round(stats["yield_percent"], 3),
+    }
+    if compensators:
+        result["compensators"] = [int(s) for s in compensators]
+    if seeded_default_tde:
+        result["seeded_default_tde"] = True
+    if all(result[k] is None for k in ("nominal_performance", "mean_performance", "std_performance")):
+        result["warning"] = ("No tolerance data was recovered; define tolerances in the "
+                             "tolerance data editor before running the analysis.")
+    return result
 
 
 def zemax_run_tolerance_analysis(criterion="RMS_Spot", num_trials=100, compensators=None):
@@ -50,7 +155,14 @@ def zemax_run_tolerance_analysis(criterion="RMS_Spot", num_trials=100, compensat
     if not isinstance(num_trials, int) or num_trials < 1:
         return {"status": "error", "message": "num_trials must be a positive integer."}
 
-    enum_name, label = _TOLERANCE_CRITERIA[key]
+    enum_name, label, tool_idx = _TOLERANCE_CRITERIA[key]
+
+    if not hasattr(system.Analyses, "New_TolerancingMonteCarlo"):
+        if hasattr(getattr(system, "Tools", None), "OpenTolerancing"):
+            return _run_open_tolerancing_tool(
+                system, key, criterion, label, tool_idx, num_trials, compensators=compensators
+            )
+        return {"status": "error", "message": "Tolerancing API is unavailable in this OpticStudio build."}
 
     tol = system.Analyses.New_TolerancingMonteCarlo()
     settings = tol.GetSettings()

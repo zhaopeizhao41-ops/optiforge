@@ -1,4 +1,5 @@
 """Opt-in stdio MCP forwarding to the single local engine service."""
+import atexit
 from functools import wraps
 import inspect
 import json
@@ -154,15 +155,88 @@ VISIBLE_TOOLS = frozenset({
 })
 STANDALONE_NOTE = ("未连接工作台：本次在独立的原生会话中执行，工作台不会显示这些结果。"
                    "启动工作台后需在 Agent 应用中重新连接本 MCP 服务才能接入；运行中不会自动切换引擎。")
+OPTILAND_STANDALONE_NOTE = ("未连接工作台：本次在独立的内置 Optiland 物理引擎会话中执行，工作台不会显示这些结果。"
+                            "如需实时画布联动，请先启动 start-desktop-optiland.bat 并重新连接 MCP。")
+SUPPORTED_ENGINES = frozenset({"zemax", "optiland"})
 
 
-def _note_standalone(function, reason):
+def resolve_selected_engine() -> str:
+    """Resolve the active standalone engine ('zemax' default or 'optiland')."""
+    raw = (os.environ.get("OPTIFORGE_ENGINE") or "zemax").strip().lower()
+    if not raw:
+        return "zemax"
+    if raw not in SUPPORTED_ENGINES:
+        raise ValueError(f"Unsupported OPTIFORGE_ENGINE '{raw}'. Expected 'zemax' or 'optiland'.")
+    return raw
+
+
+class _OptilandStandaloneRouter:
+    """Lazy, thread-safe standalone router dispatching tools.* calls to OptilandEngine."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._engine = None
+        self._registry = None
+
+    def _ensure_registry(self):
+        with self._lock:
+            if self._registry is not None:
+                return self._registry
+            from core.engines import OptilandEngine
+
+            raw_dirs = os.environ.get("OPTIFORGE_AGF_DIRS", "")
+            agf_dirs = [p for p in raw_dirs.split(os.pathsep) if p.strip()] if raw_dirs else None
+            self._engine = OptilandEngine(agf_dirs=agf_dirs)
+            registry, _, _, _ = self._engine.build_workbench_adapters()
+            self._registry = registry
+            atexit.register(self.close)
+            return self._registry
+
+    def close(self) -> None:
+        with self._lock:
+            if self._engine is not None:
+                try:
+                    self._engine.close()
+                except Exception:
+                    pass
+                self._engine = None
+            self._registry = None
+
+    def wrap(self, function):
+        signature = inspect.signature(function)
+        tool_name = function.__name__
+
+        @wraps(function)
+        def routed(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            try:
+                registry = self._ensure_registry()
+            except ImportError as exc:
+                return {
+                    "status": "error",
+                    "code": "OPTILAND_UNAVAILABLE",
+                    "message": (
+                        "内置 Optiland 引擎不可用，请使用已安装 optiland 的 Python 环境启动"
+                        f"（如 D:\\optiland\\.venv\\Scripts\\python.exe）：{exc}"
+                    ),
+                }
+            target = registry.get(tool_name, function)
+            with self._lock:
+                return target(**bound.arguments)
+
+        return routed
+
+
+def _note_standalone(function, reason, *, engine: str = "zemax"):
+    note_prefix = OPTILAND_STANDALONE_NOTE if engine == "optiland" else STANDALONE_NOTE
+
     @wraps(function)
     def noted(*args, **kwargs):
         result = function(*args, **kwargs)
         if isinstance(result, dict):
-            result.setdefault("workbench_connection", f"{STANDALONE_NOTE}（{reason}）" if reason else STANDALONE_NOTE)
+            result.setdefault("workbench_connection", f"{note_prefix}（{reason}）" if reason else note_prefix)
         return result
+
     return noted
 
 
@@ -170,15 +244,26 @@ def route_tool_aliases(namespace):
     """Keep every existing MCP handler/schema; change only its execution target."""
     url = os.environ.get("OPTIFORGE_SERVICE_URL")
     if not url:
-        # Only the bridge sets the reason: plain server.py runs stay silent.
+        selected_engine = resolve_selected_engine()
         reason = os.environ.get("OPTIFORGE_STANDALONE_REASON")
+        if selected_engine == "optiland":
+            router = _OptilandStandaloneRouter()
+            for name, function in list(namespace.items()):
+                if (name.startswith("_") and callable(function)
+                        and getattr(function, "__module__", "").startswith("tools.")):
+                    wrapped = router.wrap(function)
+                    if reason is not None and getattr(function, "__name__", "") in VISIBLE_TOOLS:
+                        wrapped = _note_standalone(wrapped, reason, engine="optiland")
+                    namespace[name] = wrapped
+            return
+        # Only the bridge sets the reason: plain server.py runs stay silent.
         if reason is None:
             return
         for name, function in list(namespace.items()):
             if (name.startswith("_") and callable(function)
                     and getattr(function, "__module__", "").startswith("tools.")
                     and getattr(function, "__name__", "") in VISIBLE_TOOLS):
-                namespace[name] = _note_standalone(function, reason)
+                namespace[name] = _note_standalone(function, reason, engine="zemax")
         return
     client = WorkbenchClient(url, os.environ.get("OPTIFORGE_SERVICE_FILE"))
     for name, function in list(namespace.items()):

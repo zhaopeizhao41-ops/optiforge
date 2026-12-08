@@ -70,6 +70,33 @@ class BridgeTests(unittest.TestCase):
         # Port 9 (discard) is not a workbench; the probe must answer False, not raise.
         self.assertFalse(mcp_bridge._alive("http://127.0.0.1:9"))
 
+    def test_service_file_env_override_and_engine_health_probe(self):
+        override = self.folder / "custom_service.json"
+        override.write_text(json.dumps({"url": "http://127.0.0.1:8877", "token": "secret"}), encoding="utf-8")
+        os.environ["OPTIFORGE_SERVICE_FILE"] = str(override)
+        connected, reason = mcp_bridge.configure(probe=lambda url: True)
+        self.assertTrue(connected)
+        self.assertEqual(reason, "http://127.0.0.1:8877")
+        self.assertEqual(os.environ["OPTIFORGE_SERVICE_URL"], "http://127.0.0.1:8877")
+        self.assertEqual(os.environ["OPTIFORGE_SERVICE_FILE"], str(override))
+
+        class _FakeResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return json.dumps({"service": "optiforge-workbench", "engine": "optiland"}).encode("utf-8")
+
+        class _FakeOpener:
+            def open(self, url, timeout=2.0):
+                return _FakeResponse()
+
+        with patch("urllib.request.build_opener", return_value=_FakeOpener()):
+            health = mcp_bridge._probe_health("http://localhost:8877")
+        self.assertIsInstance(health, dict)
+        self.assertEqual(health["engine"], "optiland")
+
 
 if __name__ == "__main__":
     unittest.main()

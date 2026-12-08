@@ -160,6 +160,31 @@ class PromptAndConfigTests(unittest.TestCase):
         self.assertTrue(command.startswith("claude mcp add optiforge --scope user --env "))
         self.assertIn(" -- ", command)
 
+    def test_dual_engine_bridge_and_headless_configs(self):
+        bridge_cfg = json.loads(connect_agent.render("claude-desktop", mode="bridge", engine="optiland", python="python")[1])
+        bridge_entry = bridge_cfg["mcpServers"]["optiforge"]
+        self.assertIn("mcp_bridge.py", bridge_entry["args"][1])
+        self.assertEqual(bridge_entry["env"]["OPTIFORGE_ENGINE"], "optiland")
+        self.assertNotIn("OPTIFORGE_SERVICE_URL", bridge_entry["env"])
+
+        opt_cfg = json.loads(connect_agent.render("cursor", mode="headless", engine="optiland", python="C:\\optiland\\python.exe")[1])
+        self.assertIn("optiforge-optiland", opt_cfg["mcpServers"])
+        self.assertEqual(opt_cfg["mcpServers"]["optiforge-optiland"]["env"]["OPTIFORGE_ENGINE"], "optiland")
+        self.assertEqual(opt_cfg["mcpServers"]["optiforge-optiland"]["args"][-2:], ["--engine", "optiland"])
+
+        both_cfg = json.loads(
+            connect_agent.render(
+                "claude-desktop",
+                engine="both",
+                python_optiland="C:\\optiland\\python.exe",
+                python_zemax="C:\\zemax\\python.exe",
+            )[1]
+        )
+        self.assertEqual(set(both_cfg["mcpServers"].keys()), {"optiforge-optiland", "optiforge-zemax"})
+        self.assertEqual(both_cfg["mcpServers"]["optiforge-optiland"]["command"], "C:\\optiland\\python.exe")
+        self.assertEqual(both_cfg["mcpServers"]["optiforge-zemax"]["command"], "C:\\zemax\\python.exe")
+        self.assertEqual(both_cfg["mcpServers"]["optiforge-zemax"]["env"]["OPTIFORGE_ENGINE"], "zemax")
+
 
 if __name__ == "__main__":
     unittest.main()

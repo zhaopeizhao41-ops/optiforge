@@ -466,7 +466,7 @@ export default function DeliverablesStage({ sync, resolvedTheme = 'light', onAsk
               </button>
             ))}
           </div>
-          <label className="flex items-center gap-1.5 px-2 h-7 rounded-lg bg-[var(--st-soft)] border border-[var(--st-line)] text-xs">
+          <label className="flex items-center gap-1.5 px-2 h-7 rounded-lg bg-[var(--st-panel)] border border-[var(--st-line-strong)] text-xs">
             <Search size={12} className="text-[var(--st-muted)] flex-shrink-0" />
             <input
               value={query}
@@ -677,7 +677,7 @@ export default function DeliverablesStage({ sync, resolvedTheme = 'light', onAsk
                     {filteredCsvRows.length} / {preview.total_rows} {isEn ? 'rows' : '行'} · {(preview.headers || []).length} {isEn ? 'cols' : '列'}{preview.truncated ? (isEn ? ' (capped)' : '（已截断）') : ''}
                   </span>
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <label className="inline-flex items-center gap-1.5 px-2 h-6 rounded-md bg-[var(--st-soft)] border border-[var(--st-line)]">
+                    <label className="inline-flex items-center gap-1.5 px-2 h-6 rounded-md bg-[var(--st-panel)] border border-[var(--st-line-strong)]">
                       <Search size={11} className="text-[var(--st-muted)]" />
                       <input
                         value={csvQuery}

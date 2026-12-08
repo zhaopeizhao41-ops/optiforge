@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 from typing import Any
 
 from workbench_v2.acp_installer import find_installed_binary, get_cached_agent_models
@@ -1108,6 +1109,23 @@ def _evaluate_custom_entry(
     }
 
 
+def _resolve_python_executable(workspace_root: Path) -> str | None:
+    """Prefer the active backend Python interpreter or workspace .venv over global PATH Python."""
+    if not getattr(sys, "frozen", False) and sys.executable:
+        cur = Path(sys.executable)
+        if "python" in cur.name.lower() and _dir_exists(cur):
+            return str(cur)
+    venv_candidates = (
+        [workspace_root / ".venv" / "Scripts" / "python.exe"]
+        if os.name == "nt"
+        else [workspace_root / ".venv" / "bin" / "python", workspace_root / ".venv" / "bin" / "python3"]
+    )
+    for cand in venv_candidates:
+        if _dir_exists(cand):
+            return str(cand)
+    return shutil.which("python")
+
+
 def detect_agents(
     workspace_root: Path,
     service_url: str | None = None,
@@ -1131,7 +1149,7 @@ def detect_agents(
         "node": resolve_harness_executable(["node"], extra_dirs=extra_dirs, home=home)[0],
         "npx": resolve_harness_executable(["npx"], extra_dirs=extra_dirs, home=home)[0],
         "uv": resolve_harness_executable(["uv"], extra_dirs=extra_dirs, home=home)[0],
-        "python": shutil.which("python"),
+        "python": _resolve_python_executable(workspace_root),
     }
 
     bridge_path = str((workspace_root / "mcp_bridge.py").resolve())
@@ -1168,8 +1186,9 @@ def detect_agents(
             )
         )
 
+    # Do not freeze an ephemeral --port 0 URL into static external MCP configs;
+    # mcp_bridge.py dynamically discovers the live URL from OPTIFORGE_SERVICE_FILE.
     mcp_env = {
-        **({"OPTIFORGE_SERVICE_URL": service_url} if service_url else {}),
         "OPTIFORGE_SERVICE_FILE": svc_file,
     }
     py_exe = toolchains["python"] or "python"

@@ -75,6 +75,7 @@ def zemax_system_info() -> Dict[str, Any]:
 
     return {
         "status": "success",
+        "engine": "zemax",
         "connection_mode": mode,
         "license_valid": is_valid,
         "license_status": license_status,
@@ -790,6 +791,11 @@ def get_current_design_proposal() -> Dict[str, Any]:
 # ==============================================================================
 
 SYSTEM_SPEC_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "custom_optical_system": {
+        "name": "自由定义光学系统",
+        "mandatory": [],
+        "recommended": [],
+    },
     "imaging_lens": {
         "name": "成像镜头 (摄影/机器视觉/安防定焦镜头)",
         "mandatory": [
@@ -1099,6 +1105,134 @@ def _field_spec_error(value: Any) -> Optional[str]:
     return message
 
 
+def _audit_open_optical_requirements(
+    tmpl: Dict[str, Any],
+    specs: Optional[Dict[str, Any]],
+    user_prompt: Optional[str],
+) -> Dict[str, Any]:
+    """Open, preset-free requirements audit for arbitrary custom optical systems."""
+    raw_specs = dict(specs or {})
+    clean_prompt = str(user_prompt or "").strip()
+    recognized_specs: Dict[str, Any] = {}
+    invalid_specs: List[Dict[str, Any]] = []
+
+    for raw_key, val in raw_specs.items():
+        key = str(raw_key or "").strip()
+        if not key:
+            continue
+        if val is None or isinstance(val, (bool, dict, list)):
+            invalid_specs.append({"key": key, "value": val, "message": "指标值必须是有效的数值或文本标量。"})
+            continue
+        if isinstance(val, float) and not math.isfinite(val):
+            invalid_specs.append({"key": key, "value": val, "message": "指标数值不能为 NaN 或无穷大。"})
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        recognized_specs[key] = val.strip() if isinstance(val, str) else val
+
+    user_kv_count = len(recognized_specs)
+    if clean_prompt and "design_brief" not in recognized_specs:
+        recognized_specs["design_brief"] = clean_prompt
+
+    combined = " ; ".join(
+        [clean_prompt, *(f"{k}: {v}" for k, v in recognized_specs.items() if k != "design_brief")]
+    )
+    has_number = bool(re.search(r"\d", combined))
+    has_spectral = bool(
+        re.search(
+            r"(?:nm|[uμµ]m|纳米|微米|波段|波长|光谱|可见光|红外|紫外|激光|复消色差|消色差|wavelength|spectrum|visible|nir|swir|mwir|lwir|uv)",
+            combined,
+            re.I,
+        )
+    )
+    has_aperture = bool(
+        re.search(
+            r"(?:f\s*/\s*\d|f#|f数|光圈|相对孔径|\bna\b|数值孔径|\bepd\b|入瞳|通光|口径|孔径|光束直径|aperture|pupil|fno)",
+            combined,
+            re.I,
+        )
+    )
+    has_geometry = bool(
+        re.search(
+            r"(?:mm|毫米|焦距|\befl\b|倍率|放大|视场|\bfov\b|deg|°|度|靶面|传感器|像面|像元|lp/mm|线/mm|光栅|分辨率|总长|\btotr\b|工作距|\bwd\b|\bbfl\b|后截距|中继|扩束|准直|1\s*:\s*\d|\d+\s*[x×])",
+            combined,
+            re.I,
+        )
+    )
+    dim_hits = int(has_spectral) + int(has_aperture) + int(has_geometry)
+
+    is_complete = bool(
+        not invalid_specs
+        and has_number
+        and (
+            user_kv_count >= 2
+            or (user_kv_count >= 1 and (dim_hits >= 2 or len(clean_prompt) >= 10))
+            or (dim_hits >= 2 and len(clean_prompt) >= 10)
+        )
+    )
+    status = "READY_FOR_DESIGN" if is_complete else "NEEDS_CLARIFICATION"
+
+    missing_mandatory: List[Dict[str, Any]] = []
+    interactive_questions: List[str] = []
+    if not is_complete:
+        hints = []
+        if not has_spectral:
+            hints.append("工作波段")
+        if not has_aperture:
+            hints.append("孔径（F/# 或 NA）")
+        if not has_geometry:
+            hints.append("焦距/倍率或视场尺寸")
+        detail_hint = "、".join(hints) if hints else "至少两项定量光学指标"
+        question = f"请补充{detail_hint}。"
+        missing_mandatory.append({
+            "key": "optical_specifications",
+            "name": "核心光学边界与定量指标",
+            "unit": "自由格式",
+            "description": "开放光学设计不限制固定类型，但需明确基本物理与几何边界以避免盲目假设",
+            "recommended_default": "按实际系统自由定义（无硬编码预设值）",
+            "question": question,
+        })
+        interactive_questions.append(f"- **核心光学边界与定量指标**: {question}")
+
+    report = f"### 《开放光学需求规格完备性审查报告》\n\n"
+    report += f"- **模式**: `{tmpl['name']}`（不锁定预设模板，支持任意光路构型）\n"
+    report += f"- **审查判定状态**: `{'✅ 核心边界已明确 (READY_FOR_DESIGN)' if is_complete else '⚠️ 待补充定量光学边界 (NEEDS_CLARIFICATION)'}`\n\n"
+    report += "#### 1. 当前已登记需求与指标:\n"
+    if recognized_specs:
+        for k, v in recognized_specs.items():
+            report += f"- **{k}**: `{v}`\n"
+    else:
+        report += "- *(尚未填写设计目标或任何指标项)*\n"
+    if invalid_specs:
+        report += "\n#### 2. 格式有误的参数:\n"
+        for item in invalid_specs:
+            report += f"- **{item['key']}**: `{item['value']}` - {item['message']}\n"
+    if missing_mandatory:
+        report += "\n#### 3. 建议补充的关键边界:\n"
+        for q in interactive_questions:
+            report += f"{q}\n"
+
+    next_action = (
+        "【参数齐备放行】开放光学规格边界已明确，可启动 Step 1 联网检索成熟初始结构与 Step 2 深度光学推演。"
+        if is_complete
+        else "【前置门禁拦截】当前描述缺少定量光学边界，请先与用户确认核心波段、孔径与尺度/视场指标后再启动推演。"
+    )
+    return {
+        "status": status,
+        "is_complete": is_complete,
+        "system_type": "custom_optical_system",
+        "system_name": tmpl["name"],
+        "recognized_specs": recognized_specs,
+        "missing_mandatory": missing_mandatory,
+        "missing_recommended": [],
+        "invalid_specs": invalid_specs,
+        "conflicts": [],
+        "interactive_questions": interactive_questions,
+        "next_action": next_action,
+        "audit_report": report,
+    }
+
+
 def zemax_audit_requirements(
     system_type: str = "imaging_lens",
     specs: Optional[Dict[str, Any]] = None,
@@ -1168,8 +1302,9 @@ def zemax_audit_requirements(
     # Normalize system type
     type_key = system_type.lower().strip()
     if type_key not in SYSTEM_SPEC_TEMPLATES:
-        # Fallback to closest or default imaging lens
-        if "scan" in type_key or "f-theta" in type_key or "ftheta" in type_key:
+        if any(tok in type_key for tok in ("custom", "open", "free", "general", "自由", "开放", "通用")):
+            type_key = "custom_optical_system"
+        elif "scan" in type_key or "f-theta" in type_key or "ftheta" in type_key:
             type_key = "scan_lens"
         elif "objective" in type_key or "micro" in type_key or "物镜" in type_key:
             type_key = "microscope_objective"
@@ -1179,6 +1314,8 @@ def zemax_audit_requirements(
             type_key = "imaging_lens"
 
     tmpl = SYSTEM_SPEC_TEMPLATES[type_key]
+    if type_key == "custom_optical_system":
+        return _audit_open_optical_requirements(tmpl, specs, user_prompt)
     user_specs = dict(specs or {})
 
     # If raw user_prompt is provided, do a basic keyword scan to extract potential specs

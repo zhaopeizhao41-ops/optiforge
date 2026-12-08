@@ -5,6 +5,7 @@ import argparse
 import importlib.util
 import os
 from pathlib import Path
+import site
 import sys
 
 ROOT = Path(__file__).resolve().parent
@@ -13,8 +14,8 @@ if str(ROOT) not in sys.path:
 
 if importlib.util.find_spec("starlette") is None:
     _base_site = Path(sys.base_prefix) / "Lib" / "site-packages"
-    if _base_site.is_dir() and str(_base_site) not in sys.path:
-        sys.path.append(str(_base_site))
+    if _base_site.is_dir():
+        site.addsitedir(str(_base_site))
 
 from workbench_v2.app import run_server
 
@@ -59,6 +60,7 @@ def main() -> None:
                 model_import=False,
                 desktop_mode=args.desktop,
                 demo_mode=True,
+                engine_backend="demo",
                 output_root=demo.temp,
                 service_file=credential_path or demo.service_file,
             )
@@ -109,13 +111,17 @@ def main() -> None:
                 source="startup",
             )
 
+    resolved_backend = "workflow_only" if args.workflow_only else args.engine
+
     try:
+        print(f"OptiForge Engine Backend: {resolved_backend}", flush=True)
         run_server(
             engine,
             port=args.port,
             model_import=not args.workflow_only,
             desktop_mode=args.desktop,
             demo_mode=False,
+            engine_backend=resolved_backend,
             output_root=ROOT / "output",
             service_file=credential_path,
             startup_callback=_on_ready if args.model else None,

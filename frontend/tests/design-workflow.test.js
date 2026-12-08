@@ -7,6 +7,7 @@ import {
   isDraftDirty,
   reconcileReturnedDraft,
   sameContent,
+  taskInstruction,
 } from "../src/design-workflow.js";
 
 const value = (rev = 1, project = "a", instance = "s") => ({
@@ -517,4 +518,23 @@ test("overlapping refresh calls coalesce into a single inflight read while act s
   await Promise.all([r1, r2]);
   assert.equal(state.view, saved);
   assert.equal(c.refreshing, false);
+});
+
+test("taskInstruction guides cross-project select and 4-stage milestone archiving", () => {
+  const research = taskInstruction(
+    { request_id: "req-r1", version: 1, kind: "initial_proposal" },
+    "opt_demo",
+  );
+  assert.match(research, /action="view", project_name="opt_demo"/);
+  assert.match(research, /action="select", project_name="opt_demo"/);
+  assert.match(research, /zemax_register_design_proposal/);
+
+  const handoff = taskInstruction(
+    { request_id: "handoff-1", version: 1, kind: "model_handoff" },
+    "opt_demo",
+  );
+  assert.match(handoff, /milestone_start/);
+  assert.match(handoff, /milestone_report/);
+  assert.match(handoff, /operation_id/);
+  assert.match(handoff, /quality_result_id/);
 });

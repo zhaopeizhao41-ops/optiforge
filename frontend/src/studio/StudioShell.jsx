@@ -26,6 +26,7 @@ import {
 import { LocaleProvider, getViewLabels, useLocale } from './i18n.js';
 import { McpBrandIcon } from './AgentBrandIcons.jsx';
 import { LensMarkIcon, MtfCurveIcon, OptiForgeBrandIcon, OpticalNodeGlyph } from './OpticalIcons.jsx';
+import { resolveEngineBadge } from './optical-metrics.js';
 import LayoutStage from './LayoutStage.jsx';
 import AnalysisStage from './AnalysisStage.jsx';
 import WorkflowStage from './WorkflowStage.jsx';
@@ -147,8 +148,13 @@ function StudioShellInner() {
   const pendingTask = activePendingTasks[0];
   const busy = sync.phase === 'connecting' || sync.importing || (sync.phase === 'running' && activePendingTasks.length > 0);
 
-  const openAgentWithPrompt = useCallback((text) => {
-    setAgentPromptSeed({ text: String(text || ''), seq: Date.now() });
+  const openAgentWithPrompt = useCallback((text, opts = {}) => {
+    setAgentPromptSeed({
+      text: String(text || ''),
+      displayText: opts?.displayText ? String(opts.displayText) : '',
+      seq: Date.now() + Math.random(),
+      autoSend: Boolean(opts?.autoSend),
+    });
     setPrefs((cur) => {
       if (cur.agentOpen) return cur;
       const next = { ...cur, agentOpen: true };
@@ -341,6 +347,16 @@ function StudioShellInner() {
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) setDragHoverModel(false);
   };
+  const allowJsonImport = sync.engineBackend === 'optiland';
+  const engineBadge = resolveEngineBadge(null, sync.engineBackend, sync.demoMode);
+  const engineTitle = engineBadge.id === 'optiland'
+    ? (locale === 'en' ? 'Built-in Optiland Engine (Zero Zemax Dependency)' : '内置 Optiland 独立物理引擎（零 Zemax 依赖）')
+    : engineBadge.id === 'demo'
+      ? (locale === 'en' ? 'Isolated Simulated Demo Engine' : '隔离演示模拟引擎')
+      : engineBadge.id === 'workflow_only'
+        ? (locale === 'en' ? 'Collaboration Workflow Only' : '仅协作工作流模式')
+        : (locale === 'en' ? 'Native Zemax OpticStudio (ZOS-API)' : '原生 Zemax OpticStudio (ZOS-API)');
+
   const handleDrop = (e) => {
     e.preventDefault();
     dragDepthRef.current = 0;
@@ -348,8 +364,13 @@ function StudioShellInner() {
     if (!sync.canImportModel) return;
     const file = e.dataTransfer?.files?.[0];
     if (!file) return;
-    if (!/\.(zmx|zos)$/i.test(file.name)) {
-      toast.error(locale === 'en' ? 'Please drop a .zmx or .zos file' : '请拖入 .zmx 或 .zos 光学模型文件');
+    const pattern = allowJsonImport ? /\.(zmx|zos|json)$/i : /\.(zmx|zos)$/i;
+    if (!pattern.test(file.name)) {
+      toast.error(
+        allowJsonImport
+          ? (locale === 'en' ? 'Please drop a .zmx, .zos, or .json file' : '请拖入 .zmx、.zos 或 .json 光学模型文件')
+          : (locale === 'en' ? 'Please drop a .zmx or .zos file' : '请拖入 .zmx 或 .zos 光学模型文件'),
+      );
       return;
     }
     setView('layout');
@@ -369,6 +390,7 @@ function StudioShellInner() {
         className="studio-shell-v2 relative"
         data-studio-v2="true"
         data-desktop={String(isDesktopApp())}
+        data-engine-backend={engineBadge.id}
         data-service-instance={sync.engine?.service_instance_id}
         data-model-id={sync.engine?.model_id}
         data-model-revision={sync.engine?.model_revision}
@@ -381,12 +403,18 @@ function StudioShellInner() {
           <div className="flex items-center gap-2 min-w-0">
             <OptiForgeBrandIcon size={18} className="text-[var(--st-text)] flex-shrink-0" />
             <span className="font-semibold text-[13px] tracking-tight">OptiForge</span>
+            <span
+              data-testid="studio-engine-badge"
+              className={`badge-status flex-shrink-0 ${engineBadge.tone === 'pass' ? 'badge-pass' : engineBadge.tone === 'warn' ? 'badge-warn' : 'badge-info'}`}
+              title={engineTitle}
+            >
+              {engineBadge.label}
+            </span>
             {model && (
               <span className="text-xs text-[var(--st-muted)] truncate">
                 {model.name} <span className="opacity-65 font-mono-tech">r{sync.engine?.model_revision ?? 0}</span>
               </span>
             )}
-            {sync.demoMode && <span className="badge-status badge-warn">SIM</span>}
             {pendingTask && (
               <span className="hidden lg:inline-flex items-center gap-1.5 text-[11px] text-[var(--st-muted)] truncate max-w-[160px]" title={pendingTask.tool}>
                 <span className="status-dot dot-warn animate-pulse" />
@@ -481,7 +509,7 @@ function StudioShellInner() {
         <input
           type="file"
           ref={fileRef}
-          accept=".zmx,.zos"
+          accept={allowJsonImport ? '.zmx,.zos,.json' : '.zmx,.zos'}
           hidden
           aria-label="Select optical model file"
           onChange={(event) => {
@@ -529,7 +557,7 @@ function StudioShellInner() {
                     busy={busy}
                     resolvedTheme={resolvedTheme}
                     agentActivity={agentActivity}
-                    workflowStage={flow.state?.stage}
+                    workflowStage={flow.view?.stage}
                   />
                 )}
                 {view === 'analysis' && (

@@ -91,21 +91,69 @@ function checkHealth(url) {
 
 let backendProc = null;
 let backendUrl = null;
+let backendServiceFile = null;
+let backendOwnsIsolatedServiceFile = false;
 let mainWindow = null;
-let cliOptions = null;
+let cliOptions = parseCliArgs(process.argv);
+
+const IS_ISOLATED_RUN = Boolean(cliOptions.smokeTest || cliOptions.captureDir || cliOptions.demo);
+if (IS_ISOLATED_RUN) {
+  const isolatedTag = cliOptions.smokeTest || cliOptions.captureDir ? `smoke-${process.pid}` : 'demo';
+  app.setPath('userData', path.join(app.getPath('temp'), `optiforge-studio-${isolatedTag}`));
+} else {
+  const gotSingleLock = app.requestSingleInstanceLock({ model: cliOptions.model || null });
+  if (!gotSingleLock) {
+    app.exit(0);
+  } else {
+    app.on('second-instance', (_event, secondArgv, _workingDir, additionalData) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        const secondOpts = parseCliArgs(secondArgv || []);
+        const nextModel = (additionalData && additionalData.model) || secondOpts.model;
+        if (nextModel) {
+          const resolvedModel = path.resolve(nextModel);
+          mainWindow.webContents.executeJavaScript(
+            `window.dispatchEvent(new CustomEvent('optiforge-desktop-open', { detail: ${JSON.stringify(resolvedModel)} }))`,
+          ).catch(() => {});
+        }
+      }
+    });
+  }
+}
+
+function cleanupServiceFile() {
+  if (!backendServiceFile) return;
+  try {
+    if (backendOwnsIsolatedServiceFile) {
+      fs.rmSync(backendServiceFile, { force: true });
+    } else if (backendUrl && fs.existsSync(backendServiceFile)) {
+      const raw = JSON.parse(fs.readFileSync(backendServiceFile, 'utf8'));
+      if (raw && raw.url === backendUrl) {
+        fs.rmSync(backendServiceFile, { force: true });
+      }
+    }
+  } catch { /* ignore */ }
+  backendServiceFile = null;
+  backendOwnsIsolatedServiceFile = false;
+}
 
 function stopBackend() {
-  if (!backendProc || backendProc.killed) return;
-  const pid = backendProc.pid;
-  backendProc = null;
-  if (!pid) return;
-  if (process.platform === 'win32') {
-    try {
-      execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
-    } catch { /* already exited */ }
-  } else {
-    try { process.kill(pid, 'SIGTERM'); } catch { /* ignore */ }
+  if (backendProc && !backendProc.killed) {
+    const pid = backendProc.pid;
+    backendProc = null;
+    if (pid) {
+      if (process.platform === 'win32') {
+        try {
+          execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
+        } catch { /* already exited */ }
+      } else {
+        try { process.kill(pid, 'SIGTERM'); } catch { /* ignore */ }
+      }
+    }
   }
+  cleanupServiceFile();
 }
 
 function startBackend(opts) {
@@ -118,7 +166,19 @@ function startBackend(opts) {
         if (dir) pyArgs.push('--agf-dir', dir);
       }
     }
-    if (opts.demo) pyArgs.push('--demo');
+    if (opts.demo) {
+      pyArgs.push('--demo');
+      backendServiceFile = null;
+      backendOwnsIsolatedServiceFile = false;
+    } else if (opts.smokeTest || opts.captureDir) {
+      const isolatedSvc = path.join(WORKTREE_ROOT, 'output', 'workbench_service', `smoke-${process.pid}.json`);
+      pyArgs.push('--service-file', isolatedSvc);
+      backendServiceFile = isolatedSvc;
+      backendOwnsIsolatedServiceFile = true;
+    } else {
+      backendServiceFile = path.join(WORKTREE_ROOT, 'output', 'workbench_service', 'service.json');
+      backendOwnsIsolatedServiceFile = false;
+    }
     if (opts.workflowOnly) pyArgs.push('--workflow-only');
     if (opts.model) pyArgs.push('--model', opts.model);
 
@@ -231,6 +291,13 @@ function saveWindowState(win, opts) {
   } catch { /* ignore */ }
 }
 
+function resolveWindowTitle(opts) {
+  if (opts?.demo) return 'OptiForge Studio · Demo';
+  if (opts?.workflowOnly) return 'OptiForge Studio · Workflow';
+  if (opts?.engine === 'optiland') return 'OptiForge Studio · Optiland';
+  return 'OptiForge Studio · Zemax';
+}
+
 function createWindow(url, opts) {
   const initialTheme = nativeTheme.shouldUseDarkColors ? TITLEBAR_THEMES.dark : TITLEBAR_THEMES.light;
   const savedBounds = loadWindowState(opts);
@@ -240,7 +307,7 @@ function createWindow(url, opts) {
     minWidth: 1080,
     minHeight: 680,
     show: false,
-    title: 'OptiForge Studio',
+    title: resolveWindowTitle(opts),
     ...(appIconPath ? { icon: appIconPath } : {}),
     backgroundColor: initialTheme.color,
     titleBarStyle: 'hidden',
@@ -285,10 +352,14 @@ function createWindow(url, opts) {
     if (input.type !== 'keyDown') return;
     if ((input.control || input.meta) && input.key.toLowerCase() === 'o') {
       event.preventDefault();
+      const allowJson = cliOptions?.engine === 'optiland';
       dialog.showOpenDialog(win, {
-        title: '选择 Zemax 光学模型',
+        title: allowJson ? '选择光学模型 (.zmx / .zos / .json)' : '选择 Zemax 光学模型',
         properties: ['openFile'],
-        filters: [{ name: 'Zemax Optical Models', extensions: ['zmx', 'zos'] }],
+        filters: [{
+          name: allowJson ? 'Optical Models (Zemax / Optiland JSON)' : 'Zemax Optical Models',
+          extensions: allowJson ? ['zmx', 'zos', 'json'] : ['zmx', 'zos'],
+        }],
       }).then((res) => {
         if (!res.canceled && res.filePaths[0]) {
           win.webContents.executeJavaScript(
@@ -312,10 +383,14 @@ function createWindow(url, opts) {
 
 ipcMain.handle('optiforge:open-model-dialog', async () => {
   if (!mainWindow) return null;
+  const allowJson = cliOptions?.engine === 'optiland';
   const res = await dialog.showOpenDialog(mainWindow, {
-    title: '选择 Zemax 光学模型',
+    title: allowJson ? '选择光学模型 (.zmx / .zos / .json)' : '选择 Zemax 光学模型',
     properties: ['openFile'],
-    filters: [{ name: 'Zemax Optical Models', extensions: ['zmx', 'zos'] }],
+    filters: [{
+      name: allowJson ? 'Optical Models (Zemax / Optiland JSON)' : 'Zemax Optical Models',
+      extensions: allowJson ? ['zmx', 'zos', 'json'] : ['zmx', 'zos'],
+    }],
   });
   return res.canceled ? null : res.filePaths[0] || null;
 });
@@ -346,6 +421,7 @@ ipcMain.handle('optiforge:get-info', async () => ({
   appVersion: app.getVersion(),
   backendUrl,
   demoMode: Boolean(cliOptions?.demo),
+  engine: cliOptions?.demo ? 'demo' : (cliOptions?.workflowOnly ? 'workflow_only' : (cliOptions?.engine || 'zemax')),
   platform: process.platform,
 }));
 

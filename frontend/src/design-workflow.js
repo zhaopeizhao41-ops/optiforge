@@ -128,7 +128,7 @@ export function taskInstruction(t, project) {
   const step = (n, text) => `${n}. ${text}`;
   const head = [
     `任务 ${t.request_id}（页面版本 v${t.version}），工程 ${project}。以下步骤由已接入 OptiForge 的 Agent 执行；粘贴本指令不等于领取或授权。`,
-    '1. 先调用 zemax_design_workflow(action="view") 读取工程与精确 context；context 过期时先重新 view 核对。',
+    `1. 先调用 zemax_design_workflow(action="view", project_name="${project}") 读取工程与精确 context；若返回的 context.active_project !== "${project}"，先调用 zemax_design_workflow(action="select", project_name="${project}", payload={"create": false}, expected_workflow=context) 切换到工程 ${project} 并使用返回的新 context。`,
     `2. 调用 zemax_list_design_tasks(project_name="${project}")，核对任务 ID、当前版本与 target 未被替换。`,
     step(
       3,
@@ -159,11 +159,15 @@ export function taskInstruction(t, project) {
       ? [
           step(
             4,
-            "执行前重新核对当前提案版本、绑定授权和目标身份；已有模型须与工程匹配，尚无模型则只按已确认提案建模。领取不增加授权。",
+            "执行前重新核对当前提案版本、绑定授权和目标身份；尚无当前工程模型时先调用 zemax_new_file + zemax_apply_prescription 建立初始模型。",
           ),
           step(
             5,
-            '按既有五步流程建模/仿真，完成后调用 zemax_update_design_task(status="completed") 附文字结果。',
+            `按四阶段闭环执行（stage_1..stage_4）：每阶段先调用 zemax_design_workflow(action="milestone_start", project_name="${project}", expected_workflow=context, payload={request_id, version, lease_token, stage_id, attempt_id, note})（每次从返回的 context 与 tasks 更新 context 和任务 version），执行本阶段几何/评价函数/优化操作（收集返回的 operation_id，注意最后一次几何修改的 operation_id 必须包含在内；公差/单点计算工具会推进模型修订，请放在 milestone_report 之后或最后一次几何修改之前），再在同一模型修订上调用 zemax_run_analysis_suite（记录返回的 result_id），随后调用 zemax_design_workflow(action="milestone_report", project_name="${project}", expected_workflow=context, payload={request_id, version, lease_token, attempt_id, status: "needs_review", operation_ids: [...], archive_geometry: true, quality_result_id: result_id, note}) 归档阶段几何与像质快照。`,
+          ),
+          step(
+            6,
+            '四阶段与保存（zemax_save_file）完成后调用 zemax_update_design_task(status="completed") 附文字结果。',
           ),
         ]
       : [

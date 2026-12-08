@@ -128,7 +128,7 @@ export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) 
       const q = agentId ? `?agent_id=${encodeURIComponent(agentId)}` : '';
       return request(`/api/agents/chat/state${q}`, { read: true, signal });
     },
-    async sendAgentChat({ agentId, prompt, attachContext = true, customCommand = null }, signal) {
+    async sendAgentChat({ agentId, prompt, displayText = null, attachContext = true, customCommand = null }, signal) {
       return request('/api/agents/chat/send', {
         method: 'POST',
         signal,
@@ -136,6 +136,7 @@ export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) 
         body: JSON.stringify({
           agent_id: agentId,
           prompt,
+          ...(displayText ? { display_text: displayText } : {}),
           attach_context: attachContext,
           ...(customCommand ? { custom_command: customCommand } : {}),
         }),
@@ -168,6 +169,30 @@ export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) 
         signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agent_id: agentId }),
+      });
+    },
+    async newAgentChatThread(agentId, signal) {
+      return request('/api/agents/chat/new', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId }),
+      });
+    },
+    async selectAgentChatThread({ agentId, threadId }, signal) {
+      return request('/api/agents/chat/select', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId, thread_id: threadId }),
+      });
+    },
+    async deleteAgentChatThread({ agentId, threadId }, signal) {
+      return request('/api/agents/chat/delete', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: agentId, thread_id: threadId }),
       });
     },
     async connectAgent({ agentId, customCommand = null, modelId = null }, signal) {

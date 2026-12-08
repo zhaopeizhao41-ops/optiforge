@@ -77,6 +77,26 @@ def _origin_allowed(origin: str | None, host_port: int | None) -> bool:
     return parsed.port in allowed_ports
 
 
+def _service_url_alive(url: str, timeout: float = 1.2) -> bool:
+    """Return True if a loopback workbench URL currently answers /api/health."""
+    if not isinstance(url, str) or not url.startswith(("http://127.0.0.1:", "http://localhost:")):
+        return False
+    import urllib.request
+
+    target = (
+        "http://127.0.0.1:" + url[len("http://localhost:"):]
+        if url.startswith("http://localhost:")
+        else url
+    ).rstrip("/") + "/api/health"
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(target, timeout=timeout) as resp:
+            data = json.load(resp)
+        return isinstance(data, dict) and data.get("service") == "optiforge-workbench"
+    except Exception:
+        return False
+
+
 def write_v2_service_file(url: str, token: str, service_instance_id: str, path: Path | str = SERVICE_FILE) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -96,6 +116,47 @@ def write_v2_service_file(url: str, token: str, service_instance_id: str, path: 
         temporary.unlink(missing_ok=True)
 
 
+def ensure_v2_service_file(
+    url: str,
+    token: str,
+    service_instance_id: str,
+    path: Path | str = SERVICE_FILE,
+    *,
+    probe=_service_url_alive,
+) -> bool:
+    """Ensure ``path`` holds this live server's credentials unless another live workbench owns it."""
+    target = Path(path)
+    clean_url = url.rstrip("/")
+    try:
+        existing = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        existing = None
+    if isinstance(existing, dict):
+        if (
+            existing.get("url") == clean_url
+            and existing.get("token") == token
+            and existing.get("service_instance_id") == service_instance_id
+            and existing.get("protocol_version") == PROTOCOL_VERSION
+        ):
+            return True
+        other_url = existing.get("url")
+        if isinstance(other_url, str) and other_url != clean_url and probe(other_url):
+            return False
+    write_v2_service_file(clean_url, token, service_instance_id, target)
+    return True
+
+
+def cleanup_v2_service_file(service_instance_id: str, path: Path | str = SERVICE_FILE) -> None:
+    """Remove ``path`` on clean exit only if it still belongs to ``service_instance_id``."""
+    target = Path(path)
+    try:
+        existing = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(existing, dict) and existing.get("service_instance_id") == service_instance_id:
+            target.unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
 def create_app(
     engine,
     *,
@@ -103,17 +164,27 @@ def create_app(
     model_import: bool = True,
     desktop_mode: bool = False,
     demo_mode: bool = False,
+    engine_backend: str | None = None,
     output_root: Path | str | None = None,
     token: str | None = None,
     service_url_provider=None,
+    service_file: Path | str | None = None,
+    ensure_credentials=None,
     registry_path: Path | str | None = None,
     model_cache_path: Path | str | None = None,
+    chat_history_path: Path | str | None = None,
 ) -> Starlette:
     app_token = token or secrets.token_urlsafe(32)
     collaboration_enabled = engine.registry is None or "zemax_design_workflow" in engine.registry
+    resolved_engine = (
+        str(engine_backend).strip().lower()
+        if engine_backend
+        else ("demo" if demo_mode else ("zemax" if engine.native_enabled else "workflow_only"))
+    )
     ui = WorkbenchUIController()
     dist_dir = Path(dist or ROOT / "frontend" / "dist").resolve()
     out_dir = Path(output_root or ROOT / "output").resolve()
+    resolved_service_file = Path(service_file).resolve() if service_file is not None else SERVICE_FILE
     agent_registry = AgentRegistry(registry_path)
     resolved_cache_path = Path(model_cache_path) if model_cache_path is not None else None
 
@@ -121,6 +192,7 @@ def create_app(
         return {
             "model_import": model_import,
             "native_engine": engine.native_enabled,
+            "engine_backend": resolved_engine,
             "collaboration": collaboration_enabled,
             "workflow_schema_version": 1 if collaboration_enabled else None,
             "analysis": engine.analysis_enabled,
@@ -131,6 +203,7 @@ def create_app(
             "cad_preview": True,
             "agent_doctor": True,
             "agent_chat": True,
+            "agent_chat_history": True,
             "agent_permissions": True,
             "agent_registry": True,
             "agents_connect": True,
@@ -146,13 +219,19 @@ def create_app(
         engine,
         out_dir,
         service_url_provider=service_url_provider,
+        service_file=resolved_service_file,
+        ensure_credentials=ensure_credentials,
         broadcast=hub.broadcast,
         registry=agent_registry,
         model_cache_path=resolved_cache_path,
+        chat_history_path=chat_history_path,
+        engine_backend=resolved_engine,
     )
     terminal_manager = TerminalManager(
         ROOT,
         service_url_provider=service_url_provider,
+        service_file=resolved_service_file,
+        ensure_credentials=ensure_credentials,
     )
 
     def _follow(page, focus=None):
@@ -182,6 +261,7 @@ def create_app(
         return _json_response({
             "status": "success",
             "service": "optiforge-workbench",
+            "engine": resolved_engine,
             "schema_version": 1,
             "engine_v2": True,
         })
@@ -413,11 +493,12 @@ def create_app(
             if not 0 < len(content) <= 32 * 1024 * 1024:
                 raise ValueError("文件大小应在 0–32 MB 之间")
             name = urllib.parse.unquote(request.headers.get("x-file-name", ""))
+            allowed_exts = {".zmx", ".zos", ".json"} if resolved_engine == "optiland" else {".zmx", ".zos"}
             if (not name or any(ord(c) < 32 or c in '/\\:<>"|?*' for c in name)
                     or name.rstrip(". ") != name
                     or Path(name).stem.upper() in {"CON", "PRN", "AUX", "NUL", *[f"COM{i}" for i in range(1, 10)], *[f"LPT{i}" for i in range(1, 10)]}
-                    or Path(name).suffix.lower() not in {".zmx", ".zos"}):
-                raise ValueError("请选择 .zmx 或 .zos 文件")
+                    or Path(name).suffix.lower() not in allowed_exts):
+                raise ValueError("请选择 .zmx、.zos 或 .json 文件" if resolved_engine == "optiland" else "请选择 .zmx 或 .zos 文件")
             from tools.project_manager import sanitize_project_name
             project = "import_" + sanitize_project_name(Path(name).stem)[:64] + "_" + uuid.uuid4().hex[:8]
             folder = out_dir / project / "source"
@@ -447,8 +528,9 @@ def create_app(
             if not isinstance(filepath, str) or not filepath.strip():
                 raise ValueError("请提供有效模型文件路径")
             resolved = Path(filepath).expanduser().resolve()
-            if not resolved.is_file() or resolved.suffix.lower() not in {".zmx", ".zos"}:
-                raise ValueError("文件不存在或不是 .zmx / .zos 文件")
+            allowed_exts = {".zmx", ".zos", ".json"} if resolved_engine == "optiland" else {".zmx", ".zos"}
+            if not resolved.is_file() or resolved.suffix.lower() not in allowed_exts:
+                raise ValueError("文件不存在或不受支持的模型格式" if resolved_engine == "optiland" else "文件不存在或不是 .zmx / .zos 文件")
             envelope = await asyncio.to_thread(engine.load_model, resolved, expected_context=expected, source="desktop")
             return _json_response(envelope)
         except (ValueError, OSError) as error:
@@ -458,12 +540,14 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
+        if ensure_credentials is not None:
+            await asyncio.to_thread(ensure_credentials)
         url = service_url_provider() if service_url_provider else f"http://{request.headers.get('host', '127.0.0.1:8765')}"
         result = await asyncio.to_thread(
             detect_agents,
             ROOT,
             url,
-            None,
+            str(resolved_service_file),
             model_cache_path=resolved_cache_path,
             registry=agent_registry,
         )
@@ -539,6 +623,7 @@ def create_app(
         res = await chat_manager.send_prompt(
             str(data.get("agent_id") or "codex"),
             str(data.get("prompt") or ""),
+            display_text=str(data["display_text"]) if isinstance(data.get("display_text"), str) else None,
             attach_context=bool(data.get("attach_context", True)),
             custom_command=data.get("custom_command"),
         )
@@ -596,6 +681,46 @@ def create_app(
         data = await request.json() if await request.body() else {}
         res = await chat_manager.reset(str((data or {}).get("agent_id") or "codex"))
         return _json_response(res)
+
+    async def post_agents_chat_new(request: Request):
+        err = _guard_http(request)
+        if err:
+            return err
+        data = await request.json() if await request.body() else {}
+        res = await chat_manager.new_thread(str((data or {}).get("agent_id") or "codex"))
+        return _json_response(res)
+
+    async def post_agents_chat_select(request: Request):
+        err = _guard_http(request)
+        if err:
+            return err
+        try:
+            data = await request.json()
+        except ValueError:
+            return _json_response({"status": "error", "message": "Invalid JSON body"}, 400)
+        if not isinstance(data, dict):
+            return _json_response({"status": "error", "message": "Invalid request body"}, 400)
+        res = await chat_manager.select_thread(
+            str(data.get("agent_id") or "codex"),
+            str(data.get("thread_id") or ""),
+        )
+        return _json_response(res, 200 if res.get("status") == "success" else 404)
+
+    async def post_agents_chat_delete(request: Request):
+        err = _guard_http(request)
+        if err:
+            return err
+        try:
+            data = await request.json()
+        except ValueError:
+            return _json_response({"status": "error", "message": "Invalid JSON body"}, 400)
+        if not isinstance(data, dict):
+            return _json_response({"status": "error", "message": "Invalid request body"}, 400)
+        res = await chat_manager.delete_thread(
+            str(data.get("agent_id") or "codex"),
+            str(data.get("thread_id") or ""),
+        )
+        return _json_response(res, 200 if res.get("status") == "success" else 404)
 
     async def post_agents_connect(request: Request):
         err = _guard_http(request)
@@ -839,6 +964,9 @@ def create_app(
         Route("/api/agents/chat/elicitation", post_agents_chat_elicitation, methods=["POST"]),
         Route("/api/agents/chat/cancel", post_agents_chat_cancel, methods=["POST"]),
         Route("/api/agents/chat/reset", post_agents_chat_reset, methods=["POST"]),
+        Route("/api/agents/chat/new", post_agents_chat_new, methods=["POST"]),
+        Route("/api/agents/chat/select", post_agents_chat_select, methods=["POST"]),
+        Route("/api/agents/chat/delete", post_agents_chat_delete, methods=["POST"]),
         Route("/api/dfm/check", get_dfm_check, methods=["GET"]),
         Route("/api/deliverables", get_deliverables, methods=["GET"]),
         Route("/api/deliverables/projects", get_deliverable_projects, methods=["GET"]),
@@ -874,6 +1002,7 @@ def run_server(
     model_import: bool = True,
     desktop_mode: bool = False,
     demo_mode: bool = False,
+    engine_backend: str | None = None,
     output_root: Path | str | None = None,
     service_file: Path | str | None = None,
     startup_callback=None,
@@ -882,16 +1011,26 @@ def run_server(
     import socket
 
     token = secrets.token_urlsafe(32)
-    actual_url = {"value": f"http://127.0.0.1:{port}"}
+    target_service_file = Path(service_file).resolve() if service_file is not None else SERVICE_FILE
+    instance_id = engine.state.context()["service_instance_id"]
+    actual_url = {"value": f"http://127.0.0.1:{port}", "ready": False}
+
+    def _ensure_live_service_file() -> None:
+        if actual_url["ready"]:
+            ensure_v2_service_file(actual_url["value"], token, instance_id, target_service_file)
+
     app = create_app(
         engine,
         dist=dist,
         model_import=model_import,
         desktop_mode=desktop_mode,
         demo_mode=demo_mode,
+        engine_backend=engine_backend,
         output_root=output_root,
         token=token,
         service_url_provider=lambda: actual_url["value"],
+        service_file=target_service_file,
+        ensure_credentials=_ensure_live_service_file,
     )
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -902,11 +1041,8 @@ def run_server(
 
     url = f"http://127.0.0.1:{bound_port}"
     actual_url["value"] = url
-    instance_id = engine.state.context()["service_instance_id"]
-    if service_file is not None:
-        write_v2_service_file(url, token, instance_id, service_file)
-    else:
-        write_v2_service_file(url, token, instance_id)
+    actual_url["ready"] = True
+    write_v2_service_file(url, token, instance_id, target_service_file)
 
     print(f"OPTIFORGE_READY_URL={url}", flush=True)
     print(f"OptiForge Studio v2: {url}", flush=True)
@@ -930,4 +1066,5 @@ def run_server(
     except KeyboardInterrupt:
         pass
     finally:
+        cleanup_v2_service_file(instance_id, target_service_file)
         engine.close()

@@ -11,6 +11,7 @@ import {
 } from '../src/studio/echarts-options.js';
 import { DEFAULT_PREFS, STUDIO_PREFS_KEY, VIEW_LABELS, loadStudioPrefs, saveStudioPrefs } from '../src/studio/studio-state.js';
 import { isDesktopApp } from '../src/studio/desktop-bridge.js';
+import { resolveEngineBadge } from '../src/studio/optical-metrics.js';
 import { parseMarkdownBlocks, stripAnsi } from '../src/studio/terminal-utils.js';
 import { formatOpticalMath, parseInlineTokens, parseRichMarkdown } from '../src/studio/markdown-parser.js';
 import { resolveSharkPhase } from '../src/studio/shark-lifecycle.js';
@@ -376,10 +377,45 @@ test('editorial chat, composer, permissions & shark lifecycle i18n keys have ful
     'layout.empty_hint',
     'shark.thinking_stage',
     'shark.fading_stage',
+    'workflow.dispatch_agent',
+    'workflow.dispatched_toast',
+    'workflow.pending_banner_title',
+    'workflow.pending_banner_desc',
+    'workflow.spec_title',
+    'workflow.open_mode_badge',
+    'workflow.clear_draft',
+    'workflow.brief_label',
+    'workflow.params_label',
+    'workflow.add_param',
+    'workflow.save_draft',
+    'workflow.audit_btn',
+    'workflow.submit_btn',
+    'agent.busy_prefilled_toast',
+    'agent.new_chat',
+    'agent.new_chat_toast',
+    'agent.history_title',
+    'agent.history_empty',
+    'agent.history_delete',
+    'agent.history_deleted_toast',
   ];
   for (const k of keys) {
     assert.ok(TRANSLATIONS.zh[k], `Missing zh for ${k}`);
     assert.ok(TRANSLATIONS.en[k], `Missing en for ${k}`);
   }
   assert.equal(JSON.stringify(TRANSLATIONS).includes('反重力'), false);
+});
+
+test('resolveEngineBadge distinguishes Optiland, Zemax, Workflow, and Simulated Demo', () => {
+  assert.deepEqual(resolveEngineBadge('optiland', 'zemax', false), {
+    id: 'optiland',
+    label: 'OPTILAND',
+    longLabel: 'OPTILAND',
+    tone: 'pass',
+  });
+  assert.deepEqual(resolveEngineBadge(null, 'optiland', false).label, 'OPTILAND');
+  assert.deepEqual(resolveEngineBadge('zemax', 'zemax', false).label, 'ZEMAX');
+  assert.deepEqual(resolveEngineBadge(null, 'zemax', false).label, 'ZEMAX');
+  assert.deepEqual(resolveEngineBadge(null, 'workflow_only', false).label, 'WORKFLOW');
+  assert.deepEqual(resolveEngineBadge('optiland', 'optiland', true).label, 'SIM');
+  assert.deepEqual(resolveEngineBadge('Simulated (non-Zemax)', 'zemax', false).label, 'SIM');
 });

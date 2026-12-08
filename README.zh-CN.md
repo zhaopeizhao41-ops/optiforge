@@ -1,14 +1,15 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="OptiForge 光匠 — 光学工程工作台与 MCP 平台" width="100%">
+<img src="assets/banner.svg" alt="OptiForge 光匠 — 双引擎光学工程工作台与 MCP 平台" width="100%">
 
-**基于 Ansys Zemax ZOS-API 的 AI 原生光学工程工作台与 70 工具 MCP 平台：从一句设计需求，到衍射极限光学系统、公差预算、三维装配与工程图纸闭环。**
+**双引擎 AI 原生光学工程工作台与 70 工具 MCP 平台：支持内置 Optiland（零 Zemax 依赖）与原生 Zemax ZOS-API 双引擎并行运行，从一句设计需求到衍射极限光学系统、公差验证、三维装配与工程图纸全闭环。**
 
+[![Version](https://img.shields.io/badge/Release-v3.0.0-0F172A.svg)](https://github.com/zhaopeizhao41-ops/optiforge/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
-[![Studio](https://img.shields.io/badge/Studio-Electron%20%2B%20React%2019-149ECA.svg?logo=react&logoColor=white)](frontend/)
-[![OpticStudio](https://img.shields.io/badge/OpticStudio-ZOS--API-C8102E.svg)](https://www.ansys.com/products/optics/ansys-zemax-opticstudio)
+[![Built-in Engine](https://img.shields.io/badge/Engine-Optiland%20Zero--Dep-059669.svg)](#双引擎调用与区分指南)
+[![OpticStudio](https://img.shields.io/badge/OpticStudio-ZOS--API%20(可选)-1D4ED8.svg)](https://www.ansys.com/products/optics/ansys-zemax-opticstudio)
 [![MCP](https://img.shields.io/badge/MCP-70%20Tools-2F6396.svg)](https://modelcontextprotocol.io/)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg?logo=windows&logoColor=white)](#快速开始)
+[![Studio](https://img.shields.io/badge/Studio-Electron%20%2B%20React%2019-149ECA.svg?logo=react&logoColor=white)](frontend/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 [English](README.md) · **简体中文**
@@ -16,30 +17,97 @@
 <br>
 
 <a href="assets/showcase/optiforge-studio-tour.mp4">
-  <img src="assets/showcase/optiforge-studio-tour.gif" alt="OptiForge Studio v2 与双形态光学工程平台动效演示" width="100%">
+  <img src="assets/showcase/optiforge-studio-tour.gif" alt="OptiForge Studio v3.0 双引擎光学工程平台动效演示" width="100%">
 </a>
 
-<sub>16 秒 60 FPS 动效演示（点击查看 MP4 高清视频）。下文工作台内的 2D/3D 光线追迹与像质预览由仓库隔离的离线模拟引擎生成（<code>SIM</code>，不启动 Zemax）；SolidWorks 2025 / Blender 5.2.2 三维光机渲染与 <code>SO(3)</code> 蒙特卡洛良率来自实测工程闭环数据。</sub>
+<sub>21 秒 6 幕 60 FPS 高清导览（点击播放 1280×720 H.264 MP4）。包含<b>内置 Optiland 引擎</b>零 Zemax 实机桌面运行实拍（<code>0 OpticStudio.exe</code>）、交互式 2D/3D 光追、多智能体 ACP 编排、隐藏敏感图层的 <code>D45-M00</code> 图纸预览、<code>SO(3)</code> 公差收敛及双引擎 MCP 调用矩阵。</sub>
 
 </div>
 
 ---
 
-## 双形态发布：一个内核，两种使用方式
+## 双引擎调用与区分指南
 
-OptiForge 基于同一套光学工程内核与规范引擎，支持以**两种互补发行形态**使用与分发，也可同时运行并实时同步状态：
+OptiForge v3.0 在同一套 **70 工具 MCP 契约** 与 **OptiForge Studio 桌面工作台** 之下，提供**两个并列的一等光学引擎**：
 
-| 发布形态 | 适用人群 | 界面与智能体集成方式 | 启动与打包入口 |
-| :--- | :--- | :--- | :--- |
-| **1. OptiForge Studio** *(可视化桌面客户端 + 多智能体面板)* | 光学工程师与结构工程师：需要直观查看 2D/3D 光路剖视、阿贝玻璃图、DXF/STEP 预览并直接操控各类 Agent | **Electron + React 19** 桌面工作台，内置 **ACP 与 HTTP 多智能体对话抽屉**（支持 `Antigravity`、`Codex CLI`、`Claude Code`、`Gemini CLI` 及 OpenAI 兼容接口），支持模型切换与推理**强度（Effort）**调节 | `start-desktop.bat`<br>`start-desktop-demo.bat`<br>`scripts/stage-release.ps1 -Edition studio` |
-| **2. OptiForge MCP** *(纯无头 MCP 服务)* | 习惯在编程 IDE 或终端中直接让 AI Agent 自动执行全流程设计的用户 | 轻量级零界面 **Model Context Protocol** 服务端，将 **70 个光学/公差/图纸/CAD 工具**、14 项资源与 3 套流程 Prompt 暴露给任意 MCP 客户端 | `server.py`<br>`connect_agent.py`<br>`scripts/stage-release.ps1 -Edition mcp` |
-| **混合双端协同** *(实时同源引擎)* | 一边用外部 IDE Agent 编码/排错，一边在桌面工作台实时看光路收敛与三维剖面 | 通过 `connect_agent.py` 生成的 `mcp_bridge.py` 配置接入运行中的 Studio 后端（`OPTIFORGE_SERVICE_URL`），两侧共享同一引擎状态与审批门禁 | `start-desktop.ps1` + `connect_agent.py` |
+- **内置 Optiland 物理引擎（`OPTILAND`）**：纯 Python 运行，集成 PyTorch Adam + 阻尼最小二乘优化、薄膜传输矩阵 (TMM) 鬼像审计、衍射 MTF/波前分析、蒙特卡洛公差、国标 GB/T 13323 / ISO 10110 `.dxf` 出图与 OpenCASCADE `STEP AP214` 三维实体导出——**完全无需安装 Zemax OpticStudio**。
+- **原生 Zemax ZOS-API（`ZEMAX`）**：直连本地 Ansys Zemax OpticStudio（`Standalone` / `Interactive`），保留行业权威软件的 Hammer 全局搜索、原生公差分析与 `.zmx` 闭环复核能力。
+
+### 1. 五种运行形态一目了然
+
+| 运行形态 | 启动入口 / MCP 服务名 | 计算引擎 | 需要 Zemax 授权？ | 同步桌面界面？ | 运行时识别标志 |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **桌面端 · Optiland** | `start-desktop-optiland.bat`<br>`start-desktop.ps1 -Engine optiland` | **Optiland 内置引擎** | 否 | 内置桌面端 | 窗口标题：`OptiForge Studio · Optiland`<br>界面徽章：绿色 `OPTILAND` |
+| **桌面端 · Zemax** | `start-desktop.bat`<br>`start-desktop.ps1` | **Zemax ZOS-API** | 是 | 内置桌面端 | 窗口标题：`OptiForge Studio · Zemax`<br>界面徽章：蓝色 `ZEMAX` |
+| **无头 MCP · Optiland** | `server.py --engine optiland`<br>服务名：`optiforge-optiland` | **Optiland 内置引擎** | 否 | 纯无头后端 | `zemax_system_info().engine == "optiland"`<br>stderr：`engine=optiland` |
+| **无头 MCP · Zemax** | `server.py --engine zemax`<br>服务名：`optiforge-zemax` | **Zemax ZOS-API** | 是 | 纯无头后端 | `zemax_system_info().engine == "zemax"`<br>stderr：`engine=zemax` |
+| **智能桥接联动** | `mcp_bridge.py`（支持 `--engine optiland\|zemax` 离线回退）<br>服务名：`optiforge` | 跟随当前桌面端 | 随桌面端 | 实时双端同步 | `/api/health` 返回当前 `engine` |
+
+### 2. 并排注册双引擎 MCP（推荐用法）
+
+一条命令即可为 **Claude Desktop、Claude Code、Cursor、VS Code、Codex CLI、Gemini CLI** 生成并排配置，在同一个对话里明确点名调用 Optiland 或 Zemax：
+
+```powershell
+# 同时打印 optiforge-optiland 与 optiforge-zemax 并排无头配置：
+python -B connect_agent.py --mode headless --engine both `
+  --python-optiland "D:\optiland\.venv\Scripts\python.exe" `
+  --python-zemax "D:\optiforge\.venv\Scripts\python.exe"
+
+# 或生成自动桥接配置（桌面端开哪个引擎就自动同步到哪个引擎）：
+python -B connect_agent.py --mode bridge --engine optiland
+```
+
+`mcpServers` 配置示例（`claude_desktop_config.json` / `.cursor/mcp.json` / `.mcp.json`）：
+
+```json
+{
+  "mcpServers": {
+    "optiforge-optiland": {
+      "command": "<OPTILAND_PYTHON_PATH>",
+      "args": ["-B", "<REPO_PATH>/server.py", "--engine", "optiland"],
+      "env": { "OPTIFORGE_ENGINE": "optiland" }
+    },
+    "optiforge-zemax": {
+      "command": "<ZEMAX_PYTHON_PATH>",
+      "args": ["-B", "<REPO_PATH>/server.py", "--engine", "zemax"],
+      "env": { "OPTIFORGE_ENGINE": "zemax" }
+    }
+  }
+}
+```
+
+### 3. 四重运行时身份区分
+
+1. **桌面窗口标题与顶部徽章**：绿色 **`OPTILAND`**（`OptiForge Studio · Optiland`）、蓝色 **`ZEMAX`**（`OptiForge Studio · Zemax`）、琥珀色 **`SIM`**（演示模式）。
+2. **像质分析卡片来源徽章**：每次运行分析都会在规格卡片与导出的 Markdown 报告中明确标注 `OPTILAND` / `ZEMAX` / `SIM`。
+3. **MCP 工具返回值**：调用 `zemax_system_info()` 会显式返回 `"engine": "optiland"` 或 `"engine": "zemax"`。
+4. **工作台健康接口与内置 Agent 上下文**：`GET /api/health` 返回 `"engine"` 字段，桌面端内置 Agent 对话前缀会自动声明当前所使用的计算引擎。
 
 ---
 
-## 可视化案例展示：5E/5G 全分离纯球面同轴光机总成
+## 实战展示一：内置 Optiland 引擎零 Zemax 桌面闭环（真实端到端实测）
 
-以典型 **5 片 5 组（5E/5G）全分离纯球面同轴物镜**（`EFL 45 mm`、`F/2.25`、`2ω 10.97°`、`F-d-C` 可见光波段 `486.1–656.3 nm`）与全封闭落入式光机结构为例，展示 OptiForge v2 的多阶段可视化闭环：
+通过 `start-desktop-optiland.bat` 启动 **OptiForge Studio · Optiland**，由桌面内置 `Antigravity` 多智能体独立完成经典 **50 mm F/4.5 Cooke Triplet（库克三片物镜）** 闭环设计（全过程 **0 个 `OpticStudio.exe` 进程**）：
+
+- **全自动五步闭环与优化**：经历需求审查、方案登记与 Step 4 人工门禁确认（累计 `27 + 135` 次工具调用），DLS 优化收敛至 **`EFL = 49.999 mm`**、**`BFL = 46.547 mm`**、**`TOTR = 66.777 mm`**，全视场 **`min MTF @ 30 lp/mm = 0.6467`（F1 0.8676 / F2 0.8009 / F3 0.6467）**。
+- **跨软件开放交付物**：同步输出标准 `.zmx` 与 `.json` 处方、4 张纯净 **GB/T 13323** 矢量工程图（`drawing_assembly.dxf` + 3 片单镜零件图 + PNG/MD 规格书）及带光线的 **STEP AP214** 三维实体装配体。
+
+<table>
+<tr>
+<td width="50%"><img src="assets/showcase/optiland-cooke-2d-light.png" alt="OptiForge Studio Optiland 桌面端 2D 库克三片物镜光路与 LDE 处方表"></td>
+<td width="50%"><img src="assets/showcase/optiland-cooke-analysis.png" alt="OptiForge Studio Optiland 桌面端像质总览与 OPTILAND 徽章"></td>
+</tr>
+<tr>
+<td><b>桌面端 · 顶部绿色 <code>OPTILAND</code> 徽章 + 2D 库克三片实测光路</b><br>无需启动 OpticStudio，直接在纯 Python 环境下实时追迹三视场 F-d-C 光线、展示单元件近轴焦点（<code>L1 Biconvex f +36.4 mm</code>）、DFM 检查与 8 面 LDE 处方表。</td>
+<td><b>像质总览 · 双重 <code>OPTILAND</code> 来源标记</b><br>展示各视场波前 RMS、估算 Strehl、30 lp/mm MTF 及点列图诊断半径，严格区分门禁指标与诊断信息。</td>
+</tr>
+</table>
+
+---
+
+## 实战展示二：5E/5G 全分离纯球面同轴光机总成
+
+以典型 **5 片 5 组（5E/5G）全分离纯球面同轴物镜**（`EFL 45 mm`、`F/2.25`、`2ω 10.97°`、`F-d-C` 可见光波段 `486.1–656.3 nm`）与全封闭落入式光机结构为例，展示 OptiForge 的公差与光机交付闭环：
 
 - **纯球面光学架构**：全部采用 CDGM 优选工业玻璃（`H-FK61`、`H-ZF4A`、`H-ZLAF50D`、`H-ZF4A`、`H-LAK53A`）匹配外部瞳面共轭。
 - **公差驱动全封闭结构**：无侧孔 `6061-T6` 铝镜筒、防铝咬死前端单 `H62` 发黑黄铜压圈、一体后止口基准肩、凸面切向锥座与 `-10°C` Bayar 低温径向间隙校核——使 200 次 `SO(3)` 蒙特卡洛良率（`MTF@30 ≥ 0.60`）稳定达到 **99.0%**。
@@ -48,7 +116,7 @@ OptiForge 基于同一套光学工程内核与规范引擎，支持以**两种�
 > **知识产权与图纸保护声明**：为保护工程设计资产，本公开仓库**不包含**完整光学处方、加工公差明细表、源文件（`.zmx`/`.step`/`.dxf`）及整张工程图纸，界面中仅展示过滤敏感图层后的局部轮廓预览与总体指标摘要。
 
 <p align="center">
-  <img src="assets/showcase/optiforge-studio-poster.png" alt="OptiForge Studio v2 — 5E/5G 三维 B-Rep 着色实体剖切、F-d-C 光追与局部图纸海报" width="100%">
+  <img src="assets/showcase/optiforge-studio-poster.png" alt="OptiForge Studio v3.0 — 双引擎可视化工作台与光机闭环海报" width="100%">
 </p>
 
 <table>
@@ -96,9 +164,9 @@ OptiForge 基于同一套光学工程内核与规范引擎，支持以**两种�
    - 在写入任何表面前调用 `OpticalRuleCheck` 整表预检：按真实净口径评估边缘厚度（`ET`）、Karow 钟罩自动定心因子、样板检验陡度比（`|R| ≥ 0.7 × D`）、禁止超半球与近平面、入射角钝化（`RAID`）、折叠镜 `CB(θ)→MIRROR→CB(-θ)` 自动反转厚度及光阑前偏折强制开启 Real Ray Aiming。
 3. **稳健优化防呆与多镜组解耦协议**
    - 优化前自动做光线可行性预检（拦截全反射与漏面），停滞时提前收敛退出（`ΔMF/MF < 0.5%`）；复杂中继系统强制执行光瞳共轭、双远心、无限远准直及全光束包络四大契约。
-4. **单标准纯净图纸与 SolidWorks 联动**
+4. **单标准纯净图纸与跨软件兼容导出**
    - `zemax_export_optical_drawing` 严格隔离单一标准输出 **GB/T 13323 / 14689** 或 **ISO 10110** 可编辑 `.dxf` 与预览，内建碰撞与文字重叠双重零容忍审计。
-   - `zemax_export_cad`、`zemax_export_prescription_for_cad` 与 `zemax_export_solidworks_assembly` 直接导出 AP214 分色实体总成。
+   - `zemax_save_file`、`zemax_export_cad`、`zemax_export_prescription_for_cad` 与 `zemax_export_solidworks_assembly` 输出开放 `.zmx`/`.json` 与 AP214 分色实体总成，可在 OpticStudio、Optiland、SolidWorks 或 FreeCAD 中直接打开复核。
 
 <details>
 <summary><b>工具总览（70 个 MCP 工具 · 14 项资源 · 3 套工作流 Prompt · 7 大工程模块）</b></summary>
@@ -124,7 +192,8 @@ OptiForge 基于同一套光学工程内核与规范引擎，支持以**两种�
 
 - **操作系统**：Windows 10 / 11 x64
 - **Python**：3.10+（`pip install -r requirements.txt`）
-- **Zemax OpticStudio** *(实机仿真模式必需)*：Ansys Zemax OpticStudio 2021+ 且具备 ZOS-API 授权（Premium / Professional / Enterprise）
+- **内置 Optiland 引擎** *(零 Zemax 依赖)*：在 Optiland 运行环境中安装 `optiland`（支持 PyTorch 自动微分、DLS 优化、TMM 鬼像与 `.agf` 玻璃库）
+- **Zemax OpticStudio** *(可选，仅使用原生 ZOS-API 引擎时需要)*：Ansys Zemax OpticStudio 2021+ 且具备 ZOS-API 授权（Premium / Professional / Enterprise）
 - **Node.js 20.19+** *(仅从源码编译桌面端前端时必需)*
 
 ```powershell
@@ -137,40 +206,29 @@ pip install -r requirements.txt
 
 ```powershell
 cd frontend; npm ci; npm run build; cd ..
-.\start-desktop.bat          # 正式模式（对接原生 Zemax + 内置多 Agent 抽屉）
-.\start-desktop-optiland.bat # 独立计算模式（Optiland 物理引擎，脱离 Zemax 完成全流程计算与出图）
+.\start-desktop-optiland.bat # 内置 Optiland 独立计算引擎（无需安装 Zemax）
+.\start-desktop.bat          # 原生 Zemax ZOS-API 引擎 + 内置多 Agent 抽屉
 .\start-desktop-demo.bat     # 零 Zemax 隔离体验模式（离线体验全部交互界面）
 ```
 
-或使用 PowerShell 脚本传参启动：
+或使用 PowerShell 脚本显式指定引擎：
 
 ```powershell
-.\start-desktop.ps1 -Demo -SkipBuild               # 离线演示模式
-.\start-desktop.ps1 -Engine optiland -SkipBuild    # Optiland 独立计算引擎桌面模式
-.\start-desktop.ps1                                # 连接本地 Zemax OpticStudio 启动完整桌面端
+.\start-desktop.ps1 -Engine optiland -SkipBuild   # Optiland 独立计算引擎桌面模式
+.\start-desktop.ps1 -SkipBuild                    # 连接本地 Zemax OpticStudio 启动完整桌面端
+.\start-desktop.ps1 -Demo -SkipBuild              # 离线演示模式
 ```
 
-### 方式二：接入 OptiForge MCP（纯无头或双端同步）
+### 方式二：接入 OptiForge MCP（纯无头双引擎或双端同步）
 
 一键生成适用于 **Claude Code、Claude Desktop、Cursor、VS Code、Codex CLI、Gemini CLI** 的配置片段：
 
 ```powershell
-python -B connect_agent.py --check
+python -B connect_agent.py --mode headless --engine both --check
 ```
 
-- **已打开桌面工作台时**：`connect_agent.py` 会通过 `mcp_bridge.py` 把外部 Agent 请求实时转发到工作台同一引擎，实现人机双端同步。
-- **纯无头命令行 / IDE 模式**：直接在 MCP 客户端配置 `server.py` 即可独立运行（无需启动任何界面）：
-
-```json
-{
-  "mcpServers": {
-    "optiforge": {
-      "command": "python",
-      "args": ["-B", "<PATH_TO_REPO>/server.py"]
-    }
-  }
-}
-```
+- **双引擎无头并排注册**：同时输出 `optiforge-optiland`（`server.py --engine optiland`）与 `optiforge-zemax`（`server.py --engine zemax`）两个服务，点名切换互不干扰。
+- **桌面实时联动桥接**：使用 `python -B connect_agent.py --mode bridge`，由 `mcp_bridge.py` 自动侦测并转发至当前打开的桌面工作台（无论桌面运行的是 Optiland 还是 Zemax）。
 
 ### 方式三：一键分包打包干净的公开版（Studio / MCP 双形态）
 
@@ -187,18 +245,19 @@ python -B connect_agent.py --check
 ## 目录结构
 
 ```text
-server.py              70 工具 FastMCP 服务入口、14 项资源与 3 套工程 Prompt
-mcp_bridge.py          外部 Agent 到桌面工作台的实时引擎转发桥接
-connect_agent.py       为 6 类主流 MCP 客户端自动生成接入配置
-workbench_v2.py        OptiForge Studio v2 ASGI + WebSocket 服务入口
-workbench_v2/          多智能体 ACP/HTTP 桥接、DXF/STEP 解析引擎、DFM 体检与交付物接口
-frontend/              React 19 + Vite + ECharts + Tailwind 工作台前端
-desktop/               Electron 桌面壳与自定义 Porcelain 品牌图标
-core/                  ZOS-API 会话池、状态机、质量门禁与光线追迹适配层
-domain/                经典初始模板、Karow/DFM 制造规则、操作数知识库与专家手册
-tools/                 70 个光学、公差、图纸、CAD 与 SolidWorks MCP 工具实现
-scripts/               双形态纯净发行版分包脚本 (stage-release.ps1)
-assets/                新版品牌图标、极简横幅与脱敏 5E/5G 可视化展示素材
+server.py                   70 工具 FastMCP 服务入口（支持 --engine optiland|zemax）
+mcp_bridge.py               外部 Agent 到桌面工作台的实时引擎转发桥接（自动识别当前引擎）
+connect_agent.py            为 6 类主流 MCP 客户端生成单引擎/双引擎/桥接配置
+workbench_v2.py             OptiForge Studio ASGI + WebSocket 服务入口（--engine optiland|zemax）
+workbench_v2/               多智能体 ACP/HTTP 桥接、DXF/STEP 解析引擎、DFM 体检与交付物接口
+frontend/                   React 19 + Vite + ECharts + Tailwind 工作台前端（含双引擎状态徽章）
+desktop/                    Electron 桌面壳与自定义 Porcelain 品牌图标（按引擎区分标题与文件过滤器）
+core/engines/               内置 Optiland 独立物理引擎、AGF 玻璃库、TMM 鬼像与开放 .zmx 读写
+core/                       ZOS-API 会话池、状态机、质量门禁与光线追迹适配层
+domain/                     经典初始模板、Karow/DFM 制造规则、操作数知识库与专家手册
+tools/                      70 个光学、公差、图纸、CAD 与 SolidWorks MCP 工具实现
+scripts/                    双形态纯净发行版分包脚本 (stage-release.ps1)
+assets/                     品牌图标、极简横幅与展示素材（Optiland 实拍 + 5E/5G）
 ```
 
 ---

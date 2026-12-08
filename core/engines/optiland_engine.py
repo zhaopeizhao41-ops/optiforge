@@ -368,6 +368,10 @@ class OptilandEngine(OpticalEngine):
         if ext == ".json":
             from optiland.fileio import load_optiland_file
 
+            from core.engines.agf_thermal import get_optiforge_agf_material_class
+
+            # Ensure OptiForgeAGFMaterial is registered on BaseMaterial._registry on cold start.
+            get_optiforge_agf_material_class()
             self.optic = load_optiland_file(path)
         elif ext == ".zmx":
             self.optic = load_zemax_extended(path, agf_dirs=self.agf_dirs or None)
@@ -2871,7 +2875,9 @@ class OptilandEngine(OpticalEngine):
         if project_name:
             set_active_project(project_name)
         active_proj = get_active_project_name()
-        default_name = f"{self.optic.name or active_proj}.step"
+        optic_name = str(getattr(self.optic, "name", "") or "").strip()
+        base_stem = active_proj if (not optic_name or optic_name.lower() == "untitled") else optic_name
+        default_name = f"{base_stem}.step"
         target_path = resolve_project_file_path(filepath, default_name, subfolder="cad", project_name=active_proj)
 
         sys_data = self.get_system_data()
@@ -3334,15 +3340,18 @@ class OptilandEngine(OpticalEngine):
             project_name: Optional[str] = None,
             skip_quality_gates: bool = False,
         ):
-            from tools.project_manager import set_active_project
+            from tools.project_manager import resolve_project_file_path, set_active_project
 
             if project_name:
                 set_active_project(project_name)
             active_proj = get_active_project_name()
-            target = filepath or os.path.join(
-                get_project_dir(active_proj),
-                f"{active_proj}.json",
+            target = resolve_project_file_path(
+                filepath,
+                f"{active_proj}.zmx",
+                project_name=active_proj,
             )
+            if not os.path.splitext(target)[1]:
+                target += ".zmx"
             res = engine.save_file(target)
             engine.model_project = active_proj
             return res

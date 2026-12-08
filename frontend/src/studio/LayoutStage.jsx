@@ -58,7 +58,9 @@ export default function LayoutStage({
   const modelRev = sync.engine?.model_revision ?? null;
   const has2dLayout = Boolean(snapshot && (layout?.contours?.surfaces?.length > 0 || (model?.surfaces?.length || 0) > 2));
   const agentRunning = Boolean(agentActivity?.running || agentActivity?.thinking);
-  const workflowThinking = workflowStage === 'researching' || workflowStage === 'awaiting_agent';
+  // Sharks only patrol when an Agent turn or active optical engine computation is genuinely running right now;
+  // persisted workflow stages ('awaiting_agent' / 'researching') from idle projects must not trigger idle sharks.
+  const workflowThinking = false;
   // Only heavy Agent/optimization modeling tasks wake up the ocean patrol; quick local trace/analysis/refresh must not flash ghosted Agent pills
   const NON_SHARK_TOOLS = new Set(['zemax_design_workflow', 'trace', 'analysis', 'refresh', 'zemax_get_workbench_snapshot']);
   const activeOpticalPendingCount = (sync.engine?.tasks?.pending || []).filter(

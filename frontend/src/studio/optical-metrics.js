@@ -74,6 +74,24 @@ export function isSimulatedEngine(engine, demoMode = false) {
 }
 
 /**
+ * Resolve explicit engine badge metadata ('OPTILAND' | 'ZEMAX' | 'WORKFLOW' | 'SIM').
+ */
+export function resolveEngineBadge(engine, engineBackend = null, demoMode = false) {
+  if (isSimulatedEngine(engine, demoMode)) {
+    return { id: 'demo', label: 'SIM', longLabel: 'SIMULATED', tone: 'warn' };
+  }
+  const raw = (engine && typeof engine === 'object') ? engine.engine : engine;
+  const norm = String(raw || engineBackend || '').trim().toLowerCase();
+  if (norm.includes('optiland')) {
+    return { id: 'optiland', label: 'OPTILAND', longLabel: 'OPTILAND', tone: 'pass' };
+  }
+  if (norm === 'workflow_only') {
+    return { id: 'workflow_only', label: 'WORKFLOW', longLabel: 'WORKFLOW ONLY', tone: 'info' };
+  }
+  return { id: 'zemax', label: 'ZEMAX', longLabel: 'ZEMAX ZOS-API', tone: 'info' };
+}
+
+/**
  * Conversion factor from inverse model length units (1 / units) to inverse meters (m^-1 / diopters).
  */
 export function powerScaleToInverseMeters(units = 'mm') {

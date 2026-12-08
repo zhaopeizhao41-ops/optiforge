@@ -698,7 +698,8 @@ class EngineWorker:
             # History failure must never change the outcome of the original
             # optical operation. Retain only this operation's successful view.
             try:
-                self.state.record_history(operation_id, name)
+                if self.state.record_history(operation_id, name):
+                    result.setdefault("operation_id", operation_id)
             except Exception:
                 pass
         status = "succeeded" if succeeded(result) else "rejected" if no_write else "failed"

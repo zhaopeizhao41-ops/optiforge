@@ -14,13 +14,17 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-<br>
+**OptiForge Studio in 48 seconds** · Mandarin narration
 
-<a href="assets/showcase/optiforge-studio-tour.mp4">
-  <img src="assets/showcase/optiforge-studio-tour.gif" alt="OptiForge Studio v3.0 — Dual-Engine Kinetic Tour (Built-in Optiland + Native Zemax ZOS-API)" width="100%">
-</a>
+</div>
 
-<sub>21-second 60 FPS kinetic walkthrough across 6 acts (click to open full 1280×720 H.264 MP4). Features the live <b>Built-in Optiland Engine</b> desktop capture (<code>0 OpticStudio.exe</code>), interactive 2D/3D ray tracing, multi-agent ACP orchestration, layer-filtered <code>D45-M00</code> blueprint vectors, <code>SO(3)</code> tolerancing, and dual-engine MCP routing.</sub>
+https://github.com/user-attachments/assets/3fca1234-cc48-478f-9234-95dbe827b936
+
+<div align="center">
+
+**[Download the 1080p60 MP4](https://github.com/zhaopeizhao41-ops/optiforge/raw/refs/heads/main/assets/showcase/optiforge-studio-tour.mp4)** · English and Chinese subtitles · Mandarin or music only
+
+<sub>Trace rays through a Cooke triplet and compare image quality across three fields. Then explore a five-element lens assembly, from tolerance trials to DXF drawings and 3D STEP models.</sub>
 
 </div>
 

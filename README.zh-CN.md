@@ -14,13 +14,17 @@
 
 [English](README.md) · **简体中文**
 
-<br>
+**48 秒看懂 OptiForge Studio** · 普通话解说
 
-<a href="assets/showcase/optiforge-studio-tour.mp4">
-  <img src="assets/showcase/optiforge-studio-tour.gif" alt="OptiForge Studio v3.0 双引擎光学工程平台动效演示" width="100%">
-</a>
+</div>
 
-<sub>21 秒 6 幕 60 FPS 高清导览（点击播放 1280×720 H.264 MP4）。包含<b>内置 Optiland 引擎</b>零 Zemax 实机桌面运行实拍（<code>0 OpticStudio.exe</code>）、交互式 2D/3D 光追、多智能体 ACP 编排、隐藏敏感图层的 <code>D45-M00</code> 图纸预览、<code>SO(3)</code> 公差收敛及双引擎 MCP 调用矩阵。</sub>
+https://github.com/user-attachments/assets/3fca1234-cc48-478f-9234-95dbe827b936
+
+<div align="center">
+
+**[下载 1080p60 高清版](https://github.com/zhaopeizhao41-ops/optiforge/raw/refs/heads/main/assets/showcase/optiforge-studio-tour.mp4)** · 中英双语字幕 · 普通话与纯配乐双音轨
+
+<sub>跟随光线穿过库克三片物镜，比较三个视场的成像质量。再看五片五组物镜如何做公差分析、审阅 DXF 工程图和检查三维装配干涉。</sub>
 
 </div>
 

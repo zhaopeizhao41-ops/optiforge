@@ -1679,13 +1679,17 @@ def zemax_export_solidworks_assembly(
     first_surface: Optional[int] = None,
     last_surface: Optional[int] = None,
     split_cemented: bool = False,
+    barrel_material: str = "6061-T6",
+    min_ray_clearance_mm: float = 0.15,
+    fit_class_bore: str = "H6",
+    fit_class_shaft: str = "g5",
 ) -> str:
     """
     Build color-coded optomechanical assembly (.SLDPRT + pure ASCII STEP AP214) in SolidWorks 2025:
     analytic Create3PointArc spheres, concave-only flat lands, convex tangent cones, 3D ray-envelope
     and axial anti-hangup gates, integral rear/front barrel datum shoulder for monotonic drop-in stacks
     (or dual retaining rings when bi-directional), optional subgroup surface range & split_cemented,
-    and LoadFile4 round-trip check.
+    selectable barrel material/ISO-286 fits/min ray clearance, and LoadFile4 round-trip check.
     """
     res = _export_solidworks_assembly(
         output_dir=output_dir,
@@ -1700,6 +1704,10 @@ def zemax_export_solidworks_assembly(
         first_surface=first_surface,
         last_surface=last_surface,
         split_cemented=split_cemented,
+        barrel_material=barrel_material,
+        min_ray_clearance_mm=min_ray_clearance_mm,
+        fit_class_bore=fit_class_bore,
+        fit_class_shaft=fit_class_shaft,
     )
     return json.dumps(res, ensure_ascii=False, separators=(",", ":"))
 

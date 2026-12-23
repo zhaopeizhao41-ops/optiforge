@@ -129,6 +129,12 @@ def validate_arguments(name, args):
             raise ValueError("first_surface must not exceed last_surface.")
         if not isinstance(args.get("split_cemented", False), bool):
             raise ValueError("split_cemented must be boolean.")
+        if args.get("barrel_material") is not None and not str(args.get("barrel_material")).strip():
+            raise ValueError("barrel_material must be a non-empty string.")
+        number(args.get("min_ray_clearance_mm", 0.15), "min_ray_clearance_mm", minimum=0)
+        for key in ("fit_class_bore", "fit_class_shaft"):
+            if args.get(key) is not None and not str(args.get(key)).strip():
+                raise ValueError(f"{key} must be a non-empty string.")
     elif name == "zemax_export_cad":
         _validate_path_argument(args.get("filepath"), "filepath", allow_none=True)
         _validate_project_argument(args.get("project_name"))

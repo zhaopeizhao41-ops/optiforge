@@ -1879,5 +1879,171 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
             self.assertEqual(res_clean["issue_count"], 0, msg=f"Unexpected clean issues: {res_clean['issues']}")
 
 
+class TestMeniscusAndSteppedSpacerRegressions(unittest.TestCase):
+    """Offline regression locks for H-LAF50B catalog, stepped-spacer wall/anti-hangup, and meniscus assembly DXF."""
+
+    def test_hlaf50b_catalog_index_cte_and_stepped_spacer_walls(self):
+        from tools.mechanical_tools import GLASS_TCE_PPM_PER_K, GLASS_ELASTIC_PROPS
+        from tools.solidworks_assembly_tools import (
+            GLASS_FDC_CATALOG,
+            build_optomech_assembly_profiles,
+            trace_sequential_ray_envelope,
+        )
+
+        self.assertIn("H-LAF50B", GLASS_FDC_CATALOG)
+        self.assertAlmostEqual(GLASS_FDC_CATALOG["H-LAF50B"][1], 1.772500, places=5)
+        self.assertIn("H-LAF50B", GLASS_TCE_PPM_PER_K)
+        self.assertAlmostEqual(GLASS_TCE_PPM_PER_K["H-LAF50B"], 5.8, places=2)
+        self.assertIn("H-LAF50B", GLASS_ELASTIC_PROPS)
+
+        # Verify exact 3D sequential ray envelope with synthetic H-LAF50B rear-drop-in stack
+        # does NOT fall back to N-BK7 (1.5168)
+        raw_surfs = [
+            {"idx": 0, "is_stop": False, "curv": 0.0, "thick": float("inf"), "glass": "", "sd": 0.0, "msd": None, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 1, "is_stop": True, "curv": 0.0, "thick": 10.0, "glass": "", "sd": 1.10, "msd": 1.10, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 2, "is_stop": False, "curv": -1.0 / 13.0, "thick": 3.20, "glass": "H-K9L", "sd": 8.0, "msd": 11.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 3, "is_stop": False, "curv": -1.0 / 18.0, "thick": 0.60, "glass": "", "sd": 11.0, "msd": 11.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 4, "is_stop": False, "curv": -1.0 / 140.0, "thick": 5.00, "glass": "H-LAF50B", "sd": 15.0, "msd": 15.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 5, "is_stop": False, "curv": -1.0 / 31.0, "thick": 0.60, "glass": "", "sd": 15.0, "msd": 15.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 6, "is_stop": False, "curv": 1.0 / 320.0, "thick": 3.50, "glass": "H-ZF4A", "sd": 18.0, "msd": 18.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 7, "is_stop": False, "curv": 1.0 / 60.0, "thick": 8.50, "glass": "H-FK61", "sd": 18.0, "msd": 18.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 8, "is_stop": False, "curv": -1.0 / 44.0, "thick": 0.60, "glass": "", "sd": 18.0, "msd": 18.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 9, "is_stop": False, "curv": 1.0 / 62.0, "thick": 9.40, "glass": "H-LAF50B", "sd": 20.0, "msd": 20.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 10, "is_stop": False, "curv": -1.0 / 49.0, "thick": 3.90, "glass": "H-ZF4A", "sd": 20.0, "msd": 20.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 11, "is_stop": False, "curv": 1.0 / 61.0, "thick": 0.80, "glass": "", "sd": 20.0, "msd": 20.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 12, "is_stop": False, "curv": 1.0 / 45.0, "thick": 4.50, "glass": "H-K9L", "sd": 20.0, "msd": 20.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 13, "is_stop": False, "curv": 1.0 / 73.0, "thick": 20.00, "glass": "", "sd": 20.0, "msd": 20.0, "conic": 0.0, "type": "STANDARD"},
+            {"idx": 14, "is_stop": False, "curv": 0.0, "thick": 0.0, "glass": "", "sd": 20.6, "msd": 20.6, "conic": 0.0, "type": "STANDARD"},
+        ]
+        ray_env = trace_sequential_ray_envelope(
+            raw_surfs,
+            epd=2.20,
+            fields_xy_deg=[(0.0, 0.0), (0.0, 20.0), (0.0, 30.0), (0.0, 38.0)],
+            wavelengths_um=[0.4358, 0.4861, 0.5876, 0.6563],
+            first_surface=2,
+            last_surface=13,
+        )
+        # With true H-LAF50B (nd=1.7725), S12/S13 ray height stays <= 19.3 mm (vs >25 mm if N-BK7 fallback occurred)
+        self.assertLess(ray_env["surface_max_ray_r"][12], 19.3)
+        self.assertLess(ray_env["surface_max_ray_r"][13], 19.3)
+
+        # Synthetic 7-element 5-group monotonically increasing OD (22/30/36/40/40) rear drop-in stack
+        smap = ray_env["surface_max_ray_r"]
+        elems = [
+            {"name": "L01_H-K9L", "glass": "H-K9L", "zv1": 0.0, "c1": -1.0 / 13.0, "r_ca1": 8.0, "r_ray1": smap[2], "cap1": 8.0, "zv2": 3.20, "c2": -1.0 / 18.0, "r_ca2": 11.0, "r_ray2": smap[3], "cap2": None, "r_od": 11.0},
+            {"name": "L02_H-LAF50B", "glass": "H-LAF50B", "zv1": 3.80, "c1": -1.0 / 140.0, "r_ca1": 15.0, "r_ray1": smap[4], "cap1": None, "zv2": 8.80, "c2": -1.0 / 31.0, "r_ca2": 15.0, "r_ray2": smap[5], "cap2": None, "r_od": 15.0},
+            {"name": "L03_H-ZF4A", "glass": "H-ZF4A", "zv1": 9.40, "c1": 1.0 / 320.0, "r_ca1": 18.0, "r_ray1": smap[6], "cap1": None, "zv2": 12.90, "c2": 1.0 / 60.0, "r_ca2": 18.0, "r_ray2": smap[7], "cap2": None, "r_od": 18.0, "cemented_after": True},
+            {"name": "L04_H-FK61", "glass": "H-FK61", "zv1": 12.90, "c1": 1.0 / 60.0, "r_ca1": 18.0, "r_ray1": smap[7], "cap1": None, "zv2": 21.40, "c2": -1.0 / 44.0, "r_ca2": 18.0, "r_ray2": smap[8], "cap2": None, "r_od": 18.0},
+            {"name": "L05_H-LAF50B", "glass": "H-LAF50B", "zv1": 22.00, "c1": 1.0 / 62.0, "r_ca1": 20.0, "r_ray1": smap[9], "cap1": None, "zv2": 31.40, "c2": -1.0 / 49.0, "r_ca2": 20.0, "r_ray2": smap[10], "cap2": None, "r_od": 20.0, "cemented_after": True},
+            {"name": "L06_H-ZF4A", "glass": "H-ZF4A", "zv1": 31.40, "c1": -1.0 / 49.0, "r_ca1": 20.0, "r_ray1": smap[10], "cap1": None, "zv2": 35.30, "c2": 1.0 / 61.0, "r_ca2": 20.0, "r_ray2": smap[11], "cap2": None, "r_od": 20.0},
+            {"name": "L07_H-K9L", "glass": "H-K9L", "zv1": 36.10, "c1": 1.0 / 45.0, "r_ca1": 20.0, "r_ray1": smap[12], "cap1": None, "zv2": 40.60, "c2": 1.0 / 73.0, "r_ca2": 20.0, "r_ray2": smap[13], "cap2": None, "r_od": 20.0},
+        ]
+        cal = build_optomech_assembly_profiles(
+            elems,
+            barrel_wall_mm=3.0,
+            bore_radial_clearance_mm=0.009,
+            retaining_ring_pitch_mm=0.5,
+            barrel_material="416SS",
+            ray_envelope=ray_env,
+            min_ray_clearance_mm=0.25,
+            rear_retainer_mode="auto",
+            fit_class_bore="H7",
+            fit_class_shaft="g6",
+        )
+        self.assertEqual(len(cal["meridional_grid_interferences"]), 0)
+        self.assertEqual(cal["barrel_envelope"]["rear_retention_mode"], "integral_front_shoulder")
+        self.assertEqual(len(cal["components"]), 13)
+        self.assertFalse(any(t["cold_pinch_risk"] for t in cal["thermal_clearance_audit"]))
+        for rc in cal["ray_clearance_audit"]:
+            self.assertEqual(rc["status"], "CLEAR", msg=f"Tight/clipped ray clearance on {rc}")
+        for ax in cal["axial_tolerance_audit"]:
+            self.assertGreaterEqual(ax["anti_hangup_clearance_mm"], 0.25, msg=f"Tight anti-hangup on {ax}")
+        # Verify every stepped spacer maintains >= 0.45 mm radial wall at its step z
+        for comp in cal["components"]:
+            if comp["category"] == "spacer":
+                poly = comp["poly_zr"]
+                r_by_z = {}
+                for z, r in poly:
+                    r_by_z.setdefault(round(z, 3), []).append(r)
+                for z_key, rs in r_by_z.items():
+                    if len(rs) >= 3:
+                        rs_sorted = sorted(rs)
+                        self.assertGreaterEqual(
+                            rs_sorted[1] - rs_sorted[0],
+                            0.45,
+                            msg=f"Thin wall at z={z_key} on {comp['name']}: {rs_sorted}",
+                        )
+        # Verify input validation accepts new SolidWorks assembly parameters
+        self.assertIsNone(
+            validate_arguments(
+                "zemax_export_solidworks_assembly",
+                {
+                    "barrel_material": "416SS",
+                    "min_ray_clearance_mm": 0.25,
+                    "fit_class_bore": "H7",
+                    "fit_class_shaft": "g6",
+                },
+            )
+        )
+        with self.assertRaises(ValueError):
+            validate_arguments("zemax_export_solidworks_assembly", {"min_ray_clearance_mm": -0.1})
+
+    def test_meniscus_assembly_dxf_zero_contour_collision_and_custom_md_notes(self):
+        from tools.cad_export_tools import (
+            _export_gbt13323_assembly_dxf,
+            _write_assembly_markdown_drawing,
+            audit_dxf_drawing_collisions,
+        )
+
+        asm_data = {
+            "drawing_standard": "GB/T 13323",
+            "language": "zh",
+            "drawing_name": "测试弯月总装图",
+            "drawing_code": "ASM-TEST-00",
+            "efl_str": "32.00",
+            "totr_str": "70.00",
+            "bfl_str": "20.00",
+            "f_num_str": "F/3.0",
+            "spectral_range": "435.8 ~ 656.3 nm",
+            "od_prefix": "Φ",
+            "od_tolerance": "-0.009/-0.025",
+            "first_od_tolerance": "-0.007/-0.020",
+            "air_gap_tol": "±0.03",
+            "barrel_material": "416SS",
+            "bom_labels": ["单透镜 L1", "单透镜 L2"],
+            "custom_notes": ["1、自定义测试技术要求一；", "2、外径 Φ22/30。"],
+            "assembly_elements": [
+                {
+                    "elem_index": 1,
+                    "od": 22.0,
+                    "ct": 3.20,
+                    "air_after": 0.60,
+                    "components": [
+                        {"r1": -13.0, "r2": -18.0, "ct": 3.20, "material": "H-K9L", "polish_dia_front": 16.0}
+                    ],
+                },
+                {
+                    "elem_index": 2,
+                    "od": 30.0,
+                    "ct": 5.00,
+                    "air_after": 0.0,
+                    "components": [
+                        {"r1": -140.0, "r2": -31.0, "ct": 5.00, "material": "H-LAF50B"}
+                    ],
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            dxf_path = os.path.join(tmp, "asm_meniscus.dxf")
+            md_path = os.path.join(tmp, "asm_meniscus.md")
+            _export_gbt13323_assembly_dxf(asm_data, dxf_path)
+            _write_assembly_markdown_drawing(asm_data, md_path)
+            audit = audit_dxf_drawing_collisions(dxf_path)
+            self.assertEqual(audit["status"], "pass", msg=f"Meniscus assembly collisions: {audit['issues']}")
+            self.assertEqual(audit["issue_count"], 0)
+            md_text = Path(md_path).read_text(encoding="utf-8")
+            self.assertIn("自定义测试技术要求一", md_text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

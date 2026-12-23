@@ -73,10 +73,13 @@ class OpticalRuleCheck:
         return abs(total)
 
     def concentricity_margin(self, r1: float, r2: float, ct: float) -> float:
-        """Material available for centering between two same-sign radii, in mm.
+        """Axial separation between the two centers of curvature for same-sign radii, in mm.
 
-        |R1 - R2 - CT| for convex (R > 0) surfaces, |R1 - R2 + CT| for concave. Below
-        ~2 mm the centering operation has to remove too much glass to correct
+        In Zemax sequential coordinates along +z, Surface 1 vertex is at z=0 with center
+        of curvature C1 = R1, and Surface 2 vertex is at z=CT with center of curvature
+        C2 = CT + R2 (whether both radii are positive or both are negative). Therefore
+        the exact center-of-curvature separation is always |C1 - C2| = |R1 - R2 - CT|.
+        Below ~2 mm the centering operation has to remove too much glass to correct
         surface-to-surface decentering. Returns inf when the radii are not concentric
         (opposite signs or a flat), i.e. the rule does not apply.
         """
@@ -84,7 +87,7 @@ class OpticalRuleCheck:
             return float("inf")
         if r1 == 0 or r2 == 0 or (r1 > 0) != (r2 > 0):
             return float("inf")
-        return abs(r1 - r2 - ct) if r1 > 0 else abs(r1 - r2 + ct)
+        return abs(r1 - r2 - ct)
 
     def grating_diffraction_angle_deg(
         self, lines_per_um: float, wavelength_um: float, incidence_deg: float, order: int = 1
@@ -424,7 +427,7 @@ class OpticalRuleCheck:
                         "level": "WARNING",
                         "rule": "Concentric Radii (Centering Feasibility)",
                         "surface": surf.get("index"),
-                        "message": f"Surface {surf.get('index')} ({material}) concentricity margin |R1 - R2 -/+ CT| = {margin:.2f} mm < {self.CONCENTRICITY_MIN_MM} mm. Centering has to remove a large amount of material to correct surface-to-surface decentering.",
+                        "message": f"Surface {surf.get('index')} ({material}) concentricity margin |R1 - R2 - CT| = {margin:.2f} mm < {self.CONCENTRICITY_MIN_MM} mm. Centering has to remove a large amount of material to correct surface-to-surface decentering.",
                         "fix": "Make the radii less concentric (change one radius) or relax the centering tolerance class."
                     })
 

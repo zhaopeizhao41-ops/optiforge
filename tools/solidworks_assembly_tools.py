@@ -63,6 +63,7 @@ GLASS_FDC_CATALOG: Dict[str, Tuple[float, float, float]] = {
     "N-SF6": (1.830490, 1.805180, 1.796090),
     "H-ZF88": (1.981080, 1.951500, 1.939850),
     "H-ZLAF50D": (1.816110, 1.804000, 1.798840),
+    "H-LAF50B": (1.783373, 1.772500, 1.767798),
     "H-ZLAF68C": (1.903640, 1.883000, 1.874400),
     "N-LAF21": (1.798120, 1.788000, 1.783640),
     "H-LAK53A": (1.765110, 1.755000, 1.750680),
@@ -1345,9 +1346,9 @@ def _stepped_spacer_polygon(
     collar_min = min(0.50, 0.38 * gap_od) if gap_od >= 0.60 else 0.25 * gap_od
     if r_od1 > r_od2:
         z_step_lo = max(z_f_od, z_f_in) + 0.12
-        z_step_hi = z_r_od - collar_min
+        z_step_hi = min(z_r_od - collar_min, z_r_in - 0.12)
     else:
-        z_step_lo = z_f_od + collar_min
+        z_step_lo = max(z_f_od + collar_min, z_f_in + 0.12)
         z_step_hi = min(z_r_od, z_r_in) - 0.12
     if z_step_hi <= z_step_lo + 0.04:
         z_step_lo = z_f_od + 0.28 * gap_od
@@ -1404,11 +1405,13 @@ def _stepped_spacer_polygon(
         ray_clr = float(np.min(r_wall_chk - (_ray_floor(zs_chk) - float(min_ray_clearance_mm))))
         dome_clr = min(
             float(r_wall_chk[k] - max(_dome_clear_r(float(zs_chk[k]), "prev"), _dome_clear_r(float(zs_chk[k]), "next")))
-            for k in range(len(zs_chk))
+            for k in range(1, len(zs_chk) - 1)
         )
-        # Prefer centered z_step when margins are satisfied
+        # Prefer centered z_step when margins are satisfied, while strictly enforcing wall >= 0.45 mm and ray clearance
         center_pen = abs(z_step - 0.5 * (z_step_lo + z_step_hi)) * 0.05
-        score = min(wall_margin, ray_clr, dome_clr) - center_pen
+        wall_pen = 10.0 * max(0.0, 0.45 - wall_margin)
+        ray_pen = 10.0 * max(0.0, float(min_ray_clearance_mm) - ray_clr)
+        score = min(wall_margin, ray_clr, dome_clr) - wall_pen - ray_pen - center_pen
         if score > best_score:
             best_score = score
             best_z_step = z_step
@@ -1437,6 +1440,8 @@ def build_optomech_assembly_profiles(
     ray_envelope: Optional[Dict[str, Any]] = None,
     min_ray_clearance_mm: float = 0.15,
     rear_retainer_mode: str = "auto",
+    fit_class_bore: str = "H6",
+    fit_class_shaft: str = "g5",
 ) -> Dict[str, Any]:
     """
     Build calibrated closed meridional profiles from a sequential element specification:
@@ -1501,7 +1506,13 @@ def build_optomech_assembly_profiles(
         poly = ensure_ccw(poly)
         exact_vol = exact_spherical_lens_volume_mm3(zv1, c1, cap1_eff, zv2, c2, cap2_eff, r_od)
         col = LENS_PALETTE_RGBA[idx_e % len(LENS_PALETTE_RGBA)]
-        thermal = compute_thermal_radial_clearance(2.0 * r_od, glass, barrel_material=barrel_material)
+        thermal = compute_thermal_radial_clearance(
+            2.0 * r_od,
+            glass,
+            barrel_material=barrel_material,
+            fit_class_bore=fit_class_bore,
+            fit_class_shaft=fit_class_shaft,
+        )
 
         r_ray1 = float(raw_e["r_ray1"]) if raw_e.get("r_ray1") is not None else r_ca1
         r_ray2 = float(raw_e["r_ray2"]) if raw_e.get("r_ray2") is not None else r_ca2
@@ -1864,12 +1875,13 @@ def build_optomech_assembly_profiles(
         if abs(r_bore_next - r_bore_cur) <= 1e-4:
             continue
         gap = st["z_r"] - st["z_f"]
+        end_clear = min(0.12 * gap, 0.18)
         if r_bore_next < r_bore_cur:
-            z_b_step = round(min(st["z_r"] - 0.12 * gap, max(st["z_step"] + 0.22, st["z_step"] + 0.22 * gap)), 4)
+            z_b_step = round(min(st["z_r"] - end_clear, max(st["z_step"] + 0.30, st["z_step"] + 0.22 * gap)), 4)
             z_b_step = min(z_b_step, round(st["z_r"] - 0.08, 4))
             clearance_mm = round(z_b_step - st["z_step"], 4)
         else:
-            z_b_step = round(max(st["z_f"] + 0.12 * gap, min(st["z_step"] - 0.22, st["z_step"] - 0.22 * gap)), 4)
+            z_b_step = round(max(st["z_f"] + end_clear, min(st["z_step"] - 0.30, st["z_step"] - 0.22 * gap)), 4)
             z_b_step = max(z_b_step, round(st["z_f"] + 0.08, 4))
             clearance_mm = round(st["z_step"] - z_b_step, 4)
         axial_tolerance_audit.append({
@@ -2294,26 +2306,10 @@ def _extract_spec_from_active_zos(
     if last_s not in zv:
         zv[last_s] = cur_z
 
-    # Also build surface list for offline 3D ray envelope tracing
-    surfs_raw: List[Dict[str, Any]] = []
-    for s_idx in range(n_surf):
-        so = sys_obj.LDE.GetSurfaceAt(s_idx)
-        rad = float(so.Radius)
-        thk = float(so.Thickness)
-        surfs_raw.append({
-            "idx": s_idx,
-            "curv": 0.0 if (rad == 0.0 or math.isinf(rad) or abs(rad) > 1e9) else 1.0 / rad,
-            "thick": float("inf") if math.isinf(thk) else thk,
-            "glass": str(so.Material or "").strip(),
-            "sd": float(so.SemiDiameter),
-            "msd": _mechanical_semi_diameter(so),
-            "conic": float(so.Conic),
-            "is_stop": bool(so.IsStop),
-            "type": str(so.Type).upper(),
-        })
     epd_val = None
     fields_xy = None
     waves_um = None
+    w_primary = 1
     try:
         sd_obj = sys_obj.SystemData
         if "ENTRANCE" in str(sd_obj.Aperture.ApertureType).upper():
@@ -2323,12 +2319,63 @@ def _extract_spec_from_active_zos(
                 (float(sd_obj.Fields.GetField(fi).X), float(sd_obj.Fields.GetField(fi).Y))
                 for fi in range(1, int(sd_obj.Fields.NumberOfFields) + 1)
             ]
-        waves_um = [
-            float(sd_obj.Wavelengths.GetWavelength(wi).Wavelength)
-            for wi in range(1, int(sd_obj.Wavelengths.NumberOfWavelengths) + 1)
-        ]
+        n_w = int(sd_obj.Wavelengths.NumberOfWavelengths)
+        waves_um = []
+        for wi in range(1, n_w + 1):
+            wo = sd_obj.Wavelengths.GetWavelength(wi)
+            waves_um.append(float(wo.Wavelength))
+            if bool(getattr(wo, "IsPrimary", False)):
+                w_primary = wi
     except Exception:
         pass
+
+    # Match actual system wavelength indices for live INDX (nd, Vd) lookup across any waveband/order
+    w_d_idx, w_f_idx, w_c_idx = w_primary, None, None
+    if waves_um:
+        w_d_idx = min(range(1, len(waves_um) + 1), key=lambda wi: abs(waves_um[wi - 1] - 0.58756))
+        f_cands = [wi for wi in range(1, len(waves_um) + 1) if abs(waves_um[wi - 1] - 0.48613) <= 0.015]
+        c_cands = [wi for wi in range(1, len(waves_um) + 1) if abs(waves_um[wi - 1] - 0.65627) <= 0.015]
+        if f_cands and c_cands:
+            w_f_idx = min(f_cands, key=lambda wi: abs(waves_um[wi - 1] - 0.48613))
+            w_c_idx = min(c_cands, key=lambda wi: abs(waves_um[wi - 1] - 0.65627))
+            if w_f_idx == w_c_idx:
+                w_f_idx = w_c_idx = None
+
+    # Also build surface list for offline 3D ray envelope tracing (with exact live nd/vd from Zemax)
+    surfs_raw: List[Dict[str, Any]] = []
+    op_indx = getattr(getattr(getattr(session.ZOSAPI, "Editors", None), "MFE", None), "MeritOperandType", None)
+    op_indx = getattr(op_indx, "INDX", None)
+    for s_idx in range(n_surf):
+        so = sys_obj.LDE.GetSurfaceAt(s_idx)
+        rad = float(so.Radius)
+        thk = float(so.Thickness)
+        mat_s = str(so.Material or "").strip()
+        nd_live, vd_live = None, None
+        if mat_s and mat_s.upper() not in ("AIR", "MIRROR") and op_indx is not None:
+            try:
+                nd_v = float(sys_obj.MFE.GetOperandValue(op_indx, s_idx, w_d_idx, 0, 0, 0, 0, 0, 0))
+                if 1.05 < nd_v < 5.0:
+                    nd_live = nd_v
+                    if w_f_idx is not None and w_c_idx is not None:
+                        nf_v = float(sys_obj.MFE.GetOperandValue(op_indx, s_idx, w_f_idx, 0, 0, 0, 0, 0, 0))
+                        nc_v = float(sys_obj.MFE.GetOperandValue(op_indx, s_idx, w_c_idx, 0, 0, 0, 0, 0, 0))
+                        if abs(nf_v - nc_v) > 1e-6:
+                            vd_live = (nd_v - 1.0) / abs(nf_v - nc_v)
+            except Exception:
+                pass
+        surfs_raw.append({
+            "idx": s_idx,
+            "curv": 0.0 if (rad == 0.0 or math.isinf(rad) or abs(rad) > 1e9) else 1.0 / rad,
+            "thick": float("inf") if math.isinf(thk) else thk,
+            "glass": mat_s,
+            "nd_hdr": nd_live,
+            "vd_hdr": vd_live,
+            "sd": float(so.SemiDiameter),
+            "msd": _mechanical_semi_diameter(so),
+            "conic": float(so.Conic),
+            "is_stop": bool(so.IsStop),
+            "type": str(so.Type).upper(),
+        })
     ray_envelope = trace_sequential_ray_envelope(
         surfs_raw,
         epd=epd_val,
@@ -3119,6 +3166,10 @@ def zemax_export_solidworks_assembly(
     first_surface: Optional[int] = None,
     last_surface: Optional[int] = None,
     split_cemented: bool = False,
+    barrel_material: str = "6061-T6",
+    min_ray_clearance_mm: float = 0.15,
+    fit_class_bore: str = "H6",
+    fit_class_shaft: str = "g5",
 ) -> Dict[str, Any]:
     """
     Generate a clean 2-file color-coded 3D optomechanical assembly (.SLDPRT + STEP AP214)
@@ -3160,8 +3211,12 @@ def zemax_export_solidworks_assembly(
         barrel_wall_mm=float(barrel_wall_mm),
         bore_radial_clearance_mm=float(bore_radial_clearance_mm),
         retaining_ring_pitch_mm=float(retaining_ring_pitch_mm),
+        barrel_material=barrel_material,
         ray_envelope=parsed.get("ray_envelope"),
+        min_ray_clearance_mm=float(min_ray_clearance_mm),
         rear_retainer_mode=rear_retainer_mode,
+        fit_class_bore=fit_class_bore,
+        fit_class_shaft=fit_class_shaft,
     )
 
     if output_dir:

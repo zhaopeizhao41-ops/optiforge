@@ -253,12 +253,17 @@ class IndustryNormHelpers(unittest.TestCase):
 
     # --- Concentricity margin ------------------------------------------------------
     def test_concentric_convex_pair_has_small_margin(self):
+        # Zemax +z sign: C1 = +100, C2 = CT + R2 = 3 + 95 = +98 -> |C1 - C2| = 2.0 mm.
         self.assertAlmostEqual(self.rules.concentricity_margin(100.0, 95.0, 3.0), 2.0, places=9)
 
-    def test_concentricity_margin_uses_plus_ct_for_concave(self):
-        # Concave pair uses |R1 - R2 + CT| = |-100 + 95 + 3| = 2; the convex branch would
-        # give |R1 - R2 - CT| = 8 for the same magnitudes, so this pins the sign choice.
-        self.assertAlmostEqual(self.rules.concentricity_margin(-100.0, -95.0, 3.0), 2.0, places=9)
+    def test_concentricity_margin_negative_meniscus_uses_minus_ct(self):
+        # Zemax +z sign: C1 = R1, C2 = CT + R2 -> |C1 - C2| = |R1 - R2 - CT| for BOTH signs.
+        # Exact concentric negative shell: R1 = -100, R2 = -103, CT = 3 -> C1 = C2 = -100 -> 0.0 mm.
+        self.assertAlmostEqual(self.rules.concentricity_margin(-100.0, -103.0, 3.0), 0.0, places=9)
+        # Near-concentric concave-front meniscus: R1 = -95, R2 = -100, CT = 3 -> C1 = -95, C2 = -97 -> 2.0 mm.
+        self.assertAlmostEqual(self.rules.concentricity_margin(-95.0, -100.0, 3.0), 2.0, places=9)
+        # Steep near-concentric negative meniscus: R1=-12.0, R2=-15.5, CT=3.0 -> |C1 - C2| = 0.5 mm (< 2 mm).
+        self.assertAlmostEqual(self.rules.concentricity_margin(-12.0, -15.5, 3.0), 0.5, places=6)
 
     def test_concentricity_rule_does_not_apply_to_opposite_signs(self):
         self.assertEqual(self.rules.concentricity_margin(100.0, -100.0, 5.0), float("inf"))

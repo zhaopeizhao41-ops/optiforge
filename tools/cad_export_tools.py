@@ -1667,7 +1667,7 @@ def _write_assembly_markdown_drawing(dwg_data: Dict[str, Any], filepath: str):
     lang = _normalize_drawing_language(dwg_data.get("language", "zh"))
     std = _normalize_drawing_standard(dwg_data.get("drawing_standard", "GB/T 13323"))
     assembly_elements = dwg_data.get("assembly_elements", [])
-    notes = dwg_data.get("technical_notes", [])
+    notes = dwg_data.get("custom_notes") or dwg_data.get("technical_notes", [])
     notes_txt = "\n".join(f"- {n}" for n in notes)
 
     std_hdr = (
@@ -2774,12 +2774,17 @@ def _draw_dxf_assembly_table(msp: Any, data: Dict[str, Any], x_start: float = 25
     c3 = x_start + 61.0
 
     assembly_elements = data.get("assembly_elements", [])
+    bom_labels = data.get("bom_labels") or []
     rows_bom: List[Tuple[str, str, str, str]] = []
-    for elem in assembly_elements:
+    for i_elem, elem in enumerate(assembly_elements):
         e_idx = elem.get("elem_index", 1)
         comps = elem.get("components", [])
         mat_str = "/".join(c.get("material", "") for c in comps)
-        if len(comps) == 1:
+        if elem.get("bom_label"):
+            desc = str(elem["bom_label"])
+        elif i_elem < len(bom_labels) and bom_labels[i_elem]:
+            desc = str(bom_labels[i_elem])
+        elif len(comps) == 1:
             desc = tr["bom_singlet"].format(idx=e_idx)
         elif len(comps) == 2:
             desc = tr["bom_doublet"].format(idx=e_idx)
@@ -2788,7 +2793,8 @@ def _draw_dxf_assembly_table(msp: Any, data: Dict[str, Any], x_start: float = 25
         rows_bom.append((str(e_idx), desc, mat_str, "1"))
 
     if data.get("bom_show_barrel", True):
-        rows_bom.append((str(len(rows_bom) + 1), tr["bom_barrel"], "6061-T6", "1"))
+        barrel_mat = str(data.get("barrel_material") or "6061-T6")
+        rows_bom.append((str(len(rows_bom) + 1), tr["bom_barrel"], barrel_mat, "1"))
 
     h_top_hdr = 8.5
     h_sub_hdr = 6.0
@@ -5446,6 +5452,7 @@ def _export_gbt13323_assembly_dxf(drawing_data: Dict[str, Any], filepath: str):
 
     cur_z = x_origin
     comp_num = 1
+    balloon_specs: List[Tuple[int, Any, float, float]] = []
     for elem_idx, elem in enumerate(assembly_elements):
         comps = elem.get("components", [])
         elem_od = float(elem.get("od", max_od))
@@ -5480,8 +5487,23 @@ def _export_gbt13323_assembly_dxf(drawing_data: Dict[str, Any], filepath: str):
                 polish_half_rear=(float(comp["polish_dia_rear"]) / 2.0 if comp.get("polish_dia_rear") else None),
             )
 
+            # Place element label centered inside the actual curved slice at height y_loc
+            # (using optical-axis vertex midpoint causes contour collisions on strongly curved menisci).
             x_lbl = 0.5 * (z_front + z_rear)
             y_lbl = axis_y + 0.55 * half_od * scale
+            best_w = -1.0
+            for frac in (0.55, 0.45, 0.65, 0.35, 0.25, 0.72):
+                y_loc = frac * half_od
+                x_f_y = z_front + _rim_sag(r1, k1, y_loc, comp.get("polish_dia_front")) * scale
+                x_r_y = z_rear + _rim_sag(r2, k2, y_loc, comp.get("polish_dia_rear")) * scale
+                w_y = x_r_y - x_f_y
+                if w_y > best_w:
+                    best_w = w_y
+                    x_lbl = 0.5 * (x_f_y + x_r_y)
+                    y_lbl = axis_y + y_loc * scale
+                if frac == 0.55 and w_y >= 4.2:
+                    break
+
             msp.add_lwpolyline(poly, close=True, dxfattribs={"layer": "2_CONTOUR"})
             _draw_dxf_glass_hatch(
                 msp,
@@ -5499,13 +5521,19 @@ def _export_gbt13323_assembly_dxf(drawing_data: Dict[str, Any], filepath: str):
             comp_cur_z = z_rear
 
         elem_end_z = comp_cur_z
-        balloon_y = axis_y + max_od * scale * 0.5 + 10.0 + (elem_idx % 2) * 7.5
-        _draw_dxf_balloon(
-            msp,
-            (0.5 * (elem_start_z + elem_end_z), balloon_y),
-            elem.get("elem_index", elem_idx + 1),
-            (0.5 * (elem_start_z + elem_end_z), axis_y + half_od * scale),
-        )
+        if comps:
+            c_first = comps[0]
+            c_last = comps[-1]
+            z_rim_f = elem_start_z + _rim_sag(
+                float(c_first.get("r1", 0.0)), float(c_first.get("k1", 0.0)), half_od, c_first.get("polish_dia_front")
+            ) * scale
+            z_rim_r = elem_end_z + _rim_sag(
+                float(c_last.get("r2", 0.0)), float(c_last.get("k2", 0.0)), half_od, c_last.get("polish_dia_rear")
+            ) * scale
+            x_rim_mid = 0.5 * (z_rim_f + z_rim_r)
+        else:
+            x_rim_mid = 0.5 * (elem_start_z + elem_end_z)
+        balloon_specs.append((elem_idx, elem.get("elem_index", elem_idx + 1), x_rim_mid, axis_y + half_od * scale))
 
         if air_after > 0.05 and elem_idx < len(assembly_elements) - 1:
             next_z = elem_end_z + air_after * scale
@@ -5523,6 +5551,22 @@ def _export_gbt13323_assembly_dxf(drawing_data: Dict[str, Any], filepath: str):
             )
 
         cur_z = elem_end_z + air_after * scale
+
+    # Draw horizontally aligned component balloons (stagger only when adjacent centers < 8.5 mm)
+    if balloon_specs:
+        min_bx_gap = min(
+            (abs(balloon_specs[i + 1][2] - balloon_specs[i][2]) for i in range(len(balloon_specs) - 1)),
+            default=99.0,
+        )
+        base_balloon_y = axis_y + max_od * scale * 0.5 + 10.5
+        for elem_idx, elem_num, x_anchor, y_anchor in balloon_specs:
+            balloon_y = base_balloon_y if min_bx_gap >= 8.5 else (base_balloon_y + (elem_idx % 2) * 7.5)
+            _draw_dxf_balloon(
+                msp,
+                (x_anchor, balloon_y),
+                elem_num,
+                (x_anchor, y_anchor),
+            )
 
     tot_z0 = x_origin
     tot_z1 = cur_z

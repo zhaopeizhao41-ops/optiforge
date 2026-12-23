@@ -1935,6 +1935,23 @@ def _draw_dxf_optical_surface_mark(
     msp.add_line((cx, cy - radius), (cx, cy + radius), dxfattribs={"layer": layer, "color": 7})
 
 
+def _autocad_safe_text_width(text: str, height: float, width_factor: float = 1.0) -> float:
+    """Conservative AutoCAD/SHX advance width preventing cell overflow even under txt.shx fallback."""
+    if not text:
+        return 0.0
+    units = 0.0
+    for ch in str(text):
+        if ord(ch) > 127 and ch not in "°±×≥≤′Φ~":
+            units += 1.15
+        elif ch in "Φ±×≥≤°~":
+            units += 0.92
+        elif ch in "()-.′/: ":
+            units += 0.62
+        else:
+            units += 0.88
+    return units * float(height) * float(width_factor)
+
+
 def _measure_dxf_text_width(text: str, height: float, style: str = "GB_NUM", language: str = "zh") -> float:
     """Measure rendered DXF text advance width using cached ezdxf font metrics with safe fallback."""
     if not text:
@@ -1942,25 +1959,17 @@ def _measure_dxf_text_width(text: str, height: float, style: str = "GB_NUM", lan
     if EZDXF_AVAILABLE:
         try:
             if language == "en":
-                font_name = _pick_cad_font(["arial.ttf", "calibri.ttf", "msyhl.ttc"])
+                font_name = _pick_cad_font(["arial.ttf", "calibri.ttf", "simhei.ttf"])
             else:
-                font_name = "STSONG.TTF" if style in ("GB_SONG", "HZ_STYLE") else "msyhl.ttc"
+                font_name = (
+                    _pick_cad_font(["STSONG.TTF", "stsong.ttf", "simhei.ttf", "Deng.ttf"])
+                    if style in ("GB_SONG", "HZ_STYLE")
+                    else _pick_cad_font(["arial.ttf", "ARIAL.TTF", "simhei.ttf", "Deng.ttf"])
+                )
             return float(_get_ezdxf_font(font_name, round(float(height), 3)).text_width(text))
         except Exception:
             pass
-    w = 0.0
-    for ch in text:
-        if ord(ch) > 127 and ch not in "°±×≥′":
-            w += height * 1.12
-        elif ch == "△":
-            w += height * (1.95 if style in ("GB_SONG", "HZ_STYLE") else 1.25)
-        elif ch in "()-.′ ":
-            w += height * 0.58
-        elif "A" <= ch <= "Z":
-            w += height * (0.62 if ch == "I" else 0.96)
-        else:
-            w += height * 0.78
-    return w
+    return _autocad_safe_text_width(text, height, 1.0)
 
 
 def _draw_dxf_subscript_text(
@@ -2093,11 +2102,36 @@ def _draw_dxf_glass_hatch(
 
 
 def _fit_cell_text_height(s: str, max_w_mm: float, default_h: float, min_h: float = 1.45) -> float:
-    """Fit label height proportionally inside fixed table cell widths."""
-    units = sum(1.12 if ord(ch) > 127 else 0.65 for ch in str(s))
-    if units <= 1e-6:
+    """Fit label height proportionally inside fixed table cell widths using AutoCAD-safe widths."""
+    safe_per_mm = _autocad_safe_text_width(str(s), 1.0, 1.0)
+    if safe_per_mm <= 1e-6:
         return default_h
-    return max(min_h, min(default_h, max_w_mm / units))
+    return max(min_h, min(default_h, max_w_mm / safe_per_mm))
+
+
+def _add_dxf_fitted_cell_text(
+    msp: Any,
+    text: str,
+    pos: Tuple[float, float],
+    max_w_mm: float,
+    default_h: float,
+    style: str = "GB_NUM",
+    min_h: float = 1.35,
+    align: Any = None,
+    rotation: float = 0.0,
+) -> Any:
+    """Place table cell text sized for both TrueType and AutoCAD SHX fallback, applying native DXF width factor if needed."""
+    txt = str(text)
+    h = _fit_cell_text_height(txt, max_w_mm, default_h, min_h=min_h)
+    safe_w = max(_measure_dxf_text_width(txt, h, style), _autocad_safe_text_width(txt, h, 1.0))
+    attrs: Dict[str, Any] = {"height": round(h, 3), "style": style, "layer": "6_TEXT"}
+    if safe_w > max_w_mm and safe_w > 1e-6:
+        attrs["width"] = max(0.58, round((max_w_mm / safe_w) * 0.97, 3))
+    if abs(rotation) > 1e-6:
+        attrs["rotation"] = rotation
+    ent = msp.add_text(txt, dxfattribs=attrs)
+    ent.set_placement(pos, align=TextEntityAlignment.MIDDLE_CENTER if align is None else align)
+    return ent
 
 
 def _setup_gbt13323_dxf_document(
@@ -2114,12 +2148,13 @@ def _setup_gbt13323_dxf_document(
     doc = ezdxf.new("R2010")
     doc.units = units.MM
 
+    # Always use single-file .ttf fonts (never .ttc collections, which AutoCAD drops to wide txt.shx)
     if lang == "en":
-        font_song = _pick_cad_font(["arial.ttf", "calibri.ttf", "msyhl.ttc", "simhei.ttf"])
-        font_num = _pick_cad_font(["arial.ttf", "msyhl.ttc", "simhei.ttf"])
+        font_song = _pick_cad_font(["arial.ttf", "calibri.ttf", "simhei.ttf", "Deng.ttf"])
+        font_num = _pick_cad_font(["arial.ttf", "calibri.ttf", "simhei.ttf", "Deng.ttf"])
     else:
-        font_song = _pick_cad_font(["STSONG.TTF", "stsong.ttf", "simhei.ttf"])
-        font_num = _pick_cad_font(["msyhl.ttc", "MSYHL.TTC", "simhei.ttf"])
+        font_song = _pick_cad_font(["STSONG.TTF", "stsong.ttf", "simhei.ttf", "SIMHEI.TTF", "Deng.ttf"])
+        font_num = _pick_cad_font(["arial.ttf", "ARIAL.TTF", "simhei.ttf", "SIMHEI.TTF", "Deng.ttf"])
     doc.styles.add("GB_SONG", font=font_song)
     doc.styles.add("GB_NUM", font=font_num)
     doc.styles.add("HZ_STYLE", font=font_song)
@@ -2376,24 +2411,15 @@ def _draw_dxf_title_block(msp: Any, data: Dict[str, Any], is_assembly: bool = Fa
 
     name_lines = [ln.strip() for ln in name_txt.splitlines() if ln.strip()][:2] or [name_txt.strip()]
     if len(name_lines) == 1:
-        h_name = _fit_cell_text_height(name_lines[0], 45.5, 3.6, min_h=1.9)
-        msp.add_text(name_lines[0], dxfattribs={"height": h_name, "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-            (cx_r, 25.5), align=TextEntityAlignment.MIDDLE_CENTER
-        )
+        _add_dxf_fitted_cell_text(msp, name_lines[0], (cx_r, 25.5), 45.5, 3.6, style="GB_SONG", min_h=1.9)
     else:
         for ln_txt, y_ln in zip(name_lines, (27.4, 22.4)):
-            h_ln = _fit_cell_text_height(ln_txt, 45.5, 2.7, min_h=1.65)
-            msp.add_text(ln_txt, dxfattribs={"height": h_ln, "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-                (cx_r, y_ln), align=TextEntityAlignment.MIDDLE_CENTER
-            )
+            _add_dxf_fitted_cell_text(msp, ln_txt, (cx_r, y_ln), 45.5, 2.7, style="GB_SONG", min_h=1.65)
 
     dwg_code = str(data.get("title_code", data.get("drawing_code", tr["default_code"])) or tr["default_code"])
     if dwg_code in ("OPT-00", "OPT-ASM"):
         dwg_code = tr["default_code"]
-    h_code = _fit_cell_text_height(dwg_code, 45.5, 3.0, min_h=1.7)
-    msp.add_text(dwg_code, dxfattribs={"height": h_code, "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-        (cx_r, 12.5), align=TextEntityAlignment.MIDDLE_CENTER
-    )
+    _add_dxf_fitted_cell_text(msp, dwg_code, (cx_r, 12.5), 45.5, 3.0, style="GB_NUM", min_h=1.7)
 
 
 def _wrap_cad_note_line(note: str, max_units: float = 28.5) -> List[str]:
@@ -2423,34 +2449,47 @@ def _wrap_cad_note_line(note: str, max_units: float = 28.5) -> List[str]:
     return lines or [""]
 
 
-def _layout_technical_notes(notes: List[str], x: float = 28.5, y_top: float = 95.0) -> Tuple[float, List[List[str]]]:
+def _layout_technical_notes(
+    notes: List[str],
+    x: float = 28.5,
+    y_top: float = 95.0,
+    max_right_x: Optional[float] = None,
+) -> Tuple[float, List[List[str]]]:
     """Text height and wrapped lines of the notes block.
 
     A short block keeps the template layout (2.75 mm text, wide lines above the title block).
     A block that would run down beside the title block (its top edge is Y=54, left edge X=112)
-    is re-wrapped to stay left of X=109 and shrunk until it ends above the frame."""
+    or exceed an explicit max_right_x is re-wrapped to stay left of the limit."""
     def wrap(height: float, max_units: float) -> List[List[str]]:
         return [[ln for seg in note.split("\n") for ln in _wrap_cad_note_line(seg, max_units=max_units)] for note in notes]
 
     def block_height(height: float, wrapped: List[List[str]]) -> float:
         return sum(len(lines) * 1.6 * height + (1.2 / 2.75) * height for lines in wrapped)
 
-    wide = wrap(2.75, 28.5)
-    if y_top - block_height(2.75, wide) >= 57.0:
-        return 2.75, wide
     em_per_height = 1.47                      # paper width of one full-width character per mm of text height
+    if max_right_x is None:
+        wide = wrap(2.75, 28.5)
+        if y_top - block_height(2.75, wide) >= 57.0:
+            return 2.75, wide
+    right_lim = 109.0 if max_right_x is None else min(109.0, float(max_right_x))
     for height in (2.75, 2.5, 2.3, 2.1, 1.9, 1.75):
-        narrow = wrap(height, (109.0 - x) / (em_per_height * height))
+        narrow = wrap(height, max(8.0, (right_lim - x) / (em_per_height * height)))
         if y_top - block_height(height, narrow) >= 8.0:
             return height, narrow
     return 1.75, narrow
 
 
-def _draw_dxf_technical_notes(msp: Any, notes: List[str], x: float = 28.5, y_top: float = 95.0):
+def _draw_dxf_technical_notes(
+    msp: Any,
+    notes: List[str],
+    x: float = 28.5,
+    y_top: float = 95.0,
+    max_right_x: Optional[float] = None,
+):
     """Draw Chinese GB/T 13323 numbered technical notes in the bottom-left zone, clearing left centering tick."""
-    if x < 30.5 and y_top >= 101.0:
-        x = 30.7
-    height, wrapped = _layout_technical_notes(notes, x=x, y_top=y_top)
+    if x < 31.5 and y_top >= 100.0:
+        x = 31.5
+    height, wrapped = _layout_technical_notes(notes, x=x, y_top=y_top, max_right_x=max_right_x)
     cur_y = y_top
     for lines in wrapped:
         for line in lines:
@@ -2769,9 +2808,9 @@ def _draw_dxf_assembly_table(msp: Any, data: Dict[str, Any], x_start: float = 25
 
     tbl_w = 69.0
     x_end = x_start + tbl_w
-    c1 = x_start + 8.0
-    c2 = x_start + 34.0
-    c3 = x_start + 61.0
+    c1 = x_start + 7.5
+    c2 = x_start + 32.0
+    c3 = x_start + 61.5
 
     assembly_elements = data.get("assembly_elements", [])
     bom_labels = data.get("bom_labels") or []
@@ -2846,19 +2885,18 @@ def _draw_dxf_assembly_table(msp: Any, data: Dict[str, Any], x_start: float = 25
         (cx_all, 0.5 * (y_e_tophdr + y_e_syshdr)), align=TextEntityAlignment.MIDDLE_CENTER
     )
 
-    x_sys_mid = x_start + 36.0
+    x_sys_mid = x_start + 33.0
     msp.add_line((x_sys_mid, y_e_sys), (x_sys_mid, y_e_syshdr), dxfattribs={"layer": "1_TABLE"})
     for idx, (p_lbl, p_val) in enumerate(sys_params):
         yr_top = y_e_syshdr - idx * h_sys_row
         yr_bot = yr_top - h_sys_row
         msp.add_line((x_start, yr_bot), (x_end, yr_bot), dxfattribs={"layer": "1_TABLE"})
         ym = 0.5 * (yr_top + yr_bot)
-        msp.add_text(p_lbl, dxfattribs={"height": _fit_cell_text_height(p_lbl, 33.5, 2.3, 1.65), "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-            (0.5 * (x_start + x_sys_mid), ym), align=TextEntityAlignment.MIDDLE_CENTER
+        _add_dxf_fitted_cell_text(
+            msp, p_lbl, (0.5 * (x_start + x_sys_mid), ym), (x_sys_mid - x_start) - 2.2, 2.3, style="GB_SONG", min_h=1.50
         )
-        h_v = _fit_cell_text_height(p_val, 30.5, 2.3, 1.55)
-        msp.add_text(p_val, dxfattribs={"height": h_v, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
-            (0.5 * (x_sys_mid + x_end), ym), align=TextEntityAlignment.MIDDLE_CENTER
+        _add_dxf_fitted_cell_text(
+            msp, p_val, (0.5 * (x_sys_mid + x_end), ym), (x_end - x_sys_mid) - 2.2, 2.25, style="GB_NUM", min_h=1.45
         )
 
     msp.add_line((x_start, y_e_bomhdr), (x_end, y_e_bomhdr), dxfattribs={"layer": "1_TABLE"})
@@ -2867,8 +2905,8 @@ def _draw_dxf_assembly_table(msp: Any, data: Dict[str, Any], x_start: float = 25
     msp.add_line((c3, y_e_bom), (c3, y_e_sys), dxfattribs={"layer": "1_TABLE"})
     ym_bh = 0.5 * (y_e_sys + y_e_bomhdr)
     for title, (xa, xb) in zip(tr["bom_cols"], [(x_start, c1), (c1, c2), (c2, c3), (c3, x_end)]):
-        msp.add_text(title, dxfattribs={"height": _fit_cell_text_height(title, (xb - xa) - 1.4, 2.3, 1.5), "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-            (0.5 * (xa + xb), ym_bh), align=TextEntityAlignment.MIDDLE_CENTER
+        _add_dxf_fitted_cell_text(
+            msp, title, (0.5 * (xa + xb), ym_bh), (xb - xa) - 1.4, 2.3, style="GB_SONG", min_h=1.45
         )
 
     for idx, (it, desc, mat, qty) in enumerate(rows_bom):
@@ -2877,19 +2915,10 @@ def _draw_dxf_assembly_table(msp: Any, data: Dict[str, Any], x_start: float = 25
         if idx < len(rows_bom) - 1:
             msp.add_line((x_start, yr_bot), (x_end, yr_bot), dxfattribs={"layer": "1_TABLE"})
         ym = 0.5 * (yr_top + yr_bot)
-        msp.add_text(it, dxfattribs={"height": 2.2, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
-            (0.5 * (x_start + c1), ym), align=TextEntityAlignment.MIDDLE_CENTER
-        )
-        msp.add_text(desc, dxfattribs={"height": _fit_cell_text_height(desc, (c2 - c1) - 1.6, 2.1, 1.45), "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-            (0.5 * (c1 + c2), ym), align=TextEntityAlignment.MIDDLE_CENTER
-        )
-        h_mat = _fit_cell_text_height(mat, (c3 - c2) - 1.6, 2.1, 1.45)
-        msp.add_text(mat, dxfattribs={"height": h_mat, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
-            (0.5 * (c2 + c3), ym), align=TextEntityAlignment.MIDDLE_CENTER
-        )
-        msp.add_text(qty, dxfattribs={"height": 2.2, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
-            (0.5 * (c3 + x_end), ym), align=TextEntityAlignment.MIDDLE_CENTER
-        )
+        _add_dxf_fitted_cell_text(msp, it, (0.5 * (x_start + c1), ym), (c1 - x_start) - 1.4, 2.2, style="GB_NUM", min_h=1.50)
+        _add_dxf_fitted_cell_text(msp, desc, (0.5 * (c1 + c2), ym), (c2 - c1) - 1.8, 2.1, style="GB_SONG", min_h=1.40)
+        _add_dxf_fitted_cell_text(msp, mat, (0.5 * (c2 + c3), ym), (c3 - c2) - 2.0, 2.1, style="GB_NUM", min_h=1.35)
+        _add_dxf_fitted_cell_text(msp, qty, (0.5 * (c3 + x_end), ym), (x_end - c3) - 1.4, 2.2, style="GB_NUM", min_h=1.50)
 
 
 def _draw_dxf_radial_dim_gbt(
@@ -3091,6 +3120,7 @@ def _draw_dxf_linear_dim_gbt(
     draw_ext1: bool = True,
     draw_ext2: bool = True,
     draw_span_line: bool = True,
+    text_height: float = 2.65,
 ):
     """
     Draw horizontal linear dimension cleanly with extension lines from anchor points
@@ -3126,10 +3156,10 @@ def _draw_dxf_linear_dim_gbt(
         msp.add_line((xa - 4.8, y_dim), pa, dxfattribs={"layer": "5_DIMENSION", "color": 3})
         msp.add_line(pb, (xb + 4.8, y_dim), dxfattribs={"layer": "5_DIMENSION", "color": 3})
 
-    txt_h = 2.70
-    est_text_w = _measure_dxf_text_width(text, txt_h, "GB_NUM")
-    arrow_clear = 5.4 if not internal_arrows else 1.5
-    sh_pad = 6.8 if not internal_arrows else 3.5
+    txt_h = float(text_height)
+    est_text_w = max(_measure_dxf_text_width(text, txt_h, "GB_NUM"), _autocad_safe_text_width(text, txt_h, 1.0))
+    arrow_clear = 5.0 if not internal_arrows else 1.5
+    sh_pad = 5.6 if not internal_arrows else 3.5
     if shoulder_side == "left":
         anchor_l = xa if shoulder_anchor_x is None else min(xa, shoulder_anchor_x)
         sh_eff = max(shoulder_len, est_text_w + sh_pad)
@@ -3180,27 +3210,30 @@ def _draw_dxf_vertical_od_dim(
     span = y_hi - y_lo
     y_mid = 0.5 * (y_lo + y_hi)
     if od_tol:
-        h_main = 2.85
-        h_tol = 1.85
-        w_main = _measure_dxf_text_width(od_main, h_main, "GB_NUM")
+        h_main = 2.75
+        h_tol = 1.60
+        w_main = max(_measure_dxf_text_width(od_main, h_main, "GB_NUM"), _autocad_safe_text_width(od_main, h_main))
         devs = [d.strip() for d in str(od_tol).split("/")] if "/" in str(od_tol) else [str(od_tol)]
-        w_tol = max(_measure_dxf_text_width(dv, h_tol, "GB_NUM") for dv in devs[:2])
+        w_tol = max(
+            max(_measure_dxf_text_width(dv, h_tol, "GB_NUM"), _autocad_safe_text_width(dv, h_tol))
+            for dv in devs[:2]
+        )
         if (
             span >= w_main + w_tol + 6.5
-            and (y_mid - 1.0 - w_main >= y_lo + 0.8)
-            and (y_mid + 1.0 + w_tol <= y_hi - 0.8)
+            and (y_mid - 1.2 - w_main >= y_lo + 0.8)
+            and (y_mid + 1.2 + w_tol <= y_hi - 0.8)
         ):
             msp.add_text(
                 od_main,
                 dxfattribs={"height": h_main, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
-            ).set_placement((x_dim - 0.9, y_mid - 1.0), align=TextEntityAlignment.BOTTOM_RIGHT)
-            # "upper/lower" (e.g. "0/-0.02") is drawn as two stacked limit deviations
+            ).set_placement((x_dim - 1.0, y_mid - 1.2), align=TextEntityAlignment.RIGHT)
+            # "upper/lower" (e.g. "0/-0.02") drawn as two stacked limit deviations with >= 1.65x line pitch
             for d_i, dev in enumerate(devs[:2]):
-                x_dev = x_dim - 0.65 - (2.35 * (len(devs[:2]) - 1 - d_i))
+                x_dev = x_dim - 0.90 - (2.65 * (len(devs[:2]) - 1 - d_i))
                 msp.add_text(
                     dev,
                     dxfattribs={"height": h_tol, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
-                ).set_placement((x_dev, y_mid + 1.0), align=TextEntityAlignment.BOTTOM_LEFT)
+                ).set_placement((x_dev, y_mid + 1.2), align=TextEntityAlignment.LEFT)
         else:
             # Tight span: center main label cleanly inside extension lines, place limit deviations above top arrow
             h_fit = 2.5 if span >= 22.0 else 2.3
@@ -3208,7 +3241,7 @@ def _draw_dxf_vertical_od_dim(
                 od_main,
                 dxfattribs={"height": h_fit, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
             )
-            t_main.set_placement((x_dim - 0.9, y_mid), align=TextEntityAlignment.BOTTOM_CENTER)
+            t_main.set_placement((x_dim - 0.95, y_mid), align=TextEntityAlignment.CENTER)
             if ezdxf_bbox is not None:
                 eb_m = ezdxf_bbox.extents([t_main], fast=False)
                 h_text = (eb_m.extmax.y - eb_m.extmin.y) if eb_m.has_data else _measure_dxf_text_width(od_main, h_fit, "GB_NUM")
@@ -3217,16 +3250,19 @@ def _draw_dxf_vertical_od_dim(
             max_inner = max(4.0, span - 1.4)
             if h_text > max_inner and h_text > 1e-6:
                 t_main.dxf.height = max(1.60, h_fit * (max_inner / h_text))
-                t_main.set_placement((x_dim - 0.9, y_mid), align=TextEntityAlignment.BOTTOM_CENTER)
-            h_tol_tight = 1.80
-            w_tol_tight = max(_measure_dxf_text_width(dv, h_tol_tight, "GB_NUM") for dv in devs[:2])
+                t_main.set_placement((x_dim - 0.95, y_mid), align=TextEntityAlignment.CENTER)
+            h_tol_tight = 1.55
+            w_tol_tight = max(
+                max(_measure_dxf_text_width(dv, h_tol_tight, "GB_NUM"), _autocad_safe_text_width(dv, h_tol_tight))
+                for dv in devs[:2]
+            )
             msp.add_line((x_dim, y_hi), (x_dim, y_hi + w_tol_tight + 3.2), dxfattribs={"layer": "5_DIMENSION", "color": 3})
             for d_i, dev in enumerate(devs[:2]):
-                x_dev = x_dim - 0.7 - (2.25 * (len(devs[:2]) - 1 - d_i))
+                x_dev = x_dim - 0.90 - (2.55 * (len(devs[:2]) - 1 - d_i))
                 msp.add_text(
                     dev,
                     dxfattribs={"height": h_tol_tight, "style": "GB_NUM", "layer": "6_TEXT", "rotation": 90.0},
-                ).set_placement((x_dev, y_hi + 1.8), align=TextEntityAlignment.BOTTOM_LEFT)
+                ).set_placement((x_dev, y_hi + 1.8), align=TextEntityAlignment.LEFT)
     else:
         msp.add_text(
             od_main,
@@ -3639,9 +3675,21 @@ def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
     cache = ezdxf_bbox.Cache()
 
     texts: List[Tuple[str, str, Tuple[float, float, float, float], float]] = []
+    cad_text_records: List[Tuple[str, str, Tuple[float, float, float, float], float, float]] = []
     segs_by_layer: Dict[str, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
     diag_leader_stems: List[Tuple[Tuple[float, float], Tuple[float, float], str]] = []
     horiz_cands: List[Tuple[Tuple[float, float], Tuple[float, float], str]] = []
+    issues: List[Dict[str, Any]] = []
+
+    # 0. AutoCAD font compatibility gate: forbid .ttc TrueType Collection styles (AutoCAD drops .ttc to wide txt.shx)
+    for st in doc.styles:
+        st_font = str(getattr(st.dxf, "font", "") or "").strip()
+        if st_font.lower().endswith(".ttc"):
+            issues.append({
+                "type": "autocad_ttc_font",
+                "text": str(st.dxf.name),
+                "detail": f"DXF style {st.dxf.name!r} uses .ttc collection font {st_font!r}, unsupported in AutoCAD (falls back to wide txt.shx); use a single-file .ttf font",
+            })
 
     def _add_seg(lay: str, p1: Tuple[float, float], p2: Tuple[float, float]) -> None:
         segs_by_layer.setdefault(lay, []).append((p1, p2))
@@ -3666,7 +3714,23 @@ def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
             eb = ezdxf_bbox.extents([e], fast=False, cache=cache)
             if eb.has_data:
                 rot = float(getattr(e.dxf, "rotation", 0.0)) if tp == "TEXT" else 0.0
-                texts.append((raw, lay, (eb.extmin.x, eb.extmin.y, eb.extmax.x, eb.extmax.y), rot))
+                box = (eb.extmin.x, eb.extmin.y, eb.extmax.x, eb.extmax.y)
+                texts.append((raw, lay, box, rot))
+                h_ent = float(getattr(e.dxf, "height", 2.0)) if tp == "TEXT" else float(getattr(e.dxf, "char_height", 2.0))
+                w_fac = float(getattr(e.dxf, "width", 1.0)) if tp == "TEXT" else 1.0
+                safe_w = _autocad_safe_text_width(raw, h_ent, w_fac)
+                cx_e, cy_e = 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3])
+                if abs(rot % 180.0) <= 2.0:
+                    hw = max(0.5 * (box[2] - box[0]), 0.5 * safe_w)
+                    hh = max(0.5 * (box[3] - box[1]), 0.52 * h_ent)
+                    cad_box = (cx_e - hw, cy_e - hh, cx_e + hw, cy_e + hh)
+                elif abs((rot % 180.0) - 90.0) <= 2.0:
+                    hh = max(0.5 * (box[3] - box[1]), 0.5 * safe_w)
+                    hw = max(0.5 * (box[2] - box[0]), 0.58 * h_ent)
+                    cad_box = (cx_e - hw, cy_e - hh, cx_e + hw, cy_e + hh)
+                else:
+                    cad_box = box
+                cad_text_records.append((raw, lay, cad_box, rot, h_ent))
         elif tp == "LINE":
             _add_seg(lay, (float(e.dxf.start.x), float(e.dxf.start.y)), (float(e.dxf.end.x), float(e.dxf.end.y)))
         elif tp == "LWPOLYLINE":
@@ -3695,8 +3759,8 @@ def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
         if connected:
             shoulders.append((sx1, sx2, sy))
 
-    issues: List[Dict[str, Any]] = []
-    for raw, lay, (x1, y1, x2, y2), rot in texts:
+    for idx_t, (raw, lay, (x1, y1, x2, y2), rot) in enumerate(texts):
+        cx1, cy1, cx2, cy2 = cad_text_records[idx_t][2]
         # 1. Leader shoulder overhang
         if abs(rot) <= 1.0 and not (y1 > 190.0 and x1 > 270.0):
             for sx1, sx2, sy in shoulders:
@@ -3720,14 +3784,14 @@ def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
                     })
                     break
 
-        # 3. Table line crossing interior of 6_TEXT bbox (1_TABLE)
-        if x2 - x1 > 0.5 and y2 - y1 > 0.5:
+        # 3. Table line crossing interior of 6_TEXT bbox (1_TABLE), checked under AutoCAD-safe text width
+        if cx2 - cx1 > 0.5 and cy2 - cy1 > 0.5:
             for p1, p2 in segs_by_layer.get("1_TABLE", ()):
-                if _dxf_seg_intersects_box(p1, p2, x1 + 0.25, y1 + 0.25, x2 - 0.25, y2 - 0.25):
+                if _dxf_seg_intersects_box(p1, p2, cx1 + 0.25, cy1 + 0.25, cx2 - 0.25, cy2 - 0.25):
                     issues.append({
                         "type": "table_collision",
                         "text": raw,
-                        "detail": f"crosses 1_TABLE line {p1}->{p2}",
+                        "detail": f"crosses 1_TABLE line {p1}->{p2} (AutoCAD-safe box [{cx1:.2f},{cx2:.2f}])",
                     })
                     break
 
@@ -3750,6 +3814,46 @@ def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
                 "text": raw,
                 "detail": f"touches left centering tick x=[{x1:.2f},{x2:.2f}] y=[{y1:.2f},{y2:.2f}]",
             })
+
+    # 5b. AutoCAD-safe text-vs-text overlap check (catches stacked rotated tolerances & crowded callouts)
+    for i in range(len(cad_text_records)):
+        r_a, lay_a, (ax1, ay1, ax2, ay2), rot_a, _ = cad_text_records[i]
+        if lay_a != "6_TEXT":
+            continue
+        for j in range(i + 1, len(cad_text_records)):
+            r_b, lay_b, (bx1, by1, bx2, by2), rot_b, _ = cad_text_records[j]
+            if lay_b != "6_TEXT":
+                continue
+            ov_x = min(ax2, bx2) - max(ax1, bx1)
+            ov_y = min(ay2, by2) - max(ay1, by1)
+            if ov_x > 0.15 and ov_y > 0.15:
+                issues.append({
+                    "type": "text_text_overlap",
+                    "text": f"{r_a} / {r_b}",
+                    "detail": f"AutoCAD-safe text boxes overlap by ({ov_x:.2f} x {ov_y:.2f} mm)",
+                })
+
+    # 5c. Vertical 5_DIMENSION extension line crossing interior of horizontal dimension text
+    vert_dim_exts = [
+        (p1, p2)
+        for p1, p2 in segs_by_layer.get("5_DIMENSION", ())
+        if abs(p1[0] - p2[0]) < 0.05 and abs(p1[1] - p2[1]) >= 5.0
+    ]
+    for r_t, lay_t, (tx1, ty1, tx2, ty2), rot_t, _ in cad_text_records:
+        if lay_t != "6_TEXT" or abs(rot_t % 180.0) > 2.0:
+            continue
+        if tx1 < 98.0 or ty1 < 56.0 or ty2 > 186.0:
+            continue
+        if tx2 - tx1 < 3.5:
+            continue
+        for p1, p2 in vert_dim_exts:
+            if _dxf_seg_intersects_box(p1, p2, tx1 + 0.35, ty1 + 0.25, tx2 - 0.35, ty2 - 0.25):
+                issues.append({
+                    "type": "dim_extension_text_collision",
+                    "text": r_t,
+                    "detail": f"horizontal dim text [{tx1:.2f},{tx2:.2f}] crossed by vertical 5_DIMENSION line x={p1[0]:.2f}",
+                })
+                break
 
     # 6. Invalid ANSI31 hatch angle (passing raw 45/135 produces vertical 90° or horizontal 0° hatching)
     for e in msp:
@@ -5441,11 +5545,10 @@ def _export_gbt13323_assembly_dxf(drawing_data: Dict[str, Any], filepath: str):
     )
     h_notes = n_wrapped * 4.4 + len(notes_list) * 1.2
     y_notes_top = max(92.0, min(116.0, 61.0 + h_notes))
-    _draw_dxf_technical_notes(msp, notes_list, x=28.5, y_top=y_notes_top)
-
     # Place centered assembly layout inside X: 105..282, Y: 72..195
     center_x = 188.0
     x_origin = center_x - 0.5 * total_track * scale
+    _draw_dxf_technical_notes(msp, notes_list, x=28.5, y_top=y_notes_top, max_right_x=min(109.0, x_origin - 25.0))
     axis_x0 = max(100.0, x_origin - 15.0)
     axis_x1 = min(286.0, x_origin + total_track * scale + 20.0)
     msp.add_line((axis_x0, axis_y), (axis_x1, axis_y), dxfattribs={"layer": "3_AXIS", "color": 1})
@@ -5453,6 +5556,7 @@ def _export_gbt13323_assembly_dxf(drawing_data: Dict[str, Any], filepath: str):
     cur_z = x_origin
     comp_num = 1
     balloon_specs: List[Tuple[int, Any, float, float]] = []
+    gap_specs: List[Tuple[int, float, float, float, str]] = []
     for elem_idx, elem in enumerate(assembly_elements):
         comps = elem.get("components", [])
         elem_od = float(elem.get("od", max_od))
@@ -5540,17 +5644,51 @@ def _export_gbt13323_assembly_dxf(drawing_data: Dict[str, Any], filepath: str):
             gap_y = axis_y - max_od * scale * 0.5 - (8.0 + (elem_idx % 2) * 6.5)
             gap_tol = str(drawing_data.get("air_gap_tol", "\u00b10.02") or "")
             gap_txt = f"{air_after:.2f}{gap_tol}"
-            txt_need_w = _measure_dxf_text_width(gap_txt, 2.55, "GB_NUM") + 5.5
-            _draw_dxf_linear_dim_gbt(
-                msp,
-                (elem_end_z, axis_y),
-                (next_z, axis_y),
-                y_dim=gap_y,
-                text=gap_txt,
-                shoulder_side="right" if air_after * scale < txt_need_w else None,
-            )
+            gap_specs.append((elem_idx, elem_end_z, next_z, gap_y, gap_txt))
 
         cur_z = elem_end_z + air_after * scale
+
+    tot_z0 = x_origin
+    tot_z1 = cur_z
+
+    # Place air-gap linear dimensions choosing non-crossing left/right shoulders against neighbor extension lines
+    if gap_specs:
+        ext_xs = sorted({tot_z0, tot_z1} | {gx for _, xa, xb, _, _ in gap_specs for gx in (xa, xb)})
+        n_gaps = len(gap_specs)
+        gap_txt_h = 2.35
+        for g_pos, (elem_idx, xa, xb, gap_y, gap_txt) in enumerate(gap_specs):
+            cad_w = max(_measure_dxf_text_width(gap_txt, gap_txt_h, "GB_NUM"), _autocad_safe_text_width(gap_txt, gap_txt_h, 1.0))
+            if xb - xa >= cad_w + 4.5:
+                sh_side: Optional[str] = None
+                sh_anchor: Optional[float] = None
+            else:
+                right_next = [x for x in ext_xs if x > xb + 0.15]
+                left_prev = [x for x in ext_xs if x < xa - 0.15]
+                right_clr = (right_next[0] - xb) if right_next else 999.0
+                left_clr = (xa - left_prev[-1]) if left_prev else 999.0
+                need_clr = cad_w + 5.8
+                if right_clr >= need_clr:
+                    sh_side, sh_anchor = "right", None
+                elif left_clr >= need_clr:
+                    sh_side, sh_anchor = "left", None
+                elif g_pos == 0:
+                    sh_side, sh_anchor = "left", tot_z0
+                elif g_pos == n_gaps - 1:
+                    sh_side, sh_anchor = "right", tot_z1
+                elif right_clr >= left_clr:
+                    sh_side, sh_anchor = "right", (right_next[0] if right_next else None)
+                else:
+                    sh_side, sh_anchor = "left", (left_prev[-1] if left_prev else None)
+            _draw_dxf_linear_dim_gbt(
+                msp,
+                (xa, axis_y),
+                (xb, axis_y),
+                y_dim=gap_y,
+                text=gap_txt,
+                shoulder_side=sh_side,
+                shoulder_anchor_x=sh_anchor,
+                text_height=gap_txt_h,
+            )
 
     # Draw horizontally aligned component balloons (stagger only when adjacent centers < 8.5 mm)
     if balloon_specs:
@@ -5568,8 +5706,6 @@ def _export_gbt13323_assembly_dxf(drawing_data: Dict[str, Any], filepath: str):
                 (x_anchor, y_anchor),
             )
 
-    tot_z0 = x_origin
-    tot_z1 = cur_z
     tot_y = axis_y - max_od * scale * 0.5 - 22.0
     _draw_dxf_linear_dim_gbt(
         msp,

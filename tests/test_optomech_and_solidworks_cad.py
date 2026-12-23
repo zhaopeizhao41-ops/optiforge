@@ -2044,6 +2044,75 @@ class TestMeniscusAndSteppedSpacerRegressions(unittest.TestCase):
             md_text = Path(md_path).read_text(encoding="utf-8")
             self.assertIn("自定义测试技术要求一", md_text)
 
+    def test_autocad_fidelity_dxf_gates_and_five_group_assembly(self):
+        import ezdxf
+        from ezdxf.enums import TextEntityAlignment
+        from tools.cad_export_tools import (
+            _export_gbt13323_assembly_dxf,
+            audit_dxf_drawing_collisions,
+        )
+
+        # 1. Clean 5-group multi-doublet assembly with long table strings, stacked OD deviations, and 4 narrow air gaps
+        asm_data = {
+            "drawing_standard": "GB/T 13323",
+            "language": "zh",
+            "drawing_name": "五组复合球面物镜\n光学总装配图",
+            "drawing_code": "ASM-SYNC-00",
+            "efl_str": "32.00",
+            "totr_str": "70.50",
+            "bfl_str": "20.00",
+            "f_num_str": "F/2.9(20x)~F/14.5(1x)",
+            "spectral_range": "435.834 ~ 656.273 nm",
+            "od_prefix": "Φ",
+            "od_tolerance": "-0.009/-0.025",
+            "first_od_tolerance": "-0.007/-0.020",
+            "air_gap_tol": "±0.03",
+            "barrel_material": "416SS",
+            "bom_labels": ["单透镜 L1", "单透镜 L2", "双胶合 L3+L4", "双胶合 L5+L6", "单透镜 L7"],
+            "custom_notes": [
+                "1、工作波段：435.8~656.3nm，焦距 f'=32.00mm；",
+                "2、面形精度：N=3，ΔN=0.5，中心厚与气隙±0.03mm；",
+                "3、外径 Φ22/30/36/40/40 后装直通；",
+            ],
+            "assembly_elements": [
+                {"elem_index": 1, "od": 22.0, "ct": 3.20, "air_after": 0.60, "components": [{"r1": -13.0, "r2": -18.0, "ct": 3.20, "material": "H-K9L", "polish_dia_front": 16.0}]},
+                {"elem_index": 2, "od": 30.0, "ct": 5.00, "air_after": 0.60, "components": [{"r1": -140.0, "r2": -31.0, "ct": 5.00, "material": "H-LAF50B"}]},
+                {"elem_index": 3, "od": 36.0, "ct": 12.00, "air_after": 0.60, "components": [{"r1": 320.0, "r2": 60.0, "ct": 3.50, "material": "H-ZF4A"}, {"r1": 60.0, "r2": -44.0, "ct": 8.50, "material": "H-FK61"}]},
+                {"elem_index": 4, "od": 40.0, "ct": 13.30, "air_after": 0.80, "components": [{"r1": 62.0, "r2": -49.0, "ct": 9.40, "material": "H-LAF50B"}, {"r1": -49.0, "r2": 61.0, "ct": 3.90, "material": "H-ZF4A"}]},
+                {"elem_index": 5, "od": 40.0, "ct": 4.50, "air_after": 0.0, "components": [{"r1": 45.0, "r2": 73.0, "ct": 4.50, "material": "H-K9L"}]},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            dxf_ok = os.path.join(tmp, "asm_5grp_clean.dxf")
+            _export_gbt13323_assembly_dxf(asm_data, dxf_ok)
+            doc_ok = ezdxf.readfile(dxf_ok)
+            for st in doc_ok.styles:
+                self.assertFalse(str(st.dxf.font).lower().endswith(".ttc"), msg=f"TTC style found: {st.dxf.name}={st.dxf.font}")
+            audit_ok = audit_dxf_drawing_collisions(dxf_ok)
+            self.assertEqual(audit_ok["status"], "pass", msg=f"AutoCAD-fidelity audit failed: {audit_ok['issues']}")
+            self.assertEqual(audit_ok["issue_count"], 0)
+
+            # 2. Verify new AutoCAD-fidelity gates catch .ttc fonts, stacked text overlap, and ext-line crossings
+            dxf_bad = os.path.join(tmp, "asm_bad_autocad.dxf")
+            doc_b = ezdxf.new("R2010")
+            doc_b.styles.add("BAD_TTC", font="msyhl.ttc")
+            msp_b = doc_b.modelspace()
+            msp_b.add_text("-0.007", dxfattribs={"height": 1.85, "rotation": 90.0, "layer": "6_TEXT"}).set_placement(
+                (120.0, 133.0), align=TextEntityAlignment.LEFT
+            )
+            msp_b.add_text("-0.020", dxfattribs={"height": 1.85, "rotation": 90.0, "layer": "6_TEXT"}).set_placement(
+                (121.6, 133.0), align=TextEntityAlignment.LEFT
+            )
+            msp_b.add_text("0.60±0.03", dxfattribs={"height": 2.6, "layer": "6_TEXT"}).set_placement(
+                (160.0, 84.0), align=TextEntityAlignment.BOTTOM_CENTER
+            )
+            msp_b.add_line((160.0, 120.0), (160.0, 75.0), dxfattribs={"layer": "5_DIMENSION"})
+            doc_b.saveas(dxf_bad)
+            bad_types = {it["type"] for it in audit_dxf_drawing_collisions(dxf_bad)["issues"]}
+            self.assertIn("autocad_ttc_font", bad_types)
+            self.assertIn("text_text_overlap", bad_types)
+            self.assertIn("dim_extension_text_collision", bad_types)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

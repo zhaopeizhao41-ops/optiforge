@@ -345,9 +345,9 @@ def extract_drawing_overrides_from_tolerancing(
 ) -> Dict[str, Any]:
     """Extract pure single-standard drawing overrides from Optiland ``Tolerancing`` or inverse results."""
     std = normalize_standard(drawing_standard)
-    from optiland.tolerancing.types.irregularity import IrregularityTolerance
-    from optiland.tolerancing.types.material import IndexTolerance
-    from optiland.tolerancing.types.surface import (
+    from core.optics_kernel.tolerancing.types.irregularity import IrregularityTolerance
+    from core.optics_kernel.tolerancing.types.material import IndexTolerance
+    from core.optics_kernel.tolerancing.types.surface import (
         FringesTolerance,
         SurfaceTiltTolerance,
         ThicknessTolerance,

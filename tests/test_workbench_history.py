@@ -11,10 +11,12 @@ from urllib.parse import urlencode
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from starlette.testclient import TestClient
+
 from core.workbench_history import HistoryError, WorkbenchHistory
 from core.workbench_state import WorkbenchState
 from core.workbench_engine import EngineWorker
-from core.workbench_service import WorkbenchHandler
+from workbench_v2.app import create_app
 
 
 def snapshot(value=1, project="a", configuration=1):
@@ -235,22 +237,32 @@ class EngineHistoryTests(unittest.TestCase):
 
 
 class HandlerTests(unittest.TestCase):
-    """Execute real handler routes in memory; no listening socket is created."""
+    """Execute real v2 ASGI routes in memory via Starlette TestClient; no listening socket."""
     def setUp(self):
         self.state = WorkbenchState()
         publish(self.state, replace=True)
         self.state.record_history("fixture", "zemax_apply_prescription")
         self.instance = self.state.context()["service_instance_id"]
+        engine = SimpleNamespace(
+            state=self.state,
+            registry=None,
+            native_enabled=False,
+            analysis_enabled=False,
+            navigator=None,
+        )
+        self.token = "local-history-token"
+        app = create_app(engine, token=self.token, bound_port=34567)
+        self.client = TestClient(app)
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+        self.addCleanup(self.state.close)
 
-    def request(self, path):
-        response = []
-        handler = object.__new__(WorkbenchHandler)
-        handler.path = path
-        handler.server = SimpleNamespace(engine=SimpleNamespace(state=self.state))
-        handler._allowed = lambda authenticate=True: True
-        handler._json = lambda value, status=200: response.append((status, value))
-        handler.do_GET()
-        return response[0]
+    def request(self, path, *, token=None):
+        headers = {"Host": "127.0.0.1:34567"}
+        if token is not False:
+            headers["X-OptiForge-Token"] = self.token if token is None else token
+        response = self.client.get(path, headers=headers)
+        return response.status_code, response.json()
 
     def url(self, entry="", **query):
         return "/api/history" + ("/" + entry if entry else "") + "?" + urlencode({
@@ -259,6 +271,7 @@ class HandlerTests(unittest.TestCase):
     def test_list_and_detail_only_read_history_and_preserve_state(self):
         before = self.state.read()
         with patch("core.zos_session.ZOSSession.get_instance", side_effect=AssertionError("native opened")):
+            self.assertEqual(self.request(self.url(), token=False)[0], 403)
             code, listing = self.request(self.url())
             self.assertEqual(code, 200)
             code, detail = self.request(self.url(listing["entries"][0]["id"]))

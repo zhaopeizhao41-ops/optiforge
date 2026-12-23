@@ -253,3 +253,72 @@ test('WorkbenchSync increments workflowEventSeq only on workflow/task/state even
   await flush();
   assert.equal(sync.view.workflowEventSeq, 2);
 });
+
+test('handshake uses desktop IPC session token via X-OptiForge-Token when available', async () => {
+  const prevWin = globalThis.window;
+  const seen = [];
+  try {
+    globalThis.window = {
+      optiforgeDesktop: { isDesktop: true, getSessionToken: async () => 'desktop-ipc-tok' },
+      location: { hash: '#bootstrap=ignored-when-desktop', pathname: '/', search: '' },
+    };
+    const api = createWorkbenchApi(async (path, options) => {
+      seen.push({ path, headers: options.headers });
+      return response({ protocol_version: 2, token: 'desktop-ipc-tok', service_instance_id: 'inst-desk' });
+    });
+    const session = await api.handshake();
+    assert.equal(session.token, 'desktop-ipc-tok');
+    assert.equal(seen[0].path, '/api/session');
+    assert.equal(seen[0].headers['X-OptiForge-Token'], 'desktop-ipc-tok');
+    assert.equal(seen[0].headers['X-OptiForge-Bootstrap'], undefined);
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
+test('handshake consumes #bootstrap hash, strips it via replaceState, sends X-OptiForge-Bootstrap, and caches in memory', async () => {
+  const prevWin = globalThis.window;
+  const seen = [];
+  const replaced = [];
+  try {
+    const loc = { hash: '#bootstrap=boot-xyz&tab=layout', pathname: '/studio', search: '?v=1' };
+    globalThis.window = {
+      location: loc,
+      history: {
+        replaceState: (_s, _t, url) => {
+          replaced.push(url);
+          const hashIdx = url.indexOf('#');
+          loc.hash = hashIdx >= 0 ? url.slice(hashIdx) : '';
+        },
+      },
+    };
+    const api = createWorkbenchApi(async (path, options) => {
+      seen.push({ path, headers: options.headers });
+      return response({ protocol_version: 2, token: 'sess-tok', service_instance_id: 'inst-web' });
+    });
+    await api.handshake();
+    assert.equal(seen[0].headers['X-OptiForge-Bootstrap'], 'boot-xyz');
+    assert.deepEqual(replaced, ['/studio?v=1#tab=layout']);
+    assert.equal(loc.hash, '#tab=layout');
+
+    // Second handshake in same window still remembers cached bootstrap token
+    await api.handshake();
+    assert.equal(seen[1].headers['X-OptiForge-Bootstrap'], 'boot-xyz');
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
+test('403 on /api/session surfaces authRequired cleanly without crashing', async (t) => {
+  const retry = deferred();
+  const api = createWorkbenchApi(async () => response({ status: 'error', message: '' }, 403));
+  const sync = new WorkbenchSync(api, { delay: () => retry.promise });
+  t.after(() => sync.stop());
+  sync.start();
+  await flush();
+  await flush();
+  assert.equal(sync.view.transportConnected, false);
+  assert.equal(sync.view.authRequired, true);
+  assert.equal(sync.view.phase, 'unavailable');
+  assert.match(sync.view.error, /授权令牌/);
+});

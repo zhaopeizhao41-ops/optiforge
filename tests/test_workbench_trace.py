@@ -14,7 +14,7 @@ from core.workbench_trace import (TraceError, assemble, display_point, eligibili
                                   normalize_fields, records, settings_for, trace_session)
 from core.workbench_engine import EngineWorker
 from core.workbench_effects import ToolEffect
-from core.workbench_service import WorkbenchHTTPServer
+from tests._v2_test_server import TestWorkbenchV2Server
 from core.workbench_snapshot import build_layout
 
 I = ([1.,0.,0.,0.,1.,0.,0.,0.,1.], [0.,0.,0.])
@@ -376,8 +376,7 @@ class LifecycleTests(unittest.TestCase):
 
 class HTTPTests(EngineTests):
     def test_post_trace_and_get_result_token_and_no_recompute(self):
-        server=WorkbenchHTTPServer(('127.0.0.1',0),self.engine)
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        server=TestWorkbenchV2Server(self.engine).start()
         self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
         url=f'http://127.0.0.1:{server.server_port}'
         def request(path,payload=None,token=True):

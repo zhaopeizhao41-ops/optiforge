@@ -24,7 +24,6 @@ import {
 } from '../src/studio/optical-metrics.js';
 import {
   computeAnalysisComparison,
-  computeMetricDelta,
   formatComparisonAgentPrompt,
   localizeComparisonReason,
   localizeCoverageWarning,
@@ -571,7 +570,7 @@ test('quantitative A/B analysis comparison, localization, slash commands, markdo
   assert.equal(comp.fields.length, 2);
   assert.equal(comp.fields[1].mtf30.direction, 'improved');
 
-  assert.equal(computeMetricDelta(0.5, 0.3, { lowerIsBetter: false }).direction, 'regressed');
+  assert.equal(computeAnalysisComparison(resB, resA).summary.mtf30.direction, 'regressed');
   assert.equal(localizeComparisonReason('分析引擎不同或未知', 'en'), 'Analysis engine differs or is unknown.');
   assert.match(formatComparisonAgentPrompt(resA, resB, comp, 'en'), /r2 to r4/);
   assert.match(formatComparisonAgentPrompt(resA, resB, comp, 'zh'), /r2 到 r4/);
@@ -644,6 +643,13 @@ test('quantitative A/B analysis comparison, localization, slash commands, markdo
   );
   assert.ok(!/[\u4e00-\u9fff]/.test(localizeVerdictCriteria({ analysis: 'mtf', criteria: '30 lp/mm 切向/弧矢' }, true, false)));
   assert.ok(!/[\u4e00-\u9fff]/.test(localizeVerdictCriteria({ analysis: 'wavefront', criteria: 'RMS ≤ 1/14 λ' }, true, false)));
+  // Optiland English criteria localize cleanly into Chinese in ZH mode
+  const zhWf = localizeVerdictCriteria({ analysis: 'wavefront', criteria: 'RMS <= 1/14 waves and Marechal Strehl >= 0.8' }, false, false);
+  const zhSpot = localizeVerdictCriteria({ analysis: 'spot', criteria: 'Diagnostic spot vs Airy reference (not an acceptance gate)' }, false, false);
+  const zhMtf = localizeVerdictCriteria({ analysis: 'mtf', criteria: '30 lp/mm T/S' }, false, false);
+  assert.ok(/[\u4e00-\u9fff]/.test(zhWf) && !/Marechal/i.test(zhWf));
+  assert.ok(/[\u4e00-\u9fff]/.test(zhSpot) && !/Diagnostic/i.test(zhSpot));
+  assert.ok(/[\u4e00-\u9fff]/.test(zhMtf));
   assert.ok(!/[\u4e00-\u9fff]/.test(localizeCoverageWarning('仅覆盖所选视场', true)));
 });
 

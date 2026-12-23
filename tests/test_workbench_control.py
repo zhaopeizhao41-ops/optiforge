@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.workbench_control import WorkbenchControlClient, WorkbenchControlError
 from core.workbench_engine import EngineWorker
-from core.workbench_service import WorkbenchHTTPServer, write_service_file
+from tests._v2_test_server import TestWorkbenchV2Server, write_test_service_file
 from core.workbench_ui import (COMMAND_TTL_MS, MAX_SESSIONS, SESSION_LEASE_MS,
                                WorkbenchUIController, WorkbenchUIError)
 
@@ -210,12 +210,10 @@ class HTTPControlTests(unittest.TestCase):
             "status": "success", "schema_version": 1, "revision": "r1",
             "model": {"surfaces": []}, "layout": {}}}, metadata=lambda: {
             "active_project": "control_test", "model_project": "control_test", "proposal_confirmed": False})
-        self.server = WorkbenchHTTPServer(("127.0.0.1", 0), self.engine, dist=self.root)
-        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
-        self.thread.start()
+        self.server = TestWorkbenchV2Server(self.engine, dist=self.root, output_root=self.root).start()
         self.addCleanup(self.stop)
-        write_service_file(self.server, self.credentials)
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        write_test_service_file(self.server, self.credentials)
+        self.url = self.server.url
         self.env = {"OPTIFORGE_SERVICE_URL": self.url, "OPTIFORGE_SERVICE_FILE": str(self.credentials)}
         self.instance = self.engine.state.context()["service_instance_id"]
         self.session = "ui_session_http"

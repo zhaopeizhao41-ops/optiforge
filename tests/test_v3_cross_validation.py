@@ -1,4 +1,4 @@
-"""M2 7-Benchmark cross-validation & M1 full parity tests (runs in D:\\optiland\\.venv)."""
+"""M2 7-Benchmark cross-validation & M1 full parity tests (embedded core.optics_kernel)."""
 
 import os
 from pathlib import Path
@@ -28,9 +28,9 @@ class CrossValidationTests(unittest.TestCase):
         self.assertEqual(scorecard["zemax_live_comparison"], "not_requested")
 
     def test_extended_agf_thermal_material_in_optic_at_temperature_and_json(self):
-        from optiland.environment import optic_at_temperature
-        from optiland.fileio import load_optiland_file, save_optiland_file
-        from optiland.materials import MaterialAtConditions
+        from core.optics_kernel.environment import optic_at_temperature
+        from core.optics_kernel.fileio import load_optiland_file, save_optiland_file
+        from core.optics_kernel.materials import MaterialAtConditions
 
         eng = OptilandEngine()
         try:

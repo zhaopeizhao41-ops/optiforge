@@ -1,4 +1,4 @@
-"""Optiland-backed M3 tests in D:\\optiland\\.venv (ZERO Zemax, 0 skips)."""
+"""Optiland-backed M3 tests on embedded core.optics_kernel (ZERO Zemax, 0 skips)."""
 
 import os
 from pathlib import Path

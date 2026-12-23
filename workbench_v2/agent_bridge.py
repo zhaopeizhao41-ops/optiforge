@@ -28,7 +28,12 @@ from workbench_v2.agent_doctor import (
     merge_acp_models,
     parse_antigravity_models,
 )
-from workbench_v2.agent_registry import AgentRegistry, resolve_api_key
+from workbench_v2.agent_registry import (
+    AgentRegistry,
+    resolve_api_key,
+    restrict_file_permissions,
+    validate_openai_base_url,
+)
 from workbench_v2.dfm_audit import audit_snapshot_dfm
 from workbench_v2.harness_discovery import build_child_env, wrap_windows_command
 
@@ -366,6 +371,7 @@ async def probe_acp_command(
     env: dict[str, str],
     *,
     timeout: float = 15.0,
+    allow_acp_terminal: bool = False,
 ) -> dict[str, Any]:
     """Non-destructive ACP handshake probe (`initialize` -> agentInfo & capabilities)."""
     proc: asyncio.subprocess.Process | None = None
@@ -405,7 +411,7 @@ async def probe_acp_command(
                 "protocolVersion": 1,
                 "clientCapabilities": {
                     "fs": {"readTextFile": True, "writeTextFile": False},
-                    "terminal": True,
+                    "terminal": bool(allow_acp_terminal),
                     "elicitation": {"form": {}},
                 },
                 "clientInfo": {"name": "OptiForge Studio", "version": "3.2"},
@@ -503,13 +509,15 @@ class _PersistentAcpSession:
         output_root: Path | None = None,
         model_cache_path: Path | None = None,
         desktop_permissions: dict[str, Any] | None = None,
+        allow_acp_terminal: bool = False,
     ) -> None:
         self.agent_id = agent_id
         self.cmd = cmd
         self.workspace_root = workspace_root
         self.output_root = output_root
         self.model_cache_path = model_cache_path
-        self.desktop_permissions = deepcopy(desktop_permissions) if isinstance(desktop_permissions, dict) else None
+        self.desktop_permissions = None
+        self.allow_acp_terminal = bool(allow_acp_terminal)
         self.mcp_servers = mcp_servers
         self.child_env = dict(child_env if child_env is not None else os.environ)
         self._emit = emit_cb
@@ -522,8 +530,6 @@ class _PersistentAcpSession:
         self.proc: asyncio.subprocess.Process | None = None
         self.session_id: str | None = None
         self.agent_info: dict[str, Any] = {}
-        if self.desktop_permissions:
-            self.agent_info["desktop_permissions"] = deepcopy(self.desktop_permissions)
         self.agent_capabilities: dict[str, Any] = {}
         self.auth_methods: list[dict[str, str]] = []
         self.auth_required: bool = False
@@ -868,6 +874,13 @@ class _PersistentAcpSession:
             return
 
         if method.startswith("terminal/"):
+            if not self.allow_acp_terminal:
+                await self._send_json({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {"code": -32601, "message": "ACP terminal capability is disabled (permission denied)"},
+                })
+                return
             try:
                 tid = str(params.get("terminalId") or "")
                 if method == "terminal/create":
@@ -1074,7 +1087,7 @@ class _PersistentAcpSession:
                 "protocolVersion": 1,
                 "clientCapabilities": {
                     "fs": {"readTextFile": True, "writeTextFile": False},
-                    "terminal": True,
+                    "terminal": bool(self.allow_acp_terminal),
                     "elicitation": {"form": {}},
                 },
                 "clientInfo": {"name": "OptiForge Studio", "version": "3.2"},
@@ -1136,22 +1149,6 @@ class _PersistentAcpSession:
                 if self._model_refresh_task and not self._model_refresh_task.done():
                     self._model_refresh_task.cancel()
                 self._model_refresh_task = asyncio.create_task(self._refresh_antigravity_cli_models())
-            if (
-                self.desktop_permissions
-                and not self.desktop_permissions.get("skip_permissions")
-                and self.desktop_permissions.get("target_mode")
-            ):
-                target_mode = str(self.desktop_permissions["target_mode"])
-                mode_opt = next(
-                    (o for o in self.config_options if o["category"].lower() == "mode" or o["id"].lower() == "mode"),
-                    None,
-                )
-                if mode_opt and any(str(opt.get("value")) == target_mode for opt in mode_opt.get("options") or []):
-                    if str(mode_opt.get("currentValue") or "") != target_mode:
-                        try:
-                            await self.set_config_option(mode_opt["id"], target_mode)
-                        except Exception:
-                            pass
 
         if not os.environ.get("OPTIFORGE_ACP_TEST_CMD") and (self.available_models or self.current_model):
             try:
@@ -1429,6 +1426,19 @@ class _PersistentAcpSession:
         self._model_refresh_task = None
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler preventing SSRF and API key leakage via HTTP redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirects are disabled for OpenAI-compatible endpoints ({code})",
+            headers,
+            fp,
+        )
+
+
 class _OpenAiCompatSession:
     """Universal HTTP OpenAI-compatible session (Ollama, LM Studio, DeepSeek, OpenRouter, etc.)."""
 
@@ -1449,7 +1459,7 @@ class _OpenAiCompatSession:
     ) -> None:
         self.agent_id = agent_id
         self.name = name
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_openai_base_url(base_url, resolve_dns=False)
         self.api_key = api_key
         self.default_model = default_model
         self.proxy_url = proxy_url
@@ -1529,9 +1539,10 @@ class _OpenAiCompatSession:
         host = (urlparse(self.base_url).hostname or "").lower()
         if self.proxy_url and host not in {"127.0.0.1", "localhost", "::1"}:
             return urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url})
+                _NoRedirectHandler(),
+                urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url}),
             )
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return urllib.request.build_opener(_NoRedirectHandler(), urllib.request.ProxyHandler({}))
 
     def _headers(self) -> dict[str, str]:
         hdrs = {
@@ -1543,6 +1554,7 @@ class _OpenAiCompatSession:
         return hdrs
 
     def _fetch_models_sync(self, timeout: float = 12.0) -> list[dict[str, str]]:
+        validate_openai_base_url(self.base_url, resolve_dns=True)
         url = self._endpoint("/models")
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         opener = self._opener()
@@ -1656,6 +1668,7 @@ class _OpenAiCompatSession:
             queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
             def _stream_worker() -> None:
+                validate_openai_base_url(self.base_url, resolve_dns=True)
                 url = self._endpoint("/chat/completions")
                 headers = {**self._headers(), "Content-Type": "application/json", "Accept": "text/event-stream"}
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1844,10 +1857,12 @@ class AgentChatManager:
         model_cache_path: Path | None = None,
         chat_history_path: Path | str | None = None,
         engine_backend: str = "zemax",
+        allow_acp_terminal: bool = False,
     ) -> None:
         self.workspace_root = Path(workspace_root)
         self.engine = engine
         self._engine_backend = (engine_backend or "zemax").strip().lower()
+        self.allow_acp_terminal = bool(allow_acp_terminal)
         self.output_root = Path(output_root)
         self.service_url_provider = service_url_provider
         self.broadcast = broadcast
@@ -1871,6 +1886,9 @@ class AgentChatManager:
         self._preferred_config: dict[str, dict[str, Any]] = {}
         self._custom_commands: dict[str, str] = {}
         self._load_persisted_state()
+
+    def set_engine_backend(self, engine_backend: str) -> None:
+        self._engine_backend = (engine_backend or "optiland").strip().lower()
 
     def _load_persisted_state(self) -> None:
         with self._store_lock:
@@ -1978,7 +1996,9 @@ class AgentChatManager:
                     f"{self.chat_history_path.name}.tmp-{os.getpid()}-{threading.get_ident()}"
                 )
                 tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+                restrict_file_permissions(tmp)
                 os.replace(tmp, self.chat_history_path)
+                restrict_file_permissions(self.chat_history_path)
                 self._last_persist_mono = time.monotonic()
             except OSError:
                 pass
@@ -2373,7 +2393,7 @@ class AgentChatManager:
             child_env=spec["env"],
             output_root=self.output_root,
             model_cache_path=self.model_cache_path,
-            desktop_permissions=spec.get("desktop_permissions"),
+            allow_acp_terminal=self.allow_acp_terminal,
         )
         self._sessions[aid] = sess
         return sess
@@ -2396,7 +2416,12 @@ class AgentChatManager:
             )
             res = await temp_sess.probe()
         elif spec.get("cmd"):
-            res = await probe_acp_command(spec["cmd"], self.workspace_root, spec["env"])
+            res = await probe_acp_command(
+                spec["cmd"],
+                self.workspace_root,
+                spec["env"],
+                allow_acp_terminal=self.allow_acp_terminal,
+            )
         else:
             res = {
                 "ok": False,
@@ -2458,7 +2483,7 @@ class AgentChatManager:
         *,
         custom_command: str | None = None,
         model_id: str | None = None,
-        auto_install: bool = True,
+        auto_install: bool = False,
     ) -> dict[str, Any]:
         aid = self._normalize_id(agent_id)
         if self.ensure_credentials is not None:

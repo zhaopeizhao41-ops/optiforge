@@ -2,7 +2,7 @@
 
 This module stays pure-Python at import time so its AGF parser, Edlen air
 index, Schott dn/dT dispersion model, and internal-transmission helpers run in
-both ``d:\\optiforge\\.venv`` and ``D:\\optiland\\.venv``. When Optiland is
+any OptiForge environment. When the embedded optical kernel is
 available, ``get_optiforge_agf_material_class()`` lazily creates and caches an
 ``AGFMaterial`` subclass (auto-registered in ``BaseMaterial._registry``) that
 feeds ``optic_at_temperature()`` with authoritative AGF ``ED`` CTE and ``TD``
@@ -224,8 +224,8 @@ def get_optiforge_agf_material_class():
     if _OPTIFORGE_AGF_CLS is not None:
         return _OPTIFORGE_AGF_CLS
 
-    import optiland.backend as be
-    from optiland.materials.agf import AGFMaterial, evaluate_agf_formula
+    import core.optics_kernel.backend as be
+    from core.optics_kernel.materials.agf import AGFMaterial, evaluate_agf_formula
 
     class OptiForgeAGFMaterial(AGFMaterial):
         """AGFMaterial extended with OpticStudio ED (CTE), TD (Schott dn/dT), and IT (extinction)."""

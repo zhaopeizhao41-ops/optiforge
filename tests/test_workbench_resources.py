@@ -145,13 +145,15 @@ class ResourceReadTests(unittest.TestCase):
             self.assertEqual(json.loads(server.workbench_status_resource())["code"], "WORKBENCH_CONFIG_MISSING")
 
     def test_dropped_client_does_not_print_a_traceback(self):
+        import socket
+        import struct
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            try:
-                raise ConnectionResetError(10054, "reset")
-            except ConnectionResetError:
-                self.demo.server.handle_error(None, ("127.0.0.1", 1))
-        self.assertEqual(stderr.getvalue(), "")
+            sock = socket.create_connection(("127.0.0.1", self.demo.server.server_port), timeout=2)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            sock.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            sock.close()
+        self.assertNotIn("Traceback", stderr.getvalue())
 
 
 if __name__ == "__main__":

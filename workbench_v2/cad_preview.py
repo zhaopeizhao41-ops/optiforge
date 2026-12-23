@@ -565,11 +565,7 @@ def preview_stl_bytes(data: bytes, *, max_triangles: int = MAX_STL_TRIANGLES) ->
     signed_vol = 0.0
 
     def update_bounds(v: tuple[float, float, float]) -> None:
-        for i in range(3):
-            if v[i] < min_pt[i]:
-                min_pt[i] = v[i]
-            if v[i] > max_pt[i]:
-                max_pt[i] = v[i]
+        _expand_bounds3(v, min_pt, max_pt)
 
     def signed_tet_vol(a: tuple[float, float, float], b: tuple[float, float, float], c: tuple[float, float, float]) -> float:
         return (
@@ -577,6 +573,19 @@ def preview_stl_bytes(data: bytes, *, max_triangles: int = MAX_STL_TRIANGLES) ->
             - a[1] * (b[0] * c[2] - b[2] * c[0])
             + a[2] * (b[0] * c[1] - b[1] * c[0])
         ) / 6.0
+
+    def append_tri(
+        v0: tuple[float, float, float],
+        v1: tuple[float, float, float],
+        v2: tuple[float, float, float],
+        norm: list[float] | None = None,
+    ) -> None:
+        triangles.append([
+            round(v0[0], 4), round(v0[1], 4), round(v0[2], 4),
+            round(v1[0], 4), round(v1[1], 4), round(v1[2], 4),
+            round(v2[0], 4), round(v2[1], 4), round(v2[2], 4),
+        ])
+        normals.append(norm if norm is not None else _compute_tri_normal(v0, v1, v2))
 
     total_tris = 0
     if is_binary:
@@ -594,16 +603,8 @@ def preview_stl_bytes(data: bytes, *, max_triangles: int = MAX_STL_TRIANGLES) ->
             signed_vol += signed_tet_vol(v0, v1, v2)
             if i % stride == 0 and len(triangles) < max_triangles:
                 n = [vals[0], vals[1], vals[2]]
-                if math.hypot(*n) < 1e-6:
-                    n = _compute_tri_normal(v0, v1, v2)
-                else:
-                    n = [round(c, 4) for c in n]
-                triangles.append([
-                    round(v0[0], 4), round(v0[1], 4), round(v0[2], 4),
-                    round(v1[0], 4), round(v1[1], 4), round(v1[2], 4),
-                    round(v2[0], 4), round(v2[1], 4), round(v2[2], 4),
-                ])
-                normals.append(n)
+                norm = [round(c, 4) for c in n] if math.hypot(*n) >= 1e-6 else None
+                append_tri(v0, v1, v2, norm)
     else:
         try:
             text = data.decode("utf-8", errors="replace")
@@ -633,12 +634,7 @@ def preview_stl_bytes(data: bytes, *, max_triangles: int = MAX_STL_TRIANGLES) ->
             update_bounds(v2)
             signed_vol += signed_tet_vol(v0, v1, v2)
             if i % stride == 0 and len(triangles) < max_triangles:
-                triangles.append([
-                    round(v0[0], 4), round(v0[1], 4), round(v0[2], 4),
-                    round(v1[0], 4), round(v1[1], 4), round(v1[2], 4),
-                    round(v2[0], 4), round(v2[1], 4), round(v2[2], 4),
-                ])
-                normals.append(_compute_tri_normal(v0, v1, v2))
+                append_tri(v0, v1, v2)
 
     if not all(math.isfinite(v) for v in min_pt):
         min_pt = [0.0, 0.0, 0.0]
@@ -733,6 +729,18 @@ _STEP_SKIP_TRAVERSE_TYPES = frozenset({
 
 _IDENTITY_MAT3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
 _IDENTITY_XFORM = (_IDENTITY_MAT3, (0.0, 0.0, 0.0))
+
+
+def _expand_bounds3(pt: tuple[float, float, float], min_pt: list[float], max_pt: list[float]) -> None:
+    for i, v in enumerate(pt):
+        if v < min_pt[i]:
+            min_pt[i] = v
+        if v > max_pt[i]:
+            max_pt[i] = v
+
+
+def _dist3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
 
 
 def _norm3(v: tuple[float, float, float]) -> tuple[float, float, float] | None:
@@ -830,6 +838,24 @@ def _axis_frame(
         (x_dir[2], y_dir[2], z_dir[2]),
     )
     return (rot, origin)
+
+
+def _axis_basis_from_maps(
+    axis_id: int,
+    axis_map: dict[int, tuple[int, int | None, int | None]],
+    cp_map: dict[int, tuple[float, float, float]],
+    dir_map: dict[int, tuple[float, float, float]],
+) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]] | None:
+    fr = _axis_frame(axis_id, axis_map, cp_map, dir_map)
+    if fr is None:
+        return None
+    rot, org = fr
+    return (
+        org,
+        (rot[0][0], rot[1][0], rot[2][0]),
+        (rot[0][1], rot[1][1], rot[2][1]),
+        (rot[0][2], rot[1][2], rot[2][2]),
+    )
 
 
 def _dot3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
@@ -1409,16 +1435,10 @@ def preview_step_bytes(data: bytes, *, max_points: int = MAX_STEP_POINTS) -> dic
     max_pt = [-math.inf, -math.inf, -math.inf]
 
     def add_pt(x: float, y: float, z: float, local_bounds: tuple[list[float], list[float]] | None = None) -> None:
-        for i, v in enumerate((x, y, z)):
-            if v < min_pt[i]:
-                min_pt[i] = v
-            if v > max_pt[i]:
-                max_pt[i] = v
-            if local_bounds is not None:
-                if v < local_bounds[0][i]:
-                    local_bounds[0][i] = v
-                if v > local_bounds[1][i]:
-                    local_bounds[1][i] = v
+        pt = (x, y, z)
+        _expand_bounds3(pt, min_pt, max_pt)
+        if local_bounds is not None:
+            _expand_bounds3(pt, local_bounds[0], local_bounds[1])
         raw_pts.append([round(x, 4), round(y, 4), round(z, 4)])
 
     def emit_circle_ring(
@@ -1431,31 +1451,12 @@ def preview_step_bytes(data: bytes, *, max_points: int = MAX_STEP_POINTS) -> dic
         if geom_id not in circle_map:
             return
         axis_id, radius = circle_map[geom_id]
-        axis_def = axis_map.get(axis_id)
         v_cp = cp_map.get(vertex_map.get(vid, -1))
-        if not axis_def or v_cp is None:
+        basis = _axis_basis_from_maps(axis_id, axis_map, cp_map, dir_map)
+        if basis is None or v_cp is None:
             return
-        loc_id, z_id, x_id = axis_def
-        center = cp_map.get(loc_id)
-        if center is None:
-            return
-        dist = math.sqrt((v_cp[0] - center[0]) ** 2 + (v_cp[1] - center[1]) ** 2 + (v_cp[2] - center[2]) ** 2)
-        if abs(dist - radius) > max(0.05 * radius, 0.25):
-            return
-        z_dir = dir_map.get(z_id) if z_id is not None else (0.0, 0.0, 1.0)
-        x_dir = dir_map.get(x_id) if x_id is not None else None
-        if z_dir is None:
-            return
-        if x_dir is None:
-            ref = (1.0, 0.0, 0.0) if abs(z_dir[0]) < 0.9 else (0.0, 1.0, 0.0)
-            x_dir = _norm3(_cross3(z_dir, ref))
-        if x_dir is None:
-            return
-        y_dir = _norm3(_cross3(z_dir, x_dir))
-        if y_dir is None:
-            return
-        x_dir = _norm3(_cross3(y_dir, z_dir))
-        if x_dir is None:
+        center, x_dir, y_dir, _z_dir = basis
+        if abs(_dist3(v_cp, center) - radius) > max(0.05 * radius, 0.25):
             return
         w_center = _apply_xform_pt(xform, center)
         w_x = _mat3_vec(xform[0], x_dir)
@@ -1616,11 +1617,7 @@ def preview_step_bytes(data: bytes, *, max_points: int = MAX_STEP_POINTS) -> dic
         transformed: list[list[float]] = []
         for pt in pts_list:
             tx, ty, tz = _apply_xform_pt(wx, pt)
-            for i, v in enumerate((tx, ty, tz)):
-                if v < min_pt[i]:
-                    min_pt[i] = v
-                if v > max_pt[i]:
-                    max_pt[i] = v
+            _expand_bounds3((tx, ty, tz), min_pt, max_pt)
             transformed.append([round(tx, 3), round(ty, 3), round(tz, 3)])
         wireframe_polylines.append({
             "pts": transformed,
@@ -1641,34 +1638,17 @@ def preview_step_bytes(data: bytes, *, max_points: int = MAX_STEP_POINTS) -> dic
         if p1 is None or p2 is None:
             return None
         if geom_id in line_cp_map or geom_id not in circle_map:
-            if math.sqrt((p2[0] - p1[0]) ** 2 + (p2[1] - p1[1]) ** 2 + (p2[2] - p1[2]) ** 2) <= 1e-6:
+            if _dist3(p1, p2) <= 1e-6:
                 return None
             return ([p1, p2], False, "line")
 
         axis_id, radius = circle_map[geom_id]
-        axis_def = axis_map.get(axis_id)
-        if not axis_def:
+        basis = _axis_basis_from_maps(axis_id, axis_map, cp_map, dir_map)
+        if basis is None:
             return None
-        c = cp_map.get(axis_def[0])
-        if c is None:
-            return None
-        z_dir = dir_map.get(axis_def[1]) if axis_def[1] is not None else (0.0, 0.0, 1.0)
-        if z_dir is None:
-            return None
-        x_dir = dir_map.get(axis_def[2]) if axis_def[2] is not None else None
-        if x_dir is None:
-            ref = (1.0, 0.0, 0.0) if abs(z_dir[0]) < 0.9 else (0.0, 1.0, 0.0)
-            x_dir = _norm3(_cross3(z_dir, ref))
-        if x_dir is None:
-            return None
-        y_dir = _norm3(_cross3(z_dir, x_dir))
-        if y_dir is None:
-            return None
-        x_dir = _norm3(_cross3(y_dir, z_dir))
-        if x_dir is None:
-            return None
+        c, x_dir, y_dir, _z_dir = basis
 
-        if v1 == v2 or math.sqrt((p2[0] - p1[0]) ** 2 + (p2[1] - p1[1]) ** 2 + (p2[2] - p1[2]) ** 2) <= 1e-5:
+        if v1 == v2 or _dist3(p1, p2) <= 1e-5:
             steps = 28
             ring = [
                 (
@@ -1774,9 +1754,6 @@ def preview_step_bytes(data: bytes, *, max_points: int = MAX_STEP_POINTS) -> dic
             edge_cache_raw[ec_id] = _edge_pts(ec_id)
         return edge_cache_raw[ec_id]
 
-    def _dist3(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-        return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
-
     def _face_loops_and_edges(b_ids: list[int]) -> tuple[list[list[tuple[float, float, float]]], list[int]]:
         loops: list[list[tuple[float, float, float]]] = []
         f_ecs: list[int] = []
@@ -1812,14 +1789,7 @@ def preview_step_bytes(data: bytes, *, max_points: int = MAX_STEP_POINTS) -> dic
         return loops, f_ecs
 
     def _axis_basis(axis_id: int):
-        fr = _axis_frame(axis_id, axis_map, cp_map, dir_map)
-        if fr is None:
-            return None
-        rot, org = fr
-        u_ax = (rot[0][0], rot[1][0], rot[2][0])
-        v_ax = (rot[0][1], rot[1][1], rot[2][1])
-        z_ax = (rot[0][2], rot[1][2], rot[2][2])
-        return org, u_ax, v_ax, z_ax
+        return _axis_basis_from_maps(axis_id, axis_map, cp_map, dir_map)
 
     def _theta_span(angles: list[float]) -> tuple[float, float]:
         if len(angles) < 3:

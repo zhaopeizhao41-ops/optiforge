@@ -136,7 +136,7 @@ class WorkbenchClient:
                     "message": f"本地工程服务不可用，请核对服务状态：{error}"}
         except (OSError, ValueError, KeyError, urllib.error.URLError) as error:
             return {"status": "error", "code": "WORKBENCH_UNAVAILABLE",
-                    "message": f"本地工程服务不可用，请启动 OptiForge Studio（start-desktop.bat / workbench_v2.py）：{error}"}
+                    "message": f"本地工程服务不可用，请启动 OptiForge Studio（OptiForge Studio.exe 或 python optiforge.py）：{error}"}
 
     def wrap(self, function):
         signature = inspect.signature(function)
@@ -155,18 +155,20 @@ VISIBLE_TOOLS = frozenset({
 })
 STANDALONE_NOTE = ("未连接工作台：本次在独立的原生会话中执行，工作台不会显示这些结果。"
                    "启动工作台后需在 Agent 应用中重新连接本 MCP 服务才能接入；运行中不会自动切换引擎。")
-OPTILAND_STANDALONE_NOTE = ("未连接工作台：本次在独立的内置 Optiland 物理引擎会话中执行，工作台不会显示这些结果。"
-                            "如需实时画布联动，请先启动 start-desktop-optiland.bat 并重新连接 MCP。")
+OPTILAND_STANDALONE_NOTE = ("未连接工作台：本次在独立的内置光学物理引擎会话中执行，工作台不会显示这些结果。"
+                            "如需实时画布联动，请先启动 OptiForge Studio（OptiForge Studio.exe 或 python optiforge.py）并重新连接 MCP。")
 SUPPORTED_ENGINES = frozenset({"zemax", "optiland"})
 
 
 def resolve_selected_engine() -> str:
-    """Resolve the active standalone engine ('zemax' default or 'optiland')."""
-    raw = (os.environ.get("OPTIFORGE_ENGINE") or "zemax").strip().lower()
+    """Resolve the active standalone engine ('optiland' built-in default or 'zemax')."""
+    raw = (os.environ.get("OPTIFORGE_ENGINE") or "optiland").strip().lower()
     if not raw:
-        return "zemax"
+        return "optiland"
+    if raw == "builtin":
+        return "optiland"
     if raw not in SUPPORTED_ENGINES:
-        raise ValueError(f"Unsupported OPTIFORGE_ENGINE '{raw}'. Expected 'zemax' or 'optiland'.")
+        raise ValueError(f"Unsupported OPTIFORGE_ENGINE '{raw}'. Expected 'optiland' or 'zemax'.")
     return raw
 
 
@@ -216,8 +218,7 @@ class _OptilandStandaloneRouter:
                     "status": "error",
                     "code": "OPTILAND_UNAVAILABLE",
                     "message": (
-                        "内置 Optiland 引擎不可用，请使用已安装 optiland 的 Python 环境启动"
-                        f"（如 D:\\optiland\\.venv\\Scripts\\python.exe）：{exc}"
+                        f"内置光学内核加载失败，请检查当前 Python 环境的依赖（numpy/scipy/pandas/numba）：{exc}"
                     ),
                 }
             target = registry.get(tool_name, function)

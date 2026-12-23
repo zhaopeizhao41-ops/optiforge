@@ -4,13 +4,9 @@ import { ArrowUpDown, Check, Copy, FileText, MessageSquare, Search, X } from 'lu
 import { toast } from 'sonner';
 import { useLocale } from './i18n.js';
 import { lookupOpticalGlass } from './optical-metrics.js';
+import { fmtOpticalValue } from './format-num.js';
 
-const fmtNum = (value) => {
-  if (value === 'Infinity') return '∞';
-  if (value === '-Infinity') return '−∞';
-  if (typeof value === 'number') return value.toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 5 });
-  return value ?? '—';
-};
+const fmtNum = (value) => fmtOpticalValue(value, { passthrough: true });
 
 const dfmDotCls = (status) => (status === 'critical' ? 'dot-fail' : status === 'warn' ? 'dot-warn' : 'dot-pass');
 

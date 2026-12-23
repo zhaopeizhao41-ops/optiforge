@@ -2,13 +2,13 @@
 
 <img src="assets/banner.svg" alt="OptiForge — Dual-Engine Optical Engineering Studio &amp; MCP Platform" width="100%">
 
-**Dual-Engine AI-Native Optical Engineering Studio &amp; 70-Tool MCP Platform — run zero-dependency physics with Built-in Optiland or native Ansys Zemax OpticStudio ZOS-API, from a single prompt to diffraction-limited optics, tolerance verification, 3D STEP CAD, and engineering drawings.**
+**Dual-Engine AI-Native Optical Engineering Studio &amp; 69-Tool MCP Platform — built-in zero-dependency Optiland physics kernel (`core/optics_kernel`), optional native Ansys Zemax OpticStudio ZOS-API with one-click UI hot-switching, zero-SolidWorks Sculta 3D optomechanical CAD, and AutoCAD-fidelity GB/T 13323 / ISO 10110 drawings.**
 
-[![Version](https://img.shields.io/badge/Release-v3.0.0-0F172A.svg)](https://github.com/zhaopeizhao41-ops/optiforge/releases)
+[![Version](https://img.shields.io/badge/Release-v3.1.0-0F172A.svg)](https://github.com/zhaopeizhao41-ops/optiforge/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
-[![Built-in Engine](https://img.shields.io/badge/Engine-Optiland%20Zero--Dep-059669.svg)](#dual-engine-invocation--differentiation)
+[![Built-in Engine](https://img.shields.io/badge/Engine-Embedded%20Optiland-059669.svg)](#dual-engine-invocation--differentiation)
 [![OpticStudio](https://img.shields.io/badge/OpticStudio-ZOS--API%20(Optional)-1D4ED8.svg)](https://www.ansys.com/products/optics/ansys-zemax-opticstudio)
-[![MCP](https://img.shields.io/badge/MCP-70%20Tools-2F6396.svg)](https://modelcontextprotocol.io/)
+[![MCP](https://img.shields.io/badge/MCP-69%20Tools-2F6396.svg)](https://modelcontextprotocol.io/)
 [![Studio](https://img.shields.io/badge/Studio-Electron%20%2B%20React%2019-149ECA.svg?logo=react&logoColor=white)](frontend/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -32,32 +32,30 @@ https://github.com/user-attachments/assets/ae3adc7f-8f74-4c9c-b44b-4e0fc728e17e
 
 ## Dual-Engine Invocation &amp; Differentiation
 
-OptiForge v3.0 ships **two first-class optical engines** behind the exact same **70-tool MCP contract** and **OptiForge Studio Desktop UI**:
+OptiForge ships **OptiForge Studio** as its primary visual engineering application backed by **two first-class optical engines** behind the same **69-tool MCP contract** — with **one-click hot-switching** right from the top-left `OPTILAND ⌄ / ZEMAX ⌄` titlebar badge:
 
-- **Built-in Optiland Engine (`OPTILAND`)** — pure Python + PyTorch Adam / DLS optimization, thin-film TMM ghost analysis, Huygens/FFT MTF, tolerance Monte Carlo, GB/T 13323 / ISO 10110 DXF drawings, and OpenCASCADE STEP AP214 export with **zero Zemax OpticStudio installation required**.
-- **Native Zemax ZOS-API (`ZEMAX`)** — full integration with Ansys Zemax OpticStudio ZOS-API (`Standalone` / `Interactive`) for industry-authoritative sign-off, Hammer optimization, and native OpticStudio deliverables.
+- **Embedded Optiland Physics Kernel (`OPTILAND`, default)** — vendored directly inside `core/optics_kernel/` (MIT, 2,095 compressed glass catalogs, zero external `optiland` or Zemax installation required) with real ray tracing, DLS optimization, thin-film TMM ghost analysis, Huygens/FFT MTF, tolerance Monte Carlo, AutoCAD-fidelity GB/T 13323 / ISO 10110 DXF drawings, and zero-SolidWorks **Sculta Rust 3D CAD** sidecar (`STEP AP214`, `STL`, `GLB`, `OBJ`, `3MF`).
+- **Native Zemax ZOS-API (`ZEMAX`, optional)** — full integration with Ansys Zemax OpticStudio ZOS-API (`Standalone` / `Interactive`) for industry-authoritative sign-off, Hammer optimization, and native OpticStudio deliverables.
 
-### 1. Five Entry Modes at a Glance
+### 1. Entry Modes at a Glance
 
-| Mode | Command / Server Name | Engine Backend | Zemax Required? | Syncs Desktop UI? | Runtime Identifier |
+| Mode | Command / Entry | Engine Backend | Zemax Required? | Syncs Studio UI? | Runtime Identifier |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **Desktop · Optiland** | `start-desktop-optiland.bat`<br>`start-desktop.ps1 -Engine optiland` | **Optiland** (Built-in) | No | Built-in Desktop | Title: `OptiForge Studio · Optiland`<br>Badge: green `OPTILAND` |
-| **Desktop · Zemax** | `start-desktop.bat`<br>`start-desktop.ps1` | **Zemax ZOS-API** | Yes | Built-in Desktop | Title: `OptiForge Studio · Zemax`<br>Badge: blue `ZEMAX` |
-| **Headless MCP · Optiland** | `server.py --engine optiland`<br>MCP name: `optiforge-optiland` | **Optiland** (Built-in) | No | Headless | `zemax_system_info().engine == "optiland"`<br>stderr: `engine=optiland` |
-| **Headless MCP · Zemax** | `server.py --engine zemax`<br>MCP name: `optiforge-zemax` | **Zemax ZOS-API** | Yes | Headless | `zemax_system_info().engine == "zemax"`<br>stderr: `engine=zemax` |
-| **Live Auto-Bridge** | `mcp_bridge.py` (`--engine optiland\|zemax` fallback)<br>MCP name: `optiforge` | Matches open Desktop | Follows Desktop | Yes (Real-time) | `/api/health` → `engine` (`optiland` / `zemax`) |
+| **Studio Desktop (Default)** | `OptiForge Studio.exe` *(via `install-studio-entry.ps1`)*<br>`python optiforge.py` | **Embedded Optiland** *(hot-switchable to Zemax in UI)* | No | Native Electron Desktop | Badge: green `OPTILAND ⌄`<br>Click badge to hot-switch |
+| **Studio Desktop · Zemax** | `python optiforge.py --engine zemax`<br>`.\start-desktop.ps1 -Engine zemax` | **Zemax ZOS-API** *(hot-switchable to Optiland in UI)* | Yes | Native Electron Desktop | Badge: blue `ZEMAX ⌄`<br>Click badge to hot-switch |
+| **Studio Web (Auto-Auth)** | `python optiforge.py --web` | **Embedded Optiland** *(or `--engine zemax`)* | No | Authenticated Local Browser | One-time `#bootstrap=` → `HttpOnly` cookie |
+| **Headless MCP (Secondary)** | `python optiforge.py mcp`<br>`server.py --engine optiland\|zemax` | **Optiland** (default) or **Zemax** | Optional | Headless | `zemax_system_info().engine` |
+| **Live Auto-Bridge** | `python optiforge.py bridge`<br>`mcp_bridge.py` | Matches open Studio | Follows Studio | Yes (Real-time) | `/api/health` → `engine` |
 
 ### 2. Side-by-Side Dual-Engine MCP Configuration
 
-Register **both** engines simultaneously in Claude Desktop, Cursor, VS Code, Codex CLI, Gemini CLI, or Antigravity so you can explicitly choose which backend an agent invokes:
+Register **both** engines simultaneously in Claude Desktop, Cursor, VS Code, Codex CLI, Gemini CLI, or Antigravity using the **same single `.venv`**:
 
 ```powershell
 # Generate side-by-side optiforge-optiland + optiforge-zemax configs for all 6 supported hosts:
-python -B connect_agent.py --mode headless --engine both `
-  --python-optiland "D:\optiland\.venv\Scripts\python.exe" `
-  --python-zemax "D:\optiforge\.venv\Scripts\python.exe"
+python -B connect_agent.py --mode headless --engine both
 
-# Or generate an auto-bridge config that syncs with whichever Desktop window is open:
+# Or generate an auto-bridge config that syncs with whichever Studio window is open:
 python -B connect_agent.py --mode bridge --engine optiland
 ```
 
@@ -67,12 +65,12 @@ Example `mcpServers` block (`claude_desktop_config.json` / `.cursor/mcp.json` / 
 {
   "mcpServers": {
     "optiforge-optiland": {
-      "command": "<PATH_TO_OPTILAND_PYTHON>",
+      "command": "<PATH_TO_VENV_PYTHON>",
       "args": ["-B", "<PATH_TO_REPO>/server.py", "--engine", "optiland"],
       "env": { "OPTIFORGE_ENGINE": "optiland" }
     },
     "optiforge-zemax": {
-      "command": "<PATH_TO_ZEMAX_PYTHON>",
+      "command": "<PATH_TO_VENV_PYTHON>",
       "args": ["-B", "<PATH_TO_REPO>/server.py", "--engine", "zemax"],
       "env": { "OPTIFORGE_ENGINE": "zemax" }
     }
@@ -80,19 +78,18 @@ Example `mcpServers` block (`claude_desktop_config.json` / `.cursor/mcp.json` / 
 }
 ```
 
-### 3. Four-Layer Runtime Provenance
+### 3. Security &amp; Local Privacy Defaults
 
-You can always verify which engine is active without ambiguity:
-1. **Desktop Window Title &amp; Titlebar Pill**: Green **`OPTILAND`** (`OptiForge Studio · Optiland`) vs. Blue **`ZEMAX`** (`OptiForge Studio · Zemax`) vs. Amber **`SIM`** (`OptiForge Studio · Demo`).
-2. **Analysis Overview Provenance Badge**: Every diffraction run stamps `OPTILAND`, `ZEMAX`, or `SIM` inside the Analysis Specs card and copied Markdown report.
-3. **MCP Tool Response**: Calling `zemax_system_info()` returns `"engine": "optiland"` or `"engine": "zemax"` alongside paraxial telemetry.
-4. **HTTP Health &amp; Embedded Agent Context**: `GET /api/health` returns `"engine"`, and the Desktop's embedded ACP agent receives the active engine name in its context prefix.
+OptiForge Studio is hardened by default for safe local operation:
+- **Authenticated Local Access**: Every API/WebSocket endpoint binds strictly to `127.0.0.1` and enforces Host/Origin checks plus session authentication (`403 AUTH_REQUIRED` without Desktop IPC token or one-time `#bootstrap=` cookie handshake).
+- **Safe-by-Default Assistant**: Embedded shell terminal (`/ws/terminal`), custom ACP CLI commands, and ACP terminal creation are **disabled by default** — pass `--allow-shell` only when you explicitly want local shell execution. External AI IDE history scanning is opt-in only.
+- **Four-Layer Runtime Provenance**: Clickable **`OPTILAND ⌄ / ZEMAX ⌄`** header switcher, per-analysis provenance badges, `zemax_system_info().engine`, and `GET /api/health` + embedded Agent context.
 
 ---
 
 ## Visual Showcase I — Built-in Optiland Engine (Zero Zemax, Live Desktop E2E)
 
-Executed completely inside **OptiForge Studio · Optiland** (`start-desktop-optiland.bat`) driven by the built-in `Antigravity` ACP agent on a classic **50 mm F/4.5 Cooke Triplet** (`±12°` field, `F-d-C` polychromatic wavelengths) with **0 `OpticStudio.exe` processes running**:
+Executed completely inside **OptiForge Studio · Optiland** (`python optiforge.py`) driven by the built-in `Antigravity` ACP agent on a classic **50 mm F/4.5 Cooke Triplet** (`±12°` field, `F-d-C` polychromatic wavelengths) with **0 `OpticStudio.exe` processes running**:
 
 - **Closed-Loop Convergence**: Completed Step 0–4 proposal gate (`27 + 135` MCP tool calls), DLS optimization, and diffraction verification to **`EFL = 49.999 mm`**, **`BFL = 46.547 mm`**, **`TOTR = 66.777 mm`**, and **`min MTF @ 30 lp/mm = 0.6467` (`F1 0.8676` / `F2 0.8009` / `F3 0.6467`)**.
 - **Cross-Software Manufacturing Deliverables**: Exported portable `.zmx` + `.json`, 4 single-standard **GB/T 13323** engineering drawings (`drawing_assembly.dxf` + `drawing_element_{1..3}.dxf` + PNG/MD specs), and **STEP AP214** solid CAD with traced rays.
@@ -174,11 +171,11 @@ Demonstrating OptiForge's closed-loop optomechanical workflow on a **5-element, 
    - `zemax_save_file`, `zemax_export_cad`, `zemax_export_prescription_for_cad`, and `zemax_export_solidworks_assembly` export open `.zmx` / `.json` prescriptions and AP214 solid assemblies verifiable in Zemax OpticStudio, Optiland, SolidWorks, or FreeCAD.
 
 <details>
-<summary><b>Tool Catalog (70 MCP Tools, 14 Resources, 3 Prompts Across 7 Engineering Modules)</b></summary>
+<summary><b>Tool Catalog (69 MCP Tools, 15 Resources, 3 Prompts Across 7 Engineering Modules)</b></summary>
 
 | Module | Count | Representative Tools |
 | :--- | :---: | :--- |
-| **Workbench &amp; Collaboration** | 15 | `optiforge_workbench_view`, `optiforge_workbench_status`, `optiforge_workbench_desktop_diagnostics`, `optiforge_workbench_events`, `optiforge_workbench_wait_for_task`, `optiforge_workbench_navigate`, `zemax_get_workbench_snapshot`, `zemax_design_workflow`, `zemax_claim_design_task`, `zemax_list_design_tasks`, `zemax_update_design_task`, `zemax_register_design_proposal`, `zemax_confirm_design_proposal`, `zemax_audit_requirements`, `zemax_system_info` |
+| **Workbench &amp; Collaboration** | 14 | `optiforge_workbench_view`, `optiforge_workbench_status`, `optiforge_workbench_events`, `optiforge_workbench_wait_for_task`, `optiforge_workbench_navigate`, `zemax_get_workbench_snapshot`, `zemax_design_workflow`, `zemax_claim_design_task`, `zemax_list_design_tasks`, `zemax_update_design_task`, `zemax_register_design_proposal`, `zemax_confirm_design_proposal`, `zemax_audit_requirements`, `zemax_system_info` |
 | **Project &amp; File Lifecycle** | 8 | `zemax_new_file`, `zemax_load_file`, `zemax_save_file`, `zemax_load_template`, `zemax_get_system_data`, `zemax_set_project`, `zemax_get_project`, `zemax_list_projects` |
 | **Optical Setup &amp; Prescription** | 16 | `zemax_apply_prescription`, `zemax_set_aperture`, `zemax_set_fields`, `zemax_set_wavelengths`, `zemax_set_ray_aiming`, `zemax_surface_operations`, `zemax_insert_surface`, `zemax_delete_surface`, `zemax_set_solve`, `zemax_set_surface_type`, `zemax_set_surface_params`, `zemax_add_fold_mirror`, `zemax_add_scan_mirror`, `zemax_mce_setup`, `zemax_mce_set_operand`, `zemax_mce_get` |
 | **Optimization &amp; Merit Control** | 6 | `zemax_setup_merit_function`, `zemax_add_operand`, `zemax_add_operands`, `zemax_quick_focus`, `zemax_run_optimization`, `zemax_run_hammer` |
@@ -196,10 +193,10 @@ Demonstrating OptiForge's closed-loop optomechanical workflow on a **5-element, 
 ### Prerequisites
 
 - **OS**: Windows 10 / 11 x64
-- **Python**: 3.10+ (`pip install -r requirements.txt`)
-- **Built-in Optiland Engine** *(zero Zemax required)*: `pip install optiland` in your Optiland Python runtime (supports PyTorch autodiff, DLS, TMM ghosts, and `.agf` glass catalogs)
-- **Zemax OpticStudio** *(optional — only needed for the Native ZOS-API engine)*: Ansys Zemax OpticStudio 2021+ with ZOS-API license (Premium / Professional / Enterprise)
-- **Node.js 20.19+** *(only needed if building the Studio Desktop UI from source)*
+- **Python**: 3.10+ (`pip install -r requirements.txt`) — **Optiland physics kernel is already embedded** in `core/optics_kernel/` (single environment, zero external Optiland or Zemax install required)
+- **3D Optomechanical CAD (Zero SolidWorks)**: Automatically uses the open-source Rust CLI sidecar [`sculta-3d`](https://github.com/wrong-nebula/sculta) (`cad_backend="auto"` / `"sculta"`, via `sculta` on PATH or `npx --yes sculta-3d`) to export colored `STEP AP214`, `STL`, `GLB`, `OBJ`, and `3MF`
+- **Zemax OpticStudio** *(optional — only needed when switching to Native ZOS-API)*: Ansys Zemax OpticStudio 2021+ with ZOS-API license
+- **Node.js 20.19+** *(needed to build the Studio UI and run Electron Desktop or `npx sculta-3d`)*
 
 ```powershell
 git clone https://github.com/zhaopeizhao41-ops/optiforge.git
@@ -207,24 +204,24 @@ cd optiforge
 pip install -r requirements.txt
 ```
 
-### Option A — Launch OptiForge Studio (Desktop Visual Workbench + Multi-Agent Hub)
+### Option A — Launch OptiForge Studio (Primary Visual Application + One-Click Engine Switcher)
 
 ```powershell
 cd frontend; npm ci; npm run build; cd ..
-.\start-desktop-optiland.bat # Standalone Optiland engine (zero Zemax license required)
-.\start-desktop.bat          # Native Zemax ZOS-API engine + built-in Agent Drawer
-.\start-desktop-demo.bat     # Isolated offline SIM demo preview
+
+# Install native zero-console OptiForge Studio.exe + Desktop / Start Menu shortcuts (Windows):
+.\scripts\install-studio-entry.ps1
+
+# Or launch directly via unified Python entry point:
+python optiforge.py                       # Built-in Optiland Studio Desktop (click top-left badge to hot-switch to Zemax)
+python optiforge.py lens.zmx              # Open a model directly in Studio Desktop
+python optiforge.py --web                 # Launch authenticated Studio in system browser
+python optiforge.py --engine zemax        # Start directly on Native Zemax ZOS-API
+python optiforge.py --demo                # Isolated offline SIM demo preview
+python optiforge.py --allow-shell         # Opt-in to embedded terminal / custom CLI commands
 ```
 
-Or via PowerShell with explicit engine &amp; catalog arguments:
-
-```powershell
-.\start-desktop.ps1 -Engine optiland -SkipBuild   # Built-in Optiland + Desktop UI
-.\start-desktop.ps1 -SkipBuild                    # Native Zemax ZOS-API + Desktop UI
-.\start-desktop.ps1 -Demo -SkipBuild              # Offline SIM preview
-```
-
-### Option B — Connect OptiForge MCP (Headless Dual-Engine or Live Bridge)
+### Option B — Connect OptiForge MCP (Secondary Headless Dual-Engine or Live Bridge)
 
 Generate ready-to-paste configurations for **Claude Code, Claude Desktop, Cursor, VS Code, Codex CLI, and Gemini CLI**:
 
@@ -232,8 +229,8 @@ Generate ready-to-paste configurations for **Claude Code, Claude Desktop, Cursor
 python -B connect_agent.py --mode headless --engine both --check
 ```
 
-- **Explicit Headless Dual-Engine**: Configure `optiforge-optiland` (`server.py --engine optiland`) and `optiforge-zemax` (`server.py --engine zemax`) side by side.
-- **Hybrid Live Bridge**: Use `python -B connect_agent.py --mode bridge` so `mcp_bridge.py` forwards external MCP tool calls into whichever Desktop Studio window (`Optiland` or `Zemax`) is currently running.
+- **Explicit Headless Dual-Engine**: Run `python optiforge.py mcp` (or configure `optiforge-optiland` &amp; `optiforge-zemax` side by side).
+- **Hybrid Live Bridge**: Use `python optiforge.py bridge` (`connect_agent.py --mode bridge`) so external MCP calls sync live with your open Studio window.
 
 ### Option C — Stage Clean Release Packages for Both Editions
 
@@ -250,18 +247,21 @@ Artifacts are written outside the repo to `%TEMP%\optiforge-releases\optiforge-s
 ## Repository Structure
 
 ```text
-server.py                   70-tool FastMCP entry point (--engine optiland|zemax)
+optiforge.py                Primary unified CLI entry (Studio Desktop / --web / mcp / bridge)
+server.py                   69-tool declarative FastMCP server (--engine optiland|zemax)
 mcp_bridge.py               Live MCP-to-Workbench bridge with automatic engine detection
 connect_agent.py            Generates single, bridged, or side-by-side dual-engine MCP configs
-workbench_v2.py             Starlette + WebSocket ASGI backend (--engine optiland|zemax)
-workbench_v2/               Agent ACP/HTTP bridge, CAD/DXF/STEP preview engine, DFM auditor
-frontend/                   React 19 + Vite + ECharts + Tailwind Studio UI (OPTILAND/ZEMAX badges)
-desktop/                    Electron desktop host with engine-aware titles and file filters
-core/engines/               Built-in Optiland engine, AGF catalog adapter, TMM ghosts, .zmx I/O
+workbench_v2.py             Hardened Starlette + WebSocket ASGI backend (--engine optiland|zemax)
+workbench_v2/               Authenticated Agent ACP/HTTP bridge, CAD/DXF/STEP viewer, DFM auditor
+frontend/                   React 19 + Vite + ECharts + Tailwind Studio UI (in-UI engine switcher)
+desktop/                    Electron desktop host + native zero-console launcher (launcher.cs)
+core/optics_kernel/         Embedded MIT sequential Optiland physics kernel + compressed glass DB
+core/cad/                   Pure-Python STEP exporter + MIT-safe Sculta Rust 3D CAD CLI sidecar
+core/engines/               OptilandEngine + ZemaxEngine adapters, AGF catalogs, TMM ghosts, .zmx I/O
 core/                       ZOS-API session pool, state machine, quality gates, real-ray tracer
 domain/                     Design templates, manufacturing rules (Karow/DFM), operand KB
-tools/                      70 MCP tool implementations across optical, tolerance, drawing, and CAD
-scripts/                    Clean release staging utility (stage-release.ps1)
+tools/                      69 MCP tool implementations across optical, tolerance, AutoCAD-safe DXF &amp; 3D CAD
+scripts/                    Native shortcut installer (install-studio-entry.ps1) &amp; release stager
 assets/                     Brand identity &amp; IP-safe showcase media (Optiland + 5E/5G)
 ```
 

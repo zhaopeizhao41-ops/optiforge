@@ -31,7 +31,7 @@ export const isWorkflowEvent = (event) =>
   || (event?.kind === 'finished' && WORKFLOW_TOOLS.has(event.tool));
 
 function defaultWebSocketFactory(token) {
-  if (typeof globalThis.WebSocket !== 'function' || typeof globalThis.location !== 'object') return null;
+  if (!token || typeof globalThis.WebSocket !== 'function' || typeof globalThis.location !== 'object') return null;
   const proto = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
   if (!['http:', 'https:'].includes(globalThis.location.protocol)) return null;
   return new globalThis.WebSocket(`${proto}//${globalThis.location.host}/ws/workbench?token=${encodeURIComponent(token)}`);
@@ -43,8 +43,8 @@ export class WorkbenchSync {
     this.listeners = new Set(); this.chatListeners = new Set(); this.epoch = 0; this.active = false; this.runGeneration = 0;
     this.view = {
       phase: 'connecting', transportConnected: false, transportMode: 'http',
-      engine: null, snapshot: null, stale: true, error: '', importing: false, canImportModel: true,
-      engineBackend: null, workflowEventSeq: 0,
+      engine: null, snapshot: null, stale: true, error: '', authRequired: false, importing: false, canImportModel: true,
+      engineBackend: null, capabilities: {}, canSwitchEngine: false, switchingEngine: false, workflowEventSeq: 0,
     };
   }
   subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
@@ -137,6 +137,20 @@ export class WorkbenchSync {
           if (Number.isSafeInteger(msg.next_seq)) {
             this.cursor = Math.max(this.cursor || 0, msg.next_seq);
           }
+        } else if (msg.type === 'engine_switched') {
+          if (msg.service_instance_id !== this.instance) return;
+          const caps = msg.capabilities || this.view.capabilities;
+          this.emit({
+            engineBackend: msg.engine_backend || caps?.engine_backend || this.view.engineBackend,
+            capabilities: caps,
+            canImportModel: caps?.model_import !== false,
+            canRefreshNative: caps?.native_engine !== false,
+            canAnalyze: caps?.analysis === true && caps?.analysis_schema_version === 1,
+            canSwitchEngine: caps?.engine_switch === true,
+            snapshot: msg.state?.snapshot || null,
+            workflowEventSeq: this.view.workflowEventSeq + 1,
+          });
+          if (msg.state) this.adopt(msg.state, epoch);
         } else if (msg.type === 'agent_chat_event') {
           for (const listener of this.chatListeners) listener(msg);
         }
@@ -165,13 +179,16 @@ export class WorkbenchSync {
         if (epoch !== this.epoch || signal.aborted) continue;
         this.instance = session.service_instance_id; this.cursor = 0;
         this.emit({
+          authRequired: false,
           canImportModel: session.capabilities?.model_import !== false,
           canRefreshNative: session.capabilities?.native_engine !== false,
           canCollaborate: session.capabilities?.collaboration === true && session.capabilities?.workflow_schema_version === 1,
           canAnalyze: session.capabilities?.analysis === true && session.capabilities?.analysis_schema_version === 1,
           canDesktopOpenPath: session.capabilities?.desktop_open_path === true,
           demoMode: session.capabilities?.demo_mode === true,
-          engineBackend: session.capabilities?.engine_backend || (session.capabilities?.demo_mode ? 'demo' : 'zemax'),
+          canSwitchEngine: session.capabilities?.engine_switch === true,
+          engineBackend: session.capabilities?.engine_backend
+            || (session.capabilities?.demo_mode ? 'demo' : (session.capabilities?.native_engine === false ? 'workflow_only' : 'optiland')),
           capabilities: session.capabilities || {},
         });
         const initial = await this.api.readState(signal);
@@ -202,8 +219,16 @@ export class WorkbenchSync {
       } catch (error) {
         if (!this.active || this.runGeneration !== runGeneration) break;
         if (signal.aborted) continue;
-        this.emit({ transportConnected: false, phase: this.view.snapshot ? 'reconnecting' : 'unavailable', stale: true,
-          error: this.view.snapshot ? '连接已断开，显示上次读取' : error.message || '本地工程服务未连接' });
+        const authDenied = error?.status === 403 || error?.code === 'AUTH_REQUIRED';
+        this.emit({
+          transportConnected: false,
+          authRequired: authDenied,
+          phase: authDenied ? 'unavailable' : (this.view.snapshot ? 'reconnecting' : 'unavailable'),
+          stale: true,
+          error: authDenied
+            ? (error.message || '需要本地授权令牌才能连接工程服务')
+            : (this.view.snapshot ? '连接已断开，显示上次读取' : error.message || '本地工程服务未连接'),
+        });
         const ms = Math.min(10000, 1000 * 2 ** Math.min(failures++, 4)) + Math.floor(this.random() * 150);
         this.abort = new AbortController();
         try { await this.delay(ms, this.abort.signal); } catch { /* resume/unmount */ }
@@ -239,5 +264,30 @@ export class WorkbenchSync {
     } catch (error) {
       if (this.active) this.emit({ error: signal.aborted || epoch !== this.epoch ? '结果未知，请刷新核对' : error.message });
     } finally { if (this.active) this.emit({ importing: false }); }
+  }
+  async switchEngine(targetEngine, opts = {}) {
+    if (!this.active || !this.view.canSwitchEngine || this.view.switchingEngine) return null;
+    const epoch = this.epoch, signal = this.abort?.signal;
+    this.emit({ switchingEngine: true, error: '' });
+    try {
+      const reply = await this.api.switchEngine(targetEngine, opts, signal);
+      if (this.active && epoch === this.epoch) {
+        const caps = reply.capabilities || this.view.capabilities;
+        this.emit({
+          engineBackend: reply.engine_backend || caps?.engine_backend || targetEngine,
+          capabilities: caps,
+          canImportModel: caps?.model_import !== false,
+          canRefreshNative: caps?.native_engine !== false,
+          canAnalyze: caps?.analysis === true && caps?.analysis_schema_version === 1,
+          canSwitchEngine: caps?.engine_switch === true,
+          snapshot: reply.state?.snapshot || null,
+          workflowEventSeq: this.view.workflowEventSeq + 1,
+        });
+        if (reply.state) this.adopt(reply.state, epoch);
+      }
+      return reply;
+    } finally {
+      if (this.active) this.emit({ switchingEngine: false });
+    }
   }
 }

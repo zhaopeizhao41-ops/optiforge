@@ -19,6 +19,7 @@ import re
 import tempfile
 import threading
 import ntpath
+from pathlib import Path
 from core.design_workflow import project_selection
 from typing import Any, Dict, List, Optional
 
@@ -64,6 +65,8 @@ def sanitize_project_name(name: str) -> str:
         raise ValueError("Project name resolves to an empty directory name.")
     if clean.split(".", 1)[0] in _WINDOWS_RESERVED_NAMES:
         raise ValueError(f"Project name '{name}' is reserved by Windows.")
+    if clean == "workbench_service":
+        raise ValueError("Project name 'workbench_service' is reserved for internal service metadata.")
     return clean
 
 
@@ -98,6 +101,21 @@ def _within(path: str, root: str) -> bool:
         return os.path.commonpath([_canonical(path), _canonical(root)]) == _canonical(root)
     except ValueError:
         return False
+
+
+def _assert_allowed_absolute_path(candidate: str) -> str:
+    """Restrict absolute output paths strictly to OUTPUT_BASE_DIR or the system temp directory."""
+    resolved_str = os.path.realpath(os.path.abspath(candidate))
+    resolved = Path(resolved_str)
+    allowed_roots = [
+        Path(os.path.realpath(os.path.abspath(get_output_base_dir()))),
+        Path(os.path.realpath(os.path.abspath(tempfile.gettempdir()))),
+    ]
+    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError("Absolute output path must stay inside the project output directory or system temp directory.")
+    if any(part.lower() == "workbench_service" for part in resolved.parts):
+        raise ValueError("Output path cannot target the protected workbench_service directory.")
+    return resolved_str
 
 
 def _atomic_json(path: str, payload: Dict[str, Any]) -> None:
@@ -275,8 +293,9 @@ def resolve_project_file_path(
     """
     candidate = user_path or default_filename
     if _validate_path(candidate):
-        os.makedirs(os.path.dirname(candidate), exist_ok=True)
-        return candidate
+        resolved = _assert_allowed_absolute_path(candidate)
+        os.makedirs(os.path.dirname(resolved), exist_ok=True)
+        return resolved
     target = _project_relative_target(candidate, subfolder, project_name)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     return target
@@ -307,7 +326,10 @@ def resolve_project_directory_path(
     """Resolve an export directory while preserving absolute-path compatibility."""
     if not user_path:
         return get_project_dir(project_name, subfolder)
-    target = os.path.abspath(user_path) if _validate_path(user_path) else _project_relative_target(user_path, subfolder, project_name)
+    if _validate_path(user_path):
+        target = _assert_allowed_absolute_path(user_path)
+    else:
+        target = _project_relative_target(user_path, subfolder, project_name)
     os.makedirs(target, exist_ok=True)
     return target
 
@@ -321,7 +343,7 @@ def list_projects() -> List[Dict[str, Any]]:
 
     for item in os.listdir(base):
         full_p = os.path.join(base, item)
-        if os.path.isdir(full_p) and not item.startswith(".") and _within(full_p, base):
+        if os.path.isdir(full_p) and not item.startswith(".") and item.lower() != "workbench_service" and _within(full_p, base):
             if item == "drawings" or item.startswith("drawings_"):
                 continue
             meta_path = os.path.join(full_p, "project.json")

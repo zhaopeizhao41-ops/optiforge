@@ -2,7 +2,7 @@
 
 Adds:
 1. ``DiffractionGratingSurfaceHandler`` (``DGRATING`` <-> ``grating``) registered via
-   ``optiland.fileio.zemax.surfaces`` without touching ``D:\\optiland``.
+   ``core.optics_kernel.fileio.zemax.surfaces``.
 2. ``ExtendedOpticToZemaxConverter`` and ``ExtendedZemaxToOpticConverter`` supporting
    reflective & transmissive diffraction gratings (flat and curved, straight and CB-folded).
 3. ``save_zemax_extended`` defaulting to UTF-16 LE encoding (OpticStudio standard) and
@@ -27,8 +27,8 @@ _REGISTERED = False
 def register_zmx_grating_handler() -> None:
     """Idempotently register the Zemax ``DGRATING`` surface handler with Optiland."""
     global _REGISTERED
-    import optiland.backend as be
-    from optiland.fileio.zemax import surfaces as zmx_surfaces
+    import core.optics_kernel.backend as be
+    from core.optics_kernel.fileio.zemax import surfaces as zmx_surfaces
 
     if _REGISTERED and "DGRATING" in zmx_surfaces._REGISTRY:
         return
@@ -79,8 +79,8 @@ def register_zmx_grating_handler() -> None:
 def save_zemax_extended(optic: Any, filepath: str, *, encoding: str = "utf-16") -> None:
     """Export an Optiland ``Optic`` to ``.zmx`` with ``DGRATING`` support and UTF-16 LE default."""
     register_zmx_grating_handler()
-    from optiland.fileio.zemax.writer.encoder import ZemaxFileEncoder
-    from optiland.fileio.zemax.writer.formatter import OpticToZemaxConverter
+    from core.optics_kernel.fileio.zemax.writer.encoder import ZemaxFileEncoder
+    from core.optics_kernel.fileio.zemax.writer.formatter import OpticToZemaxConverter
 
     class ExtendedOpticToZemaxConverter(OpticToZemaxConverter):
         def _resolve_geometry_type(self, surface: Any, output_idx: int) -> str:
@@ -100,7 +100,7 @@ def _upgrade_optic_agf_materials(optic: Any, agf_dirs: Optional[Sequence[str]]) 
     """Upgrade parsed ``AGFMaterial`` instances on an Optic with ED/TD/IT data from local AGFs."""
     if not agf_dirs:
         return
-    from optiland.materials.agf import AGFMaterial, find_agf_catalog
+    from core.optics_kernel.materials.agf import AGFMaterial, find_agf_catalog
 
     optiforge_agf_cls = get_optiforge_agf_material_class()
     catalog_cache: dict[str, dict[str, Any]] = {}
@@ -135,9 +135,9 @@ def _upgrade_optic_agf_materials(optic: Any, agf_dirs: Optional[Sequence[str]]) 
 def load_zemax_extended(filepath: str, *, agf_dirs: Optional[Sequence[str]] = None) -> Any:
     """Load a Zemax ``.zmx`` file with ``DGRATING`` support and extended AGF thermal/IT data."""
     register_zmx_grating_handler()
-    import optiland.backend as be
-    from optiland.coordinate_system import CoordinateSystem
-    from optiland.fileio.zemax.reader.converter import ZemaxToOpticConverter
+    import core.optics_kernel.backend as be
+    from core.optics_kernel.coordinate_system import CoordinateSystem
+    from core.optics_kernel.fileio.zemax.reader.converter import ZemaxToOpticConverter
 
     class ExtendedZemaxToOpticConverter(ZemaxToOpticConverter):
         def _configure_surface_coefficients(self, data: dict[str, Any]) -> list[float] | None:

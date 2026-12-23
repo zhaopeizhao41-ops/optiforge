@@ -12,7 +12,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.workbench_engine import EngineWorker
-from core.workbench_service import WorkbenchHTTPServer
+from tests._v2_test_server import TestWorkbenchV2Server
 from core.workbench_state import TASK_FIELDS, WorkbenchState
 from core import design_workflow as f
 import tools
@@ -255,10 +255,7 @@ class HTTPTaskEventTests(unittest.TestCase):
                                    metadata=lambda: {"active_project": self.project,
                                                      "model_project": self.project,
                                                      "proposal_confirmed": False})
-        self.server = WorkbenchHTTPServer(("127.0.0.1", 0), self.engine, dist=Path(self.temp.name))
-        self.thread = threading.Thread(target=self.server.serve_forever,
-                                       kwargs={"poll_interval": .01}, daemon=True)
-        self.thread.start()
+        self.server = TestWorkbenchV2Server(self.engine, dist=Path(self.temp.name), output_root=Path(self.temp.name)).start()
         self.instance = self.state.context()["service_instance_id"]
 
     def tearDown(self):

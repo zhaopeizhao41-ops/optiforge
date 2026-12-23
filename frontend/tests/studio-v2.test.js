@@ -10,12 +10,11 @@ import {
   wavefrontColorRgba,
 } from '../src/studio/echarts-options.js';
 import { DEFAULT_PREFS, STUDIO_PREFS_KEY, VIEW_LABELS, loadStudioPrefs, saveStudioPrefs } from '../src/studio/studio-state.js';
-import { isDesktopApp } from '../src/studio/desktop-bridge.js';
+import { getDesktopSessionToken, isDesktopApp } from '../src/studio/desktop-bridge.js';
 import { resolveEngineBadge } from '../src/studio/optical-metrics.js';
-import { parseMarkdownBlocks, stripAnsi } from '../src/studio/terminal-utils.js';
+import { stripAnsi } from '../src/studio/terminal-utils.js';
 import { formatOpticalMath, parseInlineTokens, parseRichMarkdown } from '../src/studio/markdown-parser.js';
-import { resolveSharkPhase } from '../src/studio/shark-lifecycle.js';
-import { World } from '../src/studio/ascii-sharks/world.js';
+import { fmtFixed, fmtMetric, fmtOpticalValue, fmtSigned, fmtStrehl } from '../src/studio/format-num.js';
 import {
   cleanStageNote,
   formatCompactTime,
@@ -71,8 +70,17 @@ test('studio view labels and drawer preferences roundtrip safely', () => {
   assert.deepEqual(loadStudioPrefs(storage), DEFAULT_PREFS);
 });
 
-test('desktop bridge reports false in plain Node/browser environment', () => {
+test('desktop bridge reports false in plain Node/browser environment and reads IPC session token safely', async () => {
   assert.equal(isDesktopApp(), false);
+  assert.equal(await getDesktopSessionToken(), null);
+  const prevWin = globalThis.window;
+  try {
+    globalThis.window = { optiforgeDesktop: { isDesktop: true, getSessionToken: async () => '  ipc-secret-123  ' } };
+    assert.equal(isDesktopApp(), true);
+    assert.equal(await getDesktopSessionToken(), 'ipc-secret-123');
+  } finally {
+    globalThis.window = prevWin;
+  }
 });
 
 test('WorkbenchSync uses WebSocket push when supported and cleanly falls back to HTTP', async (t) => {
@@ -159,14 +167,8 @@ test('scientific chart builders cover ray fan, vertical field curvature, and OPD
   assert.equal(mid[3], 255);
 });
 
-test('terminal ANSI stripper, markdown parser, and agent chat permission WS subscription', async (t) => {
+test('terminal ANSI stripper and agent chat permission WS subscription', async (t) => {
   assert.equal(stripAnsi('\x1b[32mPASS\x1b[0m DFM'), 'PASS DFM');
-
-  const blocks = parseMarkdownBlocks('# 标题\n\n- 条目 1\n- 条目 2\n\n```python\nprint("ok")\n```\n\n正文段落');
-  assert.deepEqual(blocks.map((b) => b.type), ['heading', 'list', 'code', 'paragraph']);
-  assert.equal(blocks[0].level, 1);
-  assert.equal(blocks[1].items.length, 2);
-  assert.equal(blocks[2].code, 'print("ok")');
 
   const wsInstances = [];
   const fakeApi = {
@@ -302,9 +304,10 @@ test('universal agent host i18n keys have full zh/en parity and zero legacy alia
 test('rich markdown parser handles GFM tables, optical math, callouts, streaming fences, and unsafe link blocking', () => {
   assert.equal(formatOpticalMath('\\lambda = 587.6\\,\\mathrm{nm} \\pm 0.5\\mu m'), 'λ = 587.6 nm ± 0.5μ m');
 
-  const inline = parseInlineTokens('Spot radius $R \\le 3.2\\mu m$ and [bad](javascript:alert(1)) vs [ok](https://example.com)');
+  const inline = parseInlineTokens('Spot radius $R \\le 3.2\\mu m$ and [bad](javascript:alert(1)) and [local](file:///C:/secret.txt) vs [ok](https://example.com)');
   assert.ok(inline.some((t) => t.type === 'math' && t.text.includes('≤') && t.text.includes('μ')));
   assert.equal(inline.some((t) => t.type === 'link' && String(t.href).startsWith('javascript:')), false);
+  assert.equal(inline.some((t) => t.type === 'link' && String(t.href).startsWith('file:')), false);
   assert.ok(inline.some((t) => t.type === 'link' && t.href === 'https://example.com'));
 
   const doc = [
@@ -336,33 +339,21 @@ test('rich markdown parser handles GFM tables, optical math, callouts, streaming
   assert.equal(blocks[3].unclosed, true);
 });
 
-test('shark lifecycle only swims while Agent/optical task runs and fades smoothly when done', () => {
-  assert.equal(resolveSharkPhase({ has2dLayout: false, agentRunning: false, agentThinking: false, prevPhase: 'hidden', cleared: false }), 'hidden');
-  assert.equal(resolveSharkPhase({ has2dLayout: true, agentRunning: false, agentThinking: false, prevPhase: 'hidden', cleared: false }), 'hidden');
-  assert.equal(resolveSharkPhase({ has2dLayout: true, agentRunning: true, agentThinking: false, prevPhase: 'hidden', cleared: false }), 'swimming');
-  assert.equal(resolveSharkPhase({ has2dLayout: true, agentRunning: false, agentThinking: false, prevPhase: 'swimming', cleared: false }), 'fading');
-  assert.equal(resolveSharkPhase({ has2dLayout: true, agentRunning: false, agentThinking: false, prevPhase: 'fading', cleared: true }), 'hidden');
-
-  const world = new World([{ kind: 'classic', size: 0.9 }], 12, true, false);
-  world.resize(800, 500, 10, 15);
-  assert.equal(world.sharks.length, 1);
-  for (let i = 0; i < 60; i++) {
-    world.step(1 / 60);
-  }
-  assert.ok(world.sharks[0].speed < 25, `Expected calm cruise speed (<25), got ${world.sharks[0].speed}`);
-  assert.equal(world.allCleared(), false);
-
-  world.setDeparting(true);
-  for (let i = 0; i < 70; i++) {
-    world.step(1 / 60);
-  }
-  assert.equal(world.allCleared(), true);
-
-  world.setDeparting(false);
-  assert.equal(world.departing, false);
+test('shared optical number formatters handle Infinity, tiny values, and deltas', () => {
+  assert.equal(fmtOpticalValue('Infinity'), '∞');
+  assert.equal(fmtOpticalValue('-Infinity'), '−∞');
+  assert.equal(fmtOpticalValue(12.3456, { digits: 2 }), '12.35');
+  assert.equal(fmtOpticalValue(null), '—');
+  assert.equal(fmtMetric(0), '0');
+  assert.equal(fmtMetric(0.000012), '1.20e-5');
+  assert.equal(fmtStrehl(0.0004), '< 0.001');
+  assert.equal(fmtStrehl(0.9124), '0.912');
+  assert.equal(fmtFixed(50.123, 1), '50.1');
+  assert.equal(fmtSigned(-0.025, 3), '-0.025');
+  assert.equal(fmtSigned(0.025, 3), '+0.025');
 });
 
-test('editorial chat, composer, permissions & shark lifecycle i18n keys have full zh/en parity', () => {
+test('editorial chat, composer, permissions & security notice i18n keys have full zh/en parity', () => {
   const keys = [
     'agent.thinking_active',
     'agent.thinking_done',
@@ -374,9 +365,13 @@ test('editorial chat, composer, permissions & shark lifecycle i18n keys have ful
     'agent.attach_context',
     'agent.attach_context_tip',
     'agent.perm_synced',
+    'agent.custom_cmd_disabled',
+    'auth.required',
     'layout.empty_hint',
-    'shark.thinking_stage',
-    'shark.fading_stage',
+    'layout.busy_status',
+    'term.disabled_badge',
+    'term.disabled_title',
+    'term.disabled_desc',
     'workflow.dispatch_agent',
     'workflow.dispatched_toast',
     'workflow.pending_banner_title',
@@ -402,10 +397,18 @@ test('editorial chat, composer, permissions & shark lifecycle i18n keys have ful
     assert.ok(TRANSLATIONS.zh[k], `Missing zh for ${k}`);
     assert.ok(TRANSLATIONS.en[k], `Missing en for ${k}`);
   }
+  assert.equal(Object.keys(TRANSLATIONS.zh).some((k) => k.startsWith('shark.')), false);
+  assert.equal(Object.keys(TRANSLATIONS.en).some((k) => k.startsWith('shark.')), false);
   assert.equal(JSON.stringify(TRANSLATIONS).includes('反重力'), false);
 });
 
-test('resolveEngineBadge distinguishes Optiland, Zemax, Workflow, and Simulated Demo', () => {
+test('resolveEngineBadge distinguishes default green Optiland, blue Zemax, Workflow, and Simulated Demo', () => {
+  assert.deepEqual(resolveEngineBadge(null, null, false), {
+    id: 'optiland',
+    label: 'OPTILAND',
+    longLabel: 'OPTILAND',
+    tone: 'pass',
+  });
   assert.deepEqual(resolveEngineBadge('optiland', 'zemax', false), {
     id: 'optiland',
     label: 'OPTILAND',
@@ -413,8 +416,13 @@ test('resolveEngineBadge distinguishes Optiland, Zemax, Workflow, and Simulated 
     tone: 'pass',
   });
   assert.deepEqual(resolveEngineBadge(null, 'optiland', false).label, 'OPTILAND');
-  assert.deepEqual(resolveEngineBadge('zemax', 'zemax', false).label, 'ZEMAX');
-  assert.deepEqual(resolveEngineBadge(null, 'zemax', false).label, 'ZEMAX');
+  assert.deepEqual(resolveEngineBadge('zemax', 'zemax', false), {
+    id: 'zemax',
+    label: 'ZEMAX',
+    longLabel: 'ZEMAX ZOS-API',
+    tone: 'blue',
+  });
+  assert.deepEqual(resolveEngineBadge(null, 'zemax', false).tone, 'blue');
   assert.deepEqual(resolveEngineBadge(null, 'workflow_only', false).label, 'WORKFLOW');
   assert.deepEqual(resolveEngineBadge('optiland', 'optiland', true).label, 'SIM');
   assert.deepEqual(resolveEngineBadge('Simulated (non-Zemax)', 'zemax', false).label, 'SIM');

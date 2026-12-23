@@ -71,7 +71,7 @@ export function WavefrontMarkIcon({ size = 15, className = '' }) {
   );
 }
 
-export function ApertureStopIcon({ size = 15, className = '' }) {
+function ApertureStopIcon({ size = 15, className = '' }) {
   return (
     <svg
       width={size}
@@ -134,7 +134,7 @@ export function MtfCurveIcon({ size = 15, className = '' }) {
   );
 }
 
-export function BlueprintMarkIcon({ size = 15, className = '' }) {
+function BlueprintMarkIcon({ size = 15, className = '' }) {
   return (
     <svg
       width={size}

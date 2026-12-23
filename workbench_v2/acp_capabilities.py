@@ -15,6 +15,17 @@ import uuid
 
 DEFAULT_OUTPUT_BYTE_LIMIT = 1024 * 1024  # 1 MiB (per Agentero)
 MAX_FS_READ_BYTES = 512 * 1024
+_PROTECTED_DIR_NAMES = frozenset({"workbench_service"})
+_PROTECTED_FILE_NAMES = frozenset({"service.json", "agent_conversations.json"})
+
+
+def _is_protected_workbench_path(resolved: Path) -> bool:
+    parts_low = [p.lower() for p in resolved.parts]
+    if any(part in _PROTECTED_DIR_NAMES for part in parts_low):
+        return True
+    if resolved.name.lower() in _PROTECTED_FILE_NAMES:
+        return True
+    return False
 
 
 def _resolve_within_roots(raw_path: str, base_dir: Path, allowed_roots: list[Path]) -> Path:
@@ -27,6 +38,8 @@ def _resolve_within_roots(raw_path: str, base_dir: Path, allowed_roots: list[Pat
     roots = [r.resolve() for r in allowed_roots if r is not None]
     if not any(resolved == root or resolved.is_relative_to(root) for root in roots):
         raise PermissionError(f"Access denied outside workspace roots: {raw_path}")
+    if _is_protected_workbench_path(resolved):
+        raise PermissionError(f"Access denied to protected workbench path: {raw_path}")
     return resolved
 
 
@@ -92,17 +105,18 @@ class _ManagedTerminal:
 
 
 def _resolve_terminal_argv(command: str, args: list[str] | None) -> list[str]:
+    cmd = str(command or "").strip()
+    if not cmd:
+        raise ValueError("terminal/create requires command")
     clean_args = [str(a) for a in (args or [])]
-    if clean_args:
-        exe = shutil.which(command) or command
-        return [exe, *clean_args]
-    found = shutil.which(command)
-    if found:
-        return [found]
-    if os.name == "nt":
-        shell = shutil.which("powershell.exe") or "powershell.exe"
-        return [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
-    return ["/bin/sh", "-c", command]
+    found = shutil.which(cmd)
+    if not found:
+        cand = Path(cmd)
+        if cand.is_file():
+            found = str(cand.resolve())
+    if not found:
+        raise PermissionError(f"Executable not found directly (shell fallback disabled): {cmd}")
+    return [found, *clean_args]
 
 
 async def _terminate_terminal_proc(proc: asyncio.subprocess.Process | None) -> None:

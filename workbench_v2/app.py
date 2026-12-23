@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import secrets
 import urllib.parse
 import uuid
@@ -26,7 +27,7 @@ from core.workbench_state import PROTOCOL_VERSION
 from core.workbench_ui import WorkbenchUIController, WorkbenchUIError
 from workbench_v2.agent_bridge import AgentChatManager
 from workbench_v2.agent_doctor import detect_agents
-from workbench_v2.agent_registry import AgentRegistry
+from workbench_v2.agent_registry import AgentRegistry, restrict_file_permissions
 from workbench_v2.cad_preview import preview_deliverable_payload
 from workbench_v2.deliverables import (
     DeliverableError,
@@ -40,10 +41,23 @@ from workbench_v2.usage_tracker import collect_usage_report
 from workbench_v2.ws_hub import WorkbenchEventHub
 
 ROOT = Path(__file__).resolve().parents[1]
+SESSION_COOKIE_NAME = "optiforge_session"
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+MAX_MODEL_IMPORT_BYTES = 32 * 1024 * 1024
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'none'"
+    ),
 }
 
 
@@ -56,25 +70,54 @@ def _json_response(payload: dict, status: int = 200) -> Response:
     return Response(body, status_code=status, media_type="application/json; charset=utf-8", headers=SECURITY_HEADERS)
 
 
-def _host_allowed(host_header: str | None) -> tuple[bool, int | None]:
-    if not host_header:
+def _host_allowed(host_header: str | None, expected_port: int | None = None) -> tuple[bool, int | None]:
+    if not host_header or any(ch in host_header for ch in (" ", "\t", "\r", "\n", "/", "\\", "@", "?", "#")):
         return False, None
-    parsed = urllib.parse.urlsplit(f"http://{host_header}")
-    if parsed.hostname not in {"127.0.0.1", "localhost"}:
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{host_header}")
+        port = parsed.port
+    except ValueError:
         return False, None
-    return True, parsed.port
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.hostname not in {"127.0.0.1", "localhost"}
+    ):
+        return False, None
+    if expected_port is not None and port != expected_port:
+        return False, None
+    return True, port
 
 
-def _origin_allowed(origin: str | None, host_port: int | None) -> bool:
+def _origin_allowed(origin: str | None, host_port: int | None, *, allow_dev_origin: bool = False) -> bool:
     if not origin:
         return True
-    parsed = urllib.parse.urlsplit(origin)
+    try:
+        parsed = urllib.parse.urlsplit(origin)
+        port = parsed.port
+    except ValueError:
+        return False
     if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost"}:
         return False
-    allowed_ports = {5173}
+    allowed_ports: set[int] = set()
+    if allow_dev_origin:
+        allowed_ports.add(5173)
     if host_port is not None:
         allowed_ports.add(host_port)
-    return parsed.port in allowed_ports
+    return port in allowed_ports
+
+
+def _sec_fetch_allowed(sec_fetch_site: str | None, *, allow_dev_origin: bool = False) -> bool:
+    if not sec_fetch_site:
+        return True
+    val = sec_fetch_site.strip().lower()
+    allowed = {"same-origin", "none"}
+    if allow_dev_origin:
+        allowed.add("same-site")
+    return val in allowed
 
 
 def _service_url_alive(url: str, timeout: float = 1.2) -> bool:
@@ -111,7 +154,9 @@ def write_v2_service_file(url: str, token: str, service_instance_id: str, path: 
             }),
             encoding="utf-8",
         )
+        restrict_file_permissions(temporary)
         os.replace(temporary, target)
+        restrict_file_permissions(target)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -165,6 +210,8 @@ def create_app(
     desktop_mode: bool = False,
     demo_mode: bool = False,
     engine_backend: str | None = None,
+    optiland_engine=None,
+    agf_dirs: list[str] | tuple[str, ...] | None = None,
     output_root: Path | str | None = None,
     token: str | None = None,
     service_url_provider=None,
@@ -173,6 +220,10 @@ def create_app(
     registry_path: Path | str | None = None,
     model_cache_path: Path | str | None = None,
     chat_history_path: Path | str | None = None,
+    allow_shell: bool = False,
+    allow_dev_origin: bool = False,
+    bootstrap_token: str | None = None,
+    bound_port: int | None = None,
 ) -> Starlette:
     app_token = token or secrets.token_urlsafe(32)
     collaboration_enabled = engine.registry is None or "zemax_design_workflow" in engine.registry
@@ -181,6 +232,14 @@ def create_app(
         if engine_backend
         else ("demo" if demo_mode else ("zemax" if engine.native_enabled else "workflow_only"))
     )
+    engine_state: dict[str, Any] = {
+        "backend": resolved_engine,
+        "optiland": optiland_engine,
+        "agf_dirs": list(agf_dirs) if agf_dirs else None,
+    }
+    engine_switch_lock = asyncio.Lock()
+    effective_allow_shell = bool(allow_shell) and not bool(demo_mode) and resolved_engine != "workflow_only"
+    active_bootstrap_token = None if desktop_mode else (bootstrap_token or None)
     ui = WorkbenchUIController()
     dist_dir = Path(dist or ROOT / "frontend" / "dist").resolve()
     out_dir = Path(output_root or ROOT / "output").resolve()
@@ -189,10 +248,12 @@ def create_app(
     resolved_cache_path = Path(model_cache_path) if model_cache_path is not None else None
 
     def capabilities() -> dict:
+        cur_engine = engine_state["backend"]
         return {
             "model_import": model_import,
             "native_engine": engine.native_enabled,
-            "engine_backend": resolved_engine,
+            "engine_backend": cur_engine,
+            "engine_switch": not demo_mode and cur_engine in {"optiland", "zemax"},
             "collaboration": collaboration_enabled,
             "workflow_schema_version": 1 if collaboration_enabled else None,
             "analysis": engine.analysis_enabled,
@@ -208,7 +269,8 @@ def create_app(
             "agent_registry": True,
             "agents_connect": True,
             "agents_usage": True,
-            "terminal": True,
+            "terminal": effective_allow_shell,
+            "allow_custom_command": effective_allow_shell,
             "desktop_open_path": desktop_mode,
             "demo_mode": demo_mode,
         }
@@ -226,6 +288,7 @@ def create_app(
         model_cache_path=resolved_cache_path,
         chat_history_path=chat_history_path,
         engine_backend=resolved_engine,
+        allow_acp_terminal=effective_allow_shell,
     )
     terminal_manager = TerminalManager(
         ROOT,
@@ -243,16 +306,86 @@ def create_app(
 
     engine.navigator = _follow
 
+    def _session_auth_source(headers, cookies) -> str | None:
+        header_tok = headers.get("x-optiforge-token")
+        if header_tok is not None and header_tok != "":
+            return "header" if secrets.compare_digest(header_tok, app_token) else None
+        cookie_tok = cookies.get(SESSION_COOKIE_NAME, "") if cookies else ""
+        if cookie_tok and secrets.compare_digest(cookie_tok, app_token):
+            return "cookie"
+        return None
+
+    def _valid_bootstrap(candidate: str | None) -> bool:
+        return (
+            not desktop_mode
+            and bool(active_bootstrap_token)
+            and isinstance(candidate, str)
+            and bool(candidate)
+            and secrets.compare_digest(candidate, active_bootstrap_token)
+        )
+
+    def _with_session_cookie(response: Response) -> Response:
+        response.set_cookie(
+            SESSION_COOKIE_NAME,
+            app_token,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+        return response
+
     def _guard_http(request: Request, authenticate: bool = True) -> Response | None:
-        ok_host, host_port = _host_allowed(request.headers.get("host"))
+        ok_host, host_port = _host_allowed(request.headers.get("host"), expected_port=bound_port)
         if not ok_host:
             return _json_response({"status": "error", "message": "Invalid local host"}, 403)
         origin = request.headers.get("origin")
-        if not _origin_allowed(origin, host_port) or request.headers.get("sec-fetch-site") == "cross-site":
+        if (
+            not _origin_allowed(origin, host_port, allow_dev_origin=allow_dev_origin)
+            or not _sec_fetch_allowed(request.headers.get("sec-fetch-site"), allow_dev_origin=allow_dev_origin)
+        ):
             return _json_response({"status": "error", "message": "Cross-origin access denied"}, 403)
-        if authenticate and not secrets.compare_digest(request.headers.get("x-optiforge-token", ""), app_token):
-            return _json_response({"status": "error", "message": "Local session token required"}, 403)
+        if authenticate and _session_auth_source(request.headers, request.cookies) is None:
+            return _json_response({"status": "error", "code": "AUTH_REQUIRED", "message": "Local session token required"}, 403)
         return None
+
+    async def _read_body_limited(request: Request, max_bytes: int) -> tuple[bytes | None, Response | None]:
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                if int(raw_cl) > max_bytes:
+                    return None, _json_response({"status": "error", "code": "PAYLOAD_TOO_LARGE", "message": "请求体超过大小限制"}, 413)
+            except ValueError:
+                return None, _json_response({"status": "error", "message": "Invalid Content-Length header"}, 400)
+        body = await request.body()
+        if len(body) > max_bytes:
+            return None, _json_response({"status": "error", "code": "PAYLOAD_TOO_LARGE", "message": "请求体超过大小限制"}, 413)
+        return body, None
+
+    async def _read_json_dict(
+        request: Request,
+        *,
+        allow_empty: bool = False,
+        strict_constants: bool = False,
+        max_bytes: int = MAX_JSON_BODY_BYTES,
+    ) -> tuple[dict | None, Response | None]:
+        body, err = await _read_body_limited(request, max_bytes)
+        if err:
+            return None, err
+        assert body is not None
+        if not body:
+            if allow_empty:
+                return {}, None
+            return None, _json_response({"status": "error", "message": "Request body cannot be empty"}, 400)
+        try:
+            if strict_constants:
+                data = json.loads(body, parse_constant=lambda v: (_ for _ in ()).throw(ValueError(v)))
+            else:
+                data = json.loads(body)
+        except ValueError as exc:
+            return None, _json_response({"status": "error", "message": f"Invalid JSON body: {exc}"}, 400)
+        if not isinstance(data, dict):
+            return None, _json_response({"status": "error", "message": "Request body must be a JSON object"}, 400)
+        return data, None
 
     async def health(request: Request):
         err = _guard_http(request, authenticate=False)
@@ -261,7 +394,7 @@ def create_app(
         return _json_response({
             "status": "success",
             "service": "optiforge-workbench",
-            "engine": resolved_engine,
+            "engine": engine_state["backend"],
             "schema_version": 1,
             "engine_v2": True,
         })
@@ -270,15 +403,271 @@ def create_app(
         err = _guard_http(request, authenticate=False)
         if err:
             return err
-        return _json_response({
+        instance_id = engine.state.context()["service_instance_id"]
+        auth_src = _session_auth_source(request.headers, request.cookies)
+        if auth_src == "header":
+            if desktop_mode:
+                return _with_session_cookie(_json_response({
+                    "service_instance_id": instance_id,
+                    "capabilities": capabilities(),
+                    "auth_mode": "desktop_ipc",
+                }))
+            return _with_session_cookie(_json_response({
+                "token": app_token,
+                "service_instance_id": instance_id,
+                "capabilities": capabilities(),
+                "auth_mode": "header",
+            }))
+        if auth_src == "cookie":
+            payload = {
+                "service_instance_id": instance_id,
+                "capabilities": capabilities(),
+                "auth_mode": "cookie",
+            }
+            if not desktop_mode:
+                payload["token"] = app_token
+            return _json_response(payload)
+        if _valid_bootstrap(request.headers.get("x-optiforge-bootstrap")):
+            return _with_session_cookie(_json_response({
+                "token": app_token,
+                "service_instance_id": instance_id,
+                "capabilities": capabilities(),
+                "auth_mode": "bootstrap",
+            }))
+        return _json_response(
+            {"status": "error", "code": "AUTH_REQUIRED", "message": "Local session authentication required"},
+            403,
+        )
+
+    async def post_session_bootstrap(request: Request):
+        err = _guard_http(request, authenticate=False)
+        if err:
+            return err
+        data, body_err = await _read_json_dict(request)
+        if body_err:
+            return body_err
+        assert data is not None
+        candidate = data.get("bootstrap_token")
+        if not _valid_bootstrap(candidate if isinstance(candidate, str) else None):
+            return _json_response(
+                {"status": "error", "code": "AUTH_REQUIRED", "message": "Local session authentication required"},
+                403,
+            )
+        return _with_session_cookie(_json_response({
             "token": app_token,
             "service_instance_id": engine.state.context()["service_instance_id"],
             "capabilities": capabilities(),
-        })
+            "auth_mode": "bootstrap",
+        }))
 
     async def get_state(request: Request):
         err = _guard_http(request)
         return err or _json_response(engine.state.read())
+
+    async def get_engine_status(request: Request):
+        err = _guard_http(request)
+        if err:
+            return err
+        from core.zos_session import detect_zemax_installation
+
+        cur = engine_state["backend"]
+        zemax_info = await asyncio.to_thread(detect_zemax_installation)
+        return _json_response({
+            "status": "success",
+            "engine_backend": cur,
+            "can_switch": not demo_mode and cur in {"optiland", "zemax"},
+            "engines": [
+                {
+                    "id": "optiland",
+                    "available": True,
+                    "active": cur == "optiland",
+                },
+                {
+                    "id": "zemax",
+                    "available": bool(zemax_info.get("available")),
+                    "active": cur == "zemax",
+                    "install_dir": zemax_info.get("install_dir"),
+                    "reason": zemax_info.get("reason"),
+                },
+            ],
+        })
+
+    async def post_engine_switch(request: Request):
+        err = _guard_http(request)
+        if err:
+            return err
+        data, body_err = await _read_json_dict(request)
+        if body_err:
+            return body_err
+        assert data is not None
+        target = str(data.get("engine") or "").strip().lower()
+        preserve_model = data.get("preserve_model", True) is not False
+        if target not in {"optiland", "zemax"}:
+            return _json_response(
+                {"status": "error", "code": "INVALID_ENGINE", "message": "engine 必须为 'optiland' 或 'zemax'"},
+                400,
+            )
+        if demo_mode or engine_state["backend"] not in {"optiland", "zemax"}:
+            return _json_response(
+                {"status": "error", "code": "ENGINE_SWITCH_DISABLED", "message": "当前运行模式不支持切换光学引擎"},
+                403,
+            )
+
+        async with engine_switch_lock:
+            current = engine_state["backend"]
+            if target == current:
+                return _json_response({
+                    "status": "success",
+                    "engine_backend": current,
+                    "switched": False,
+                    "capabilities": capabilities(),
+                    "state": engine.state.read(),
+                })
+
+            from core.zos_session import ZOSSession, detect_zemax_installation
+
+            if target == "zemax":
+                zemax_info = await asyncio.to_thread(detect_zemax_installation)
+                if not zemax_info.get("available"):
+                    return _json_response(
+                        {
+                            "status": "error",
+                            "code": "ENGINE_UNAVAILABLE",
+                            "message": "未检测到本机 Zemax OpticStudio 或 pythonnet 运行环境，无法切换到 Zemax 引擎。",
+                            "detail": zemax_info.get("reason"),
+                        },
+                        409,
+                    )
+
+            def _perform_switch():
+                import tempfile
+
+                handoff_path: str | None = None
+                handoff_is_temp = False
+                model_sync_warning: str | None = None
+                model_synced = False
+
+                try:
+                    # 1. Capture active model into a .zmx handoff file (best effort)
+                    if preserve_model:
+                        if current == "optiland":
+                            old_opt = engine_state.get("optiland")
+                            if old_opt is not None and getattr(old_opt, "_optic", None) is not None:
+                                fd, tmp_zmx = tempfile.mkstemp(prefix="optiforge-handoff-", suffix=".zmx")
+                                os.close(fd)
+                                try:
+                                    old_opt.save_file(tmp_zmx)
+                                    handoff_path = tmp_zmx
+                                    handoff_is_temp = True
+                                except Exception as exc:
+                                    try:
+                                        os.unlink(tmp_zmx)
+                                    except OSError:
+                                        pass
+                                    cand = getattr(old_opt, "current_filepath", None)
+                                    if cand and str(cand).lower().endswith(".zmx") and os.path.isfile(cand):
+                                        handoff_path = str(cand)
+                                    else:
+                                        model_sync_warning = f"原模型未能导出交接文件：{exc}"
+                        elif current == "zemax":
+                            zos = ZOSSession._instance
+                            if zos is not None and zos.is_connected:
+                                cand = zos.current_filepath
+                                if cand and str(cand).lower().endswith(".zmx") and os.path.isfile(cand):
+                                    handoff_path = str(cand)
+                                elif zos.system is not None:
+                                    fd, tmp_zmx = tempfile.mkstemp(prefix="optiforge-handoff-", suffix=".zmx")
+                                    os.close(fd)
+                                    try:
+                                        zos.save_file(tmp_zmx)
+                                        handoff_path = tmp_zmx
+                                        handoff_is_temp = True
+                                    except Exception as exc:
+                                        try:
+                                            os.unlink(tmp_zmx)
+                                        except OSError:
+                                            pass
+                                        model_sync_warning = f"Zemax 模型未能导出交接文件：{exc}"
+
+                    # 2. Swap EngineWorker adapters atomically
+                    if target == "optiland":
+                        from core.engines import OptilandEngine
+
+                        zos = ZOSSession._instance
+                        if zos is not None and getattr(zos, "mode", None) == "Standalone":
+                            try:
+                                zos.close()
+                            except Exception:
+                                pass
+                        new_opt = OptilandEngine(agf_dirs=engine_state.get("agf_dirs"))
+                        registry, metadata_fn, trace_fn, analysis_fn = new_opt.build_workbench_adapters()
+                        engine.switch_adapters(
+                            registry=registry,
+                            metadata=metadata_fn,
+                            trace=trace_fn,
+                            analysis=analysis_fn,
+                            native_enabled=True,
+                        )
+                        engine_state["optiland"] = new_opt
+                        engine_state["backend"] = "optiland"
+                    else:
+                        old_opt = engine_state.get("optiland")
+                        engine.switch_adapters(
+                            registry=None,
+                            metadata=None,
+                            trace=None,
+                            analysis=None,
+                            native_enabled=True,
+                        )
+                        engine_state["optiland"] = None
+                        engine_state["backend"] = "zemax"
+                        if old_opt is not None:
+                            try:
+                                old_opt.close()
+                            except Exception:
+                                pass
+
+                    chat_manager.set_engine_backend(target)
+
+                    # 3. Reload preserved model into the new engine (best effort)
+                    if handoff_path and os.path.isfile(handoff_path):
+                        try:
+                            env = engine.load_model(handoff_path, source="engine_switch")
+                            res = env.get("result") if isinstance(env, dict) else None
+                            if isinstance(res, dict) and res.get("status") == "success":
+                                model_synced = True
+                            else:
+                                msg = (res or {}).get("message") if isinstance(res, dict) else "模型载入未成功"
+                                model_sync_warning = f"已切换至 {target.upper()}，但未能自动同步当前模型：{msg}"
+                        except Exception as exc:
+                            model_sync_warning = f"已切换至 {target.upper()}，但未能自动同步当前模型：{exc}"
+                finally:
+                    if handoff_is_temp and handoff_path:
+                        try:
+                            os.unlink(handoff_path)
+                        except OSError:
+                            pass
+
+                return engine.state.read(), model_synced, model_sync_warning
+
+            new_state, model_synced, model_sync_warning = await asyncio.to_thread(_perform_switch)
+            caps = capabilities()
+            await hub.broadcast({
+                "type": "engine_switched",
+                "service_instance_id": new_state["service_instance_id"],
+                "engine_backend": engine_state["backend"],
+                "capabilities": caps,
+                "state": new_state,
+            })
+            return _json_response({
+                "status": "success",
+                "engine_backend": engine_state["backend"],
+                "switched": True,
+                "model_synced": model_synced,
+                **({"model_sync_warning": model_sync_warning} if model_sync_warning else {}),
+                "capabilities": caps,
+                "state": new_state,
+            })
 
     async def get_workflow(request: Request):
         err = _guard_http(request)
@@ -378,13 +767,11 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
         try:
-            body = await request.body()
-            if len(body) > 32 * 1024 * 1024:
-                raise ValueError("请求体过大")
-            data = json.loads(body) if body else {}
-            if not isinstance(data, dict):
-                raise ValueError("UI request must be a JSON object")
             if data.get("protocol_version") != PROTOCOL_VERSION:
                 raise WorkbenchUIError("WORKBENCH_PROTOCOL_INCOMPATIBLE", "需要工作台协议 v2")
             context = engine.state.context()
@@ -421,15 +808,15 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            return _json_response({"status": "error", "message": "Expected JSON tool arguments"}, 400)
+        data, body_err = await _read_json_dict(request, strict_constants=True)
+        if body_err:
+            return body_err
+        assert data is not None
         try:
-            content_type = request.headers.get("content-type", "").split(";")[0]
-            if content_type != "application/json":
-                raise ValueError("Expected JSON tool arguments")
-            body = await request.body()
-            if not 0 < len(body) <= 32 * 1024 * 1024:
-                raise ValueError("请求大小应在 0–32 MB 之间")
-            data = json.loads(body, parse_constant=lambda v: (_ for _ in ()).throw(ValueError(v)))
-            if not isinstance(data, dict) or not isinstance(data.get("name"), str) or not isinstance(data.get("arguments", {}), dict):
+            if not isinstance(data.get("name"), str) or not isinstance(data.get("arguments", {}), dict):
                 raise ValueError("Invalid tool request")
             if data.get("protocol_version") != PROTOCOL_VERSION:
                 return _json_response({"status": "error", "code": "WORKBENCH_PROTOCOL_INCOMPATIBLE", "message": "请更新 MCP 桥接器（协议 v2）。"}, 409)
@@ -445,13 +832,15 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            return _json_response({"status": "error", "message": "Expected JSON settings"}, 400)
+        data, body_err = await _read_json_dict(request, strict_constants=True)
+        if body_err:
+            return body_err
+        assert data is not None
         try:
-            content_type = request.headers.get("content-type", "").split(";")[0]
-            if content_type != "application/json":
-                raise ValueError("Expected JSON settings")
-            body = await request.body()
-            data = json.loads(body, parse_constant=lambda v: (_ for _ in ()).throw(ValueError(v)))
-            if not isinstance(data, dict) or data.get("protocol_version") != PROTOCOL_VERSION:
+            if data.get("protocol_version") != PROTOCOL_VERSION:
                 return _json_response({"status": "error", "code": "WORKBENCH_PROTOCOL_INCOMPATIBLE", "message": "请更新工作台客户端（协议 v2）。"}, 409)
             submit = engine.request_analysis if request.url.path == "/api/analysis" else engine.request_trace
             result = await asyncio.to_thread(submit, data.get("settings"), expected_context=data.get("expected_context"))
@@ -463,10 +852,12 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
         try:
-            body = await request.body()
-            data = json.loads(body) if body else {}
-            if not isinstance(data, dict) or data.get("protocol_version") != PROTOCOL_VERSION:
+            if data.get("protocol_version") != PROTOCOL_VERSION:
                 return _json_response({"status": "error", "code": "WORKBENCH_PROTOCOL_INCOMPATIBLE", "message": "请更新工作台客户端（协议 v2）。"}, 409)
             result = await asyncio.to_thread(engine.refresh)
             return _json_response(result, 202)
@@ -486,11 +877,14 @@ def create_app(
             conflict = engine.state.validate_context(expected)
             if conflict:
                 return _json_response({"operation_id": None, "result": conflict, "context": engine.state.context()})
-            content_type = request.headers.get("content-type", "").split(";")[0]
+            content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
             if content_type != "application/octet-stream":
                 raise ValueError("Expected optical file content")
-            content = await request.body()
-            if not 0 < len(content) <= 32 * 1024 * 1024:
+            content, size_err = await _read_body_limited(request, MAX_MODEL_IMPORT_BYTES)
+            if size_err:
+                return size_err
+            assert content is not None
+            if not content:
                 raise ValueError("文件大小应在 0–32 MB 之间")
             name = urllib.parse.unquote(request.headers.get("x-file-name", ""))
             allowed_exts = {".zmx", ".zos", ".json"} if resolved_engine == "optiland" else {".zmx", ".zos"}
@@ -514,11 +908,16 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
+        if not desktop_mode:
+            return _json_response({"status": "error", "code": "DESKTOP_MODE_REQUIRED", "message": "仅桌面宿主模式允许直接按本地路径打开模型"}, 403)
         if not model_import:
             return _json_response({"status": "error", "code": "MODEL_IMPORT_UNAVAILABLE", "message": "只读模式下禁止加载模型"}, 403)
+        data, body_err = await _read_json_dict(request)
+        if body_err:
+            return body_err
+        assert data is not None
         try:
-            data = await request.json()
-            if not isinstance(data, dict) or data.get("protocol_version") != PROTOCOL_VERSION:
+            if data.get("protocol_version") != PROTOCOL_VERSION:
                 return _json_response({"status": "error", "code": "WORKBENCH_PROTOCOL_INCOMPATIBLE", "message": "协议版本不匹配"}, 409)
             expected = data.get("expected_context")
             conflict = engine.state.validate_context(expected)
@@ -563,8 +962,17 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
+        data, body_err = await _read_json_dict(request)
+        if body_err:
+            return body_err
+        assert data is not None
+        transport = str(data.get("transport") or "acp").strip().lower()
+        if transport != "openai_compat" and not effective_allow_shell:
+            return _json_response(
+                {"status": "error", "code": "SHELL_DISABLED", "message": "Registering custom local command agents requires --allow-shell"},
+                403,
+            )
         try:
-            data = await request.json()
             entry = agent_registry.upsert_custom_agent(data)
         except ValueError as exc:
             return _json_response({"status": "error", "message": str(exc)}, 400)
@@ -586,21 +994,38 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
         try:
-            data = await request.json() if await request.body() else {}
-            if not isinstance(data, dict):
-                raise ValueError("Invalid JSON body")
             proxy = agent_registry.set_proxy(bool(data.get("enabled", False)), data.get("url"))
         except ValueError as exc:
             return _json_response({"status": "error", "message": str(exc)}, 400)
         return _json_response({"status": "success", "proxy": proxy})
 
+    async def post_agents_registry_privacy(request: Request):
+        err = _guard_http(request)
+        if err:
+            return err
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
+        privacy = agent_registry.set_privacy(
+            scan_external_cli=bool(data["scan_external_cli"]) if "scan_external_cli" in data else None
+        )
+        return _json_response({"status": "success", "privacy": privacy})
+
     async def post_agents_probe(request: Request):
         err = _guard_http(request)
         if err:
             return err
-        data = await request.json() if await request.body() else {}
-        res = await chat_manager.probe_agent(str((data or {}).get("agent_id") or "codex"))
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
+        res = await chat_manager.probe_agent(str(data.get("agent_id") or "codex"))
         return _json_response(res, 200 if res.get("status") == "success" else 400)
 
     async def get_agents_chat_state(request: Request):
@@ -614,18 +1039,22 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
-        try:
-            data = await request.json()
-        except ValueError:
-            return _json_response({"status": "error", "message": "Invalid JSON body"}, 400)
-        if not isinstance(data, dict):
-            return _json_response({"status": "error", "message": "Invalid request body"}, 400)
+        data, body_err = await _read_json_dict(request)
+        if body_err:
+            return body_err
+        assert data is not None
+        custom_cmd = data.get("custom_command")
+        if isinstance(custom_cmd, str) and custom_cmd.strip() and not effective_allow_shell:
+            return _json_response(
+                {"status": "error", "code": "SHELL_DISABLED", "message": "Custom command execution requires --allow-shell"},
+                403,
+            )
         res = await chat_manager.send_prompt(
             str(data.get("agent_id") or "codex"),
             str(data.get("prompt") or ""),
             display_text=str(data["display_text"]) if isinstance(data.get("display_text"), str) else None,
             attach_context=bool(data.get("attach_context", True)),
-            custom_command=data.get("custom_command"),
+            custom_command=custom_cmd,
         )
         code = 200 if res.get("status") in {"accepted", "success"} else 400
         return _json_response(res, code)
@@ -634,12 +1063,10 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
-        try:
-            data = await request.json()
-        except ValueError:
-            return _json_response({"status": "error", "message": "Invalid JSON body"}, 400)
-        if not isinstance(data, dict):
-            return _json_response({"status": "error", "message": "Invalid request body"}, 400)
+        data, body_err = await _read_json_dict(request)
+        if body_err:
+            return body_err
+        assert data is not None
         res = await chat_manager.respond_permission(
             str(data.get("agent_id") or "codex"),
             str(data.get("request_id") or ""),
@@ -652,12 +1079,10 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
-        try:
-            data = await request.json()
-        except ValueError:
-            return _json_response({"status": "error", "message": "Invalid JSON body"}, 400)
-        if not isinstance(data, dict):
-            return _json_response({"status": "error", "message": "Invalid request body"}, 400)
+        data, body_err = await _read_json_dict(request)
+        if body_err:
+            return body_err
+        assert data is not None
         res = await chat_manager.respond_elicitation(
             str(data.get("agent_id") or "codex"),
             str(data.get("request_id") or ""),
@@ -670,36 +1095,43 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
-        data = await request.json() if await request.body() else {}
-        res = await chat_manager.cancel(str((data or {}).get("agent_id") or "codex"))
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
+        res = await chat_manager.cancel(str(data.get("agent_id") or "codex"))
         return _json_response(res)
 
     async def post_agents_chat_reset(request: Request):
         err = _guard_http(request)
         if err:
             return err
-        data = await request.json() if await request.body() else {}
-        res = await chat_manager.reset(str((data or {}).get("agent_id") or "codex"))
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
+        res = await chat_manager.reset(str(data.get("agent_id") or "codex"))
         return _json_response(res)
 
     async def post_agents_chat_new(request: Request):
         err = _guard_http(request)
         if err:
             return err
-        data = await request.json() if await request.body() else {}
-        res = await chat_manager.new_thread(str((data or {}).get("agent_id") or "codex"))
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
+        res = await chat_manager.new_thread(str(data.get("agent_id") or "codex"))
         return _json_response(res)
 
     async def post_agents_chat_select(request: Request):
         err = _guard_http(request)
         if err:
             return err
-        try:
-            data = await request.json()
-        except ValueError:
-            return _json_response({"status": "error", "message": "Invalid JSON body"}, 400)
-        if not isinstance(data, dict):
-            return _json_response({"status": "error", "message": "Invalid request body"}, 400)
+        data, body_err = await _read_json_dict(request)
+        if body_err:
+            return body_err
+        assert data is not None
         res = await chat_manager.select_thread(
             str(data.get("agent_id") or "codex"),
             str(data.get("thread_id") or ""),
@@ -710,12 +1142,10 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
-        try:
-            data = await request.json()
-        except ValueError:
-            return _json_response({"status": "error", "message": "Invalid JSON body"}, 400)
-        if not isinstance(data, dict):
-            return _json_response({"status": "error", "message": "Invalid request body"}, 400)
+        data, body_err = await _read_json_dict(request)
+        if body_err:
+            return body_err
+        assert data is not None
         res = await chat_manager.delete_thread(
             str(data.get("agent_id") or "codex"),
             str(data.get("thread_id") or ""),
@@ -726,11 +1156,20 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
-        data = await request.json() if await request.body() else {}
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
+        custom_cmd = data.get("custom_command")
+        if isinstance(custom_cmd, str) and custom_cmd.strip() and not effective_allow_shell:
+            return _json_response(
+                {"status": "error", "code": "SHELL_DISABLED", "message": "Custom command execution requires --allow-shell"},
+                403,
+            )
         res = await chat_manager.connect(
-            str((data or {}).get("agent_id") or "codex"),
-            custom_command=(data or {}).get("custom_command"),
-            model_id=(data or {}).get("model_id"),
+            str(data.get("agent_id") or "codex"),
+            custom_command=custom_cmd,
+            model_id=data.get("model_id"),
         )
         return _json_response(res, 200 if res.get("status") in {"success", "auth_required"} else 400)
 
@@ -738,18 +1177,24 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
-        data = await request.json() if await request.body() else {}
-        res = await chat_manager.install_agent(str((data or {}).get("agent_id") or "codex"))
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
+        res = await chat_manager.install_agent(str(data.get("agent_id") or "codex"))
         return _json_response(res, 200 if res.get("status") == "success" else 400)
 
     async def post_agents_authenticate(request: Request):
         err = _guard_http(request)
         if err:
             return err
-        data = await request.json() if await request.body() else {}
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
         res = await chat_manager.authenticate(
-            str((data or {}).get("agent_id") or "codex"),
-            str((data or {}).get("method_id") or "oauth-personal"),
+            str(data.get("agent_id") or "codex"),
+            str(data.get("method_id") or "oauth-personal"),
         )
         return _json_response(res, 200 if res.get("status") == "success" else 400)
 
@@ -757,18 +1202,24 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
-        data = await request.json() if await request.body() else {}
-        res = await chat_manager.disconnect(str((data or {}).get("agent_id") or "codex"))
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
+        res = await chat_manager.disconnect(str(data.get("agent_id") or "codex"))
         return _json_response(res)
 
     async def post_agents_model(request: Request):
         err = _guard_http(request)
         if err:
             return err
-        data = await request.json() if await request.body() else {}
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
         res = await chat_manager.set_model(
-            str((data or {}).get("agent_id") or "codex"),
-            str((data or {}).get("model_id") or ""),
+            str(data.get("agent_id") or "codex"),
+            str(data.get("model_id") or ""),
         )
         return _json_response(res, 200 if res.get("status") == "success" else 400)
 
@@ -776,11 +1227,14 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
-        data = await request.json() if await request.body() else {}
+        data, body_err = await _read_json_dict(request, allow_empty=True)
+        if body_err:
+            return body_err
+        assert data is not None
         res = await chat_manager.set_config_option(
-            str((data or {}).get("agent_id") or "codex"),
-            str((data or {}).get("config_id") or ""),
-            (data or {}).get("value"),
+            str(data.get("agent_id") or "codex"),
+            str(data.get("config_id") or ""),
+            data.get("value"),
         )
         return _json_response(res, 200 if res.get("status") == "success" else 400)
 
@@ -788,7 +1242,12 @@ def create_app(
         err = _guard_http(request)
         if err:
             return err
-        report = await asyncio.to_thread(collect_usage_report, chat_manager.get_live_usage())
+        include_external = bool(agent_registry.get_privacy().get("scan_external_cli", False))
+        report = await asyncio.to_thread(
+            collect_usage_report,
+            chat_manager.get_live_usage(),
+            include_external_cli=include_external,
+        )
         return _json_response(report)
 
     async def get_dfm_check(request: Request):
@@ -824,7 +1283,12 @@ def create_app(
         rel_path = request.query_params.get("path", "")
         try:
             content, mime, _kind = read_deliverable_file(out_dir, project, rel_path)
-            return Response(content, media_type=mime, headers=SECURITY_HEADERS)
+            headers = dict(SECURITY_HEADERS)
+            if rel_path.lower().endswith(".svg") or "svg" in mime.lower():
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(rel_path).name) or "file.svg"
+                headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+                headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+            return Response(content, media_type=mime, headers=headers)
         except DeliverableError as error:
             return _json_response({"status": "error", "code": error.code, "message": error.message}, error.status)
 
@@ -840,11 +1304,25 @@ def create_app(
         except DeliverableError as error:
             return _json_response({"status": "error", "code": error.code, "message": error.message}, error.status)
 
-    async def ws_workbench(websocket: WebSocket):
-        ok_host, host_port = _host_allowed(websocket.headers.get("host"))
+    def _ws_authorized(websocket: WebSocket) -> bool:
+        ok_host, host_port = _host_allowed(websocket.headers.get("host"), expected_port=bound_port)
         origin = websocket.headers.get("origin")
-        token_param = websocket.query_params.get("token") or websocket.headers.get("x-optiforge-token") or ""
-        if not ok_host or not _origin_allowed(origin, host_port) or not secrets.compare_digest(token_param, app_token):
+        if (
+            not ok_host
+            or not _origin_allowed(origin, host_port, allow_dev_origin=allow_dev_origin)
+            or not _sec_fetch_allowed(websocket.headers.get("sec-fetch-site"), allow_dev_origin=allow_dev_origin)
+        ):
+            return False
+        token_param = (
+            websocket.query_params.get("token")
+            or websocket.headers.get("x-optiforge-token")
+            or websocket.cookies.get(SESSION_COOKIE_NAME)
+            or ""
+        )
+        return bool(token_param) and secrets.compare_digest(token_param, app_token)
+
+    async def ws_workbench(websocket: WebSocket):
+        if not _ws_authorized(websocket):
             await websocket.close(code=4403)
             return
         await websocket.accept()
@@ -871,10 +1349,7 @@ def create_app(
             await hub.disconnect(websocket)
 
     async def ws_terminal(websocket: WebSocket):
-        ok_host, host_port = _host_allowed(websocket.headers.get("host"))
-        origin = websocket.headers.get("origin")
-        token_param = websocket.query_params.get("token") or websocket.headers.get("x-optiforge-token") or ""
-        if not ok_host or not _origin_allowed(origin, host_port) or not secrets.compare_digest(token_param, app_token):
+        if not effective_allow_shell or not _ws_authorized(websocket):
             await websocket.close(code=4403)
             return
         await websocket.accept()
@@ -931,11 +1406,21 @@ def create_app(
             await terminal_manager.close()
             await chat_manager.close()
             await hub.stop()
+            opt_eng = engine_state.get("optiland")
+            if opt_eng is not None:
+                engine_state["optiland"] = None
+                try:
+                    opt_eng.close()
+                except Exception:
+                    pass
 
     routes = [
         Route("/api/health", health, methods=["GET"]),
         Route("/api/session", session, methods=["GET"]),
+        Route("/api/session/bootstrap", post_session_bootstrap, methods=["POST"]),
         Route("/api/state", get_state, methods=["GET"]),
+        Route("/api/engine", get_engine_status, methods=["GET"]),
+        Route("/api/engine/switch", post_engine_switch, methods=["POST"]),
         Route("/api/workflow", get_workflow, methods=["GET"]),
         Route("/api/ui/status", ui_status, methods=["GET"]),
         Route("/api/history", get_history, methods=["GET"]),
@@ -950,6 +1435,7 @@ def create_app(
         Route("/api/agents/registry/agent", post_agents_registry_agent, methods=["POST"]),
         Route("/api/agents/registry/agent/{agent_id}", delete_agents_registry_agent, methods=["DELETE"]),
         Route("/api/agents/registry/proxy", post_agents_registry_proxy, methods=["POST"]),
+        Route("/api/agents/registry/privacy", post_agents_registry_privacy, methods=["POST"]),
         Route("/api/agents/probe", post_agents_probe, methods=["POST"]),
         Route("/api/agents/usage", get_agents_usage, methods=["GET"]),
         Route("/api/agents/install", post_agents_install, methods=["POST"]),
@@ -988,6 +1474,7 @@ def create_app(
 
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.optiforge_token = app_token
+    app.state.optiforge_bootstrap_token = active_bootstrap_token
     app.state.optiforge_engine = engine
     app.state.optiforge_ui = ui
     app.state.optiforge_hub = hub
@@ -1003,35 +1490,22 @@ def run_server(
     desktop_mode: bool = False,
     demo_mode: bool = False,
     engine_backend: str | None = None,
+    optiland_engine=None,
+    agf_dirs: list[str] | tuple[str, ...] | None = None,
     output_root: Path | str | None = None,
     service_file: Path | str | None = None,
     startup_callback=None,
+    allow_shell: bool = False,
+    allow_dev_origin: bool = False,
+    token: str | None = None,
 ) -> None:
     """Bind a loopback socket (supporting port=0), publish service.json, and serve with Uvicorn."""
     import socket
 
-    token = secrets.token_urlsafe(32)
+    resolved_token = token or os.environ.get("OPTIFORGE_SESSION_TOKEN") or secrets.token_urlsafe(32)
+    bootstrap_token = None if desktop_mode else secrets.token_urlsafe(32)
     target_service_file = Path(service_file).resolve() if service_file is not None else SERVICE_FILE
     instance_id = engine.state.context()["service_instance_id"]
-    actual_url = {"value": f"http://127.0.0.1:{port}", "ready": False}
-
-    def _ensure_live_service_file() -> None:
-        if actual_url["ready"]:
-            ensure_v2_service_file(actual_url["value"], token, instance_id, target_service_file)
-
-    app = create_app(
-        engine,
-        dist=dist,
-        model_import=model_import,
-        desktop_mode=desktop_mode,
-        demo_mode=demo_mode,
-        engine_backend=engine_backend,
-        output_root=output_root,
-        token=token,
-        service_url_provider=lambda: actual_url["value"],
-        service_file=target_service_file,
-        ensure_credentials=_ensure_live_service_file,
-    )
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1040,12 +1514,48 @@ def run_server(
     sock.setblocking(False)
 
     url = f"http://127.0.0.1:{bound_port}"
-    actual_url["value"] = url
-    actual_url["ready"] = True
-    write_v2_service_file(url, token, instance_id, target_service_file)
+    actual_url = {"value": url, "ready": False}
 
+    def _ensure_live_service_file() -> None:
+        if actual_url["ready"]:
+            ensure_v2_service_file(actual_url["value"], resolved_token, instance_id, target_service_file)
+
+    try:
+        app = create_app(
+            engine,
+            dist=dist,
+            model_import=model_import,
+            desktop_mode=desktop_mode,
+            demo_mode=demo_mode,
+            engine_backend=engine_backend,
+            optiland_engine=optiland_engine,
+            agf_dirs=agf_dirs,
+            output_root=output_root,
+            token=resolved_token,
+            service_url_provider=lambda: actual_url["value"],
+            service_file=target_service_file,
+            ensure_credentials=_ensure_live_service_file,
+            allow_shell=allow_shell,
+            allow_dev_origin=allow_dev_origin,
+            bootstrap_token=bootstrap_token,
+            bound_port=bound_port,
+        )
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+    actual_url["ready"] = True
+    write_v2_service_file(url, resolved_token, instance_id, target_service_file)
+
+    if demo_mode and output_root is not None:
+        print(f"OPTIFORGE_DEMO_DIR={Path(output_root).resolve()}", flush=True)
     print(f"OPTIFORGE_READY_URL={url}", flush=True)
     print(f"OptiForge Studio v2: {url}", flush=True)
+    if bootstrap_token:
+        print(f"OptiForge Studio v2 (auth): {url}/#bootstrap={bootstrap_token}", flush=True)
     if startup_callback:
         startup_callback(url)
 

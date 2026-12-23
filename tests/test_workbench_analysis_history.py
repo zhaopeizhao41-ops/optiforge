@@ -11,11 +11,13 @@ from urllib.parse import urlencode
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from starlette.testclient import TestClient
+
 from core.analysis_data import AnalysisError, validate_settings
 from core.workbench_analysis_history import AnalysisHistoryError
 from core.workbench_engine import EngineWorker
-from core.workbench_service import WorkbenchHandler
-from core.workbench_state import WorkbenchState
+from core.workbench_state import PROTOCOL_VERSION, WorkbenchState
+from workbench_v2.app import create_app
 
 
 def model():
@@ -305,20 +307,29 @@ class EngineTests(unittest.TestCase):
 
 
 class HandlerTests(unittest.TestCase):
-    """Real HTTP handler routing without a listener or executor."""
-    setUp = StoreTests.setUp
+    """Real v2 ASGI routing via Starlette TestClient without a listener or executor."""
+
+    def setUp(self):
+        StoreTests.setUp(self)
+        engine = SimpleNamespace(
+            state=self.state,
+            registry=None,
+            native_enabled=False,
+            analysis_enabled=True,
+            navigator=None,
+        )
+        app = create_app(engine, token="local-token", bound_port=34567)
+        self.client = TestClient(app)
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+        self.addCleanup(self.state.close)
 
     def request(self, path, *, token="local-token", host="127.0.0.1:34567", origin=None):
-        response = []
-        handler = object.__new__(WorkbenchHandler)
-        handler.path = path
-        handler.server = SimpleNamespace(engine=SimpleNamespace(state=self.state), server_port=34567, token="local-token")
-        handler.headers = {"Host": host, "X-OptiForge-Token": token}
+        headers = {"Host": host, "X-OptiForge-Token": token}
         if origin is not None:
-            handler.headers["Origin"] = origin
-        handler._json = lambda payload, status=200: response.append((status, payload))
-        handler.do_GET()
-        return response[0]
+            headers["Origin"] = origin
+        response = self.client.get(path, headers=headers)
+        return response.status_code, response.json()
 
     def url(self, identifier="", **scope):
         return "/api/analysis-history" + ("/" + identifier if identifier else "") + "?" + urlencode({
@@ -333,7 +344,10 @@ class HandlerTests(unittest.TestCase):
             code, detail = self.request(self.url("one"))
             self.assertEqual(code, 200)
         self.assertEqual(detail["entry"], listing["entries"][0])
-        self.assertEqual(self.request("/api/analyses/one")[1], self.state.get_analysis("one"))
+        self.assertEqual(
+            self.request("/api/analyses/one")[1],
+            {"protocol_version": PROTOCOL_VERSION, **self.state.get_analysis("one")},
+        )
         self.assertEqual(self.state.read(), before)
 
     def test_handlers_strict_scope_missing_duplicate_unknown_and_foreign(self):
@@ -346,14 +360,19 @@ class HandlerTests(unittest.TestCase):
             self.assertEqual(self.request(self.url(suffix, instance_id="old"))[0], 409)
             self.assertEqual(self.request(self.url(suffix, project_name="b"))[0], 409)
         self.assertEqual(self.request(self.url("unknown"))[0], 404)
-        self.assertEqual(self.request(self.url("../foreign"))[1]["code"], "ANALYSIS_HISTORY_NOT_FOUND")
+        self.assertEqual(self.request(self.url("..%2Fforeign"))[1]["code"], "ANALYSIS_HISTORY_NOT_FOUND")
         self.state.store_analysis(result(self.state))
         publish(self.state, project="b", replace=True)
         code, error = self.request(self.url("one", project_name="b"))
         self.assertEqual((code, error["code"]), (404, "ANALYSIS_HISTORY_NOT_FOUND"))
 
     def test_handlers_keep_token_host_origin_authentication(self):
-        for headers in ({"token": "bad"}, {"host": "foreign:34567"}, {"origin": "https://foreign.example"}):
+        for headers in (
+            {"token": "bad"},
+            {"host": "foreign:34567"},
+            {"origin": "https://foreign.example"},
+            {"origin": "http://127.0.0.1:5173"},
+        ):
             self.assertEqual(self.request(self.url(), **headers)[0], 403)
 
 

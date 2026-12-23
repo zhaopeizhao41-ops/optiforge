@@ -23,8 +23,9 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.workbench_client import WorkbenchClient, route_tool_aliases
-from core.workbench_service import EngineWorker, WorkbenchHTTPServer, write_service_file
+from core.workbench_engine import EngineWorker
 from core.workbench_snapshot import build_layout, capture_snapshot, json_safe, minimum_surface_gap, native_layout_issues, sag
+from tests._v2_test_server import TestWorkbenchV2Server, write_test_service_file
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -339,22 +340,25 @@ class TransportTests(unittest.TestCase):
         })
         self.addCleanup(self.engine.executor.shutdown)
         self.engine.call("zemax_get_workbench_snapshot")
-        self.server = WorkbenchHTTPServer(("127.0.0.1", 0), self.engine, dist)
-        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
-        self.thread.start()
+        self.dist = dist
+        self.server = TestWorkbenchV2Server(
+            self.engine,
+            dist=dist,
+            output_root=self.root / "output",
+        ).start()
         self.addCleanup(self.stop)
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.url = self.server.url
         self.credentials = self.root / "service.json"
-        write_service_file(self.server, self.credentials)
+        write_test_service_file(self.server, self.credentials)
 
     def stop(self):
         self.server.shutdown()
         self.server.server_close()
-        self.thread.join(2)
 
-    def request(self, path, method="GET", data=None, headers=None, token=True):
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
-        merged = {"X-OptiForge-Token": self.server.token} if token else {}
+    def request(self, path, method="GET", data=None, headers=None, token=True, *, server=None):
+        target = server or self.server
+        connection = http.client.HTTPConnection("127.0.0.1", target.server_port, timeout=3)
+        merged = {"X-OptiForge-Token": target.token} if token else {}
         if path == "/api/model/import":
             merged.update({"X-OptiForge-Protocol": "2", "X-Expected-Context": json.dumps(self.engine.state.context())})
         merged.update(headers or {})
@@ -367,8 +371,18 @@ class TransportTests(unittest.TestCase):
     def test_state_requires_token_and_external_origins_are_rejected(self):
         self.assertEqual(self.request("/api/state", token=False)[0], 403)
         self.assertEqual(self.request("/api/state")[0], 200)
-        for headers in ({"Origin": "https://example.com"}, {"Host": "untrusted.test"}, {"Sec-Fetch-Site": "cross-site"}):
-            self.assertEqual(self.request("/api/session", headers=headers, token=False)[0], 403)
+        self.assertEqual(self.request("/api/session", token=False)[0], 403)
+        self.assertEqual(
+            self.request("/api/session", headers={"X-OptiForge-Bootstrap": self.server.bootstrap_token}, token=False)[0],
+            200,
+        )
+        for headers in (
+            {"Origin": "https://example.com"},
+            {"Origin": "http://127.0.0.1:5173"},
+            {"Host": "untrusted.test"},
+            {"Sec-Fetch-Site": "cross-site"},
+        ):
+            self.assertEqual(self.request("/api/session", headers=headers, token=True)[0], 403)
 
     def test_static_files_cannot_escape_distribution(self):
         (self.root / "private.txt").write_text("private", encoding="utf-8")
@@ -383,9 +397,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(json.loads(body)["result"]["code"], "UNKNOWN_TOOL")
 
     def test_file_import_uses_local_copy_and_atomic_read(self):
-        with patch("core.workbench_service.ROOT", self.root):
-            status, body = self.request("/api/model/import", "POST", b"local fixture",
-                {"Content-Type": "application/octet-stream", "X-File-Name": "sample.zmx"})
+        status, body = self.request("/api/model/import", "POST", b"local fixture",
+            {"Content-Type": "application/octet-stream", "X-File-Name": "sample.zmx"})
         self.assertEqual(status, 200)
         self.assertTrue(json.loads(body)["state"]["snapshot"]["native"])
         loaded = Path(self.loaded[0])
@@ -393,20 +406,46 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(loaded.read_bytes(), b"local fixture")
 
     def test_fixed_model_preview_advertises_no_import_and_never_stages_file(self):
-        self.server.model_import = False
-        session = json.loads(self.request('/api/session', token=False)[1])
-        self.assertFalse(session['capabilities']['model_import'])
-        with patch('core.workbench_service.ROOT', self.root), patch.object(self.engine, 'load_model') as loader:
-            status, body = self.request('/api/model/import', 'POST', b'local fixture',
-                {'Content-Type':'application/octet-stream', 'X-File-Name':'sample.zmx'})
-        self.assertEqual(status,403)
-        self.assertEqual(json.loads(body)['code'],'MODEL_IMPORT_UNAVAILABLE')
-        loader.assert_not_called()
-        self.assertFalse((self.root/'output').exists())
+        readonly = TestWorkbenchV2Server(
+            self.engine,
+            dist=self.dist,
+            output_root=self.root / "output",
+            model_import=False,
+        ).start()
+        try:
+            self.assertEqual(self.request("/api/session", token=False, server=readonly)[0], 403)
+            status_sess, body_sess = self.request(
+                "/api/session",
+                headers={"X-OptiForge-Bootstrap": readonly.bootstrap_token},
+                token=False,
+                server=readonly,
+            )
+            self.assertEqual(status_sess, 200)
+            self.assertFalse(json.loads(body_sess)["capabilities"]["model_import"])
+            with patch.object(self.engine, "load_model") as loader:
+                status, body = self.request(
+                    "/api/model/import",
+                    "POST",
+                    b"local fixture",
+                    {"Content-Type": "application/octet-stream", "X-File-Name": "sample.zmx"},
+                    server=readonly,
+                )
+            self.assertEqual(status, 403)
+            self.assertEqual(json.loads(body)["code"], "MODEL_IMPORT_UNAVAILABLE")
+            loader.assert_not_called()
+            self.assertFalse((self.root / "output").exists())
+        finally:
+            readonly.server_close()
 
     def test_normal_service_advertises_model_import(self):
-        session = json.loads(self.request('/api/session', token=False)[1])
-        self.assertTrue(session['capabilities']['model_import'])
+        self.assertEqual(self.request("/api/session", token=False)[0], 403)
+        status, body = self.request(
+            "/api/session",
+            headers={"X-OptiForge-Bootstrap": self.server.bootstrap_token},
+            token=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["capabilities"]["model_import"])
 
     def test_invalid_import_names_never_reach_native_loader(self):
         for name in ("../sample.zmx", "CON.zmx", "sample.zmx.", "bad%3F.zmx", "file.txt"):

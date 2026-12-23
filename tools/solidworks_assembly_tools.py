@@ -2587,96 +2587,6 @@ def create_sw_offset_ref_plane(
     raise RuntimeError(f"Failed to create offset RefPlane {name} at {target_pt_mm}")
 
 
-def create_sw_angled_ref_plane(
-    doc: Any,
-    base_plane: Any,
-    ref_axis: Any,
-    angle_deg: float,
-    flip_dir: bool,
-    name: str,
-    verify_pt_mm: Optional[Tuple[float, float, float]] = None,
-) -> Any:
-    """Create an angled RefPlane via 3-arg CreatePlaneAtAngle3 and optionally verify a point on the plane."""
-    sm = doc.SketchManager
-    doc.ClearSelection2(True)
-    base_plane.Select2(False, 0)
-    ref_axis.Select2(True, 0)
-    rp_raw = doc.CreatePlaneAtAngle3(math.radians(angle_deg), bool(flip_dir), True)
-    if rp_raw is None:
-        raise RuntimeError(f"CreatePlaneAtAngle3 failed for {name} (angle={angle_deg}, flip={flip_dir})")
-    rp_feat = doc.FeatureByPositionReverse(0)
-    if verify_pt_mm is not None:
-        doc.ClearSelection2(True)
-        rp_feat.Select2(False, 0)
-        sm.InsertSketch(True)
-        arr = list(sm.ActiveSketch.ModelToSketchTransform.ArrayData)
-        _, _, sz = model_mm_to_sketch_m(arr, *verify_pt_mm)
-        sm.InsertSketch(True)
-        last_f = doc.FeatureByPositionReverse(0)
-        if last_f is not None and str(last_f.GetTypeName2) == "ProfileFeature":
-            doc.ClearSelection2(True)
-            last_f.Select2(False, 0)
-            doc.EditDelete()
-        if abs(sz) >= 1e-5:
-            raise RuntimeError(
-                f"Angled RefPlane {name} missed verify point {verify_pt_mm}: residual sz={sz:.6f} m"
-            )
-    try:
-        rp_feat.Name = name
-    except Exception:
-        pass
-    return rp_feat
-
-
-def verify_sw_part_opendoc6(
-    sw: Any,
-    part_path: Path,
-    expected_bodies: int,
-    expected_vol_mm3: float,
-    opened_titles: List[str],
-    vol_tol_pct: float = 0.01,
-) -> Dict[str, Any]:
-    """Re-open a saved .SLDPRT (including Unicode/Chinese filenames) via OpenDoc6 and audit bodies/Check3/volume."""
-    import pythoncom
-    from win32com.client import VARIANT
-
-    err_v = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-    warn_v = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-    odoc = sw.OpenDoc6(str(part_path), 1, 1, "", err_v, warn_v)
-    ec = int(err_v.value)
-    wc = int(warn_v.value)
-    if odoc is None or ec != 0:
-        raise RuntimeError(f"OpenDoc6 failed for {part_path}: err={ec}, warn={wc}")
-    otitle = str(odoc.GetTitle)
-    opened_titles.append(otitle)
-    try:
-        sb = odoc.GetBodies2(0, False) or []
-        faults = sum(int(b.Check3.Count) for b in sb if b.Check3 is not None)
-        vol = round(sum(float(b.GetMassProperties(0)[3]) * 1e9 for b in sb), 4)
-        vol_diff_pct = abs(vol - expected_vol_mm3) / max(1e-9, expected_vol_mm3) * 100.0
-        if len(sb) != expected_bodies or faults != 0 or vol_diff_pct >= vol_tol_pct:
-            raise RuntimeError(
-                f"OpenDoc6 audit mismatch on {part_path.name}: bodies={len(sb)}/{expected_bodies}, faults={faults}, vol={vol}/{expected_vol_mm3}"
-            )
-        return {
-            "path": str(part_path),
-            "bytes": part_path.stat().st_size,
-            "open_err": ec,
-            "open_warn": wc,
-            "solid_bodies": len(sb),
-            "check3_faults": faults,
-            "total_vol_mm3": vol,
-            "vol_diff_pct": round(vol_diff_pct, 6),
-        }
-    finally:
-        try:
-            sw.CloseDoc(otitle)
-        except Exception:
-            pass
-        if otitle in opened_titles:
-            opened_titles.remove(otitle)
-
-
 def extract_body_axis_bounds_mm(box_m: Sequence[float], revolution_axis: str = "x") -> Tuple[List[float], float]:
     """Convert SolidWorks GetBodyBox() (m) into optical axial bounds [z_min, z_max] and outer radius (mm)."""
     axis = str(revolution_axis or "x").strip().lower()
@@ -3170,21 +3080,18 @@ def zemax_export_solidworks_assembly(
     min_ray_clearance_mm: float = 0.15,
     fit_class_bore: str = "H6",
     fit_class_shaft: str = "g5",
+    cad_backend: str = "auto",
+    extra_formats: Optional[Sequence[str]] = None,
+    spanner_slots: bool = False,
 ) -> Dict[str, Any]:
     """
-    Generate a clean 2-file color-coded 3D optomechanical assembly (.SLDPRT + STEP AP214)
-    in SolidWorks 2025 for the active Zemax model (or an explicit `zmx_filepath`).
+    Generate a color-coded 3D optomechanical assembly (STEP AP214 + optional STL/GLB or .SLDPRT)
+    for the active optical model (or an explicit `zmx_filepath`).
 
-    Enforces engineering best practices:
-      - Preserves full spacer walls (no chatter-prone thin baffle grooves);
-      - Automatically uses an integral machined rear/front barrel datum shoulder + DIN 509 relief
-        undercut for monotonic front/rear drop-in stacks (`rear_retainer_mode="auto"`), or dual
-        front/rear retaining-ring ISO 68-1 threads for bi-directional stacks (smooth h6 exterior);
-      - Supports optional subgroup surface ranges (`first_surface`, `last_surface`) and
-        `split_cemented=True` (individual glass bodies with zero spacer across cemented interfaces);
-      - Sketches spherical lens surfaces with Create3PointArc (analytic SPHERICAL_SURFACE);
-      - Writes 9 distinct non-white RGB colors via MaterialPropertyValues2;
-      - Validates strict ISO-10303-21 7-bit ASCII and dual-mode LoadFile4 round-trip import.
+    Supports two 3D CAD backends via `cad_backend`:
+      - `"sculta"`: Zero-SolidWorks open-source Rust 3D CAD sidecar (STEP AP214 / STL / GLB);
+      - `"solidworks"`: Windows SolidWorks 2025 COM (.SLDPRT + STEP AP214);
+      - `"auto"` (default): Prefers `"sculta"` when available, falling back to `"solidworks"`.
     """
     if zmx_filepath:
         parsed = parse_zmx_sequential_spec(
@@ -3247,6 +3154,35 @@ def zemax_export_solidworks_assembly(
             ],
         }
 
+    chosen_backend = str(cad_backend or "auto").strip().lower()
+    if chosen_backend not in {"auto", "sculta", "solidworks"}:
+        raise ValueError(f"Unsupported cad_backend {cad_backend!r}; expected 'auto', 'sculta', or 'solidworks'.")
+
+    from core.cad.sculta_backend import build_sculta_assembly_files, find_sculta_command
+
+    use_sculta = chosen_backend == "sculta" or (chosen_backend == "auto" and find_sculta_command() is not None)
+    if use_sculta:
+        sculta_res = build_sculta_assembly_files(
+            cal["components"],
+            step_path=step_path,
+            extra_formats=tuple(extra_formats or ()),
+            spanner_slots=bool(spanner_slots),
+        )
+        return {
+            "status": "success",
+            "dry_run": False,
+            "cad_backend": "sculta",
+            "system_name": parsed["system_name"],
+            "barrel_envelope": cal["barrel_envelope"],
+            "thermal_clearance_audit": cal["thermal_clearance_audit"],
+            "ray_envelope_source": cal["ray_envelope_source"],
+            "ray_clearance_audit": cal["ray_clearance_audit"],
+            "axial_tolerance_audit": cal["axial_tolerance_audit"],
+            "meridional_grid_interferences": len(cal["meridional_grid_interferences"]),
+            "cad_files": sculta_res["files"],
+            "sculta": sculta_res,
+        }
+
     sw_res = build_solidworks_assembly_files(
         cal["components"],
         sldprt_path=sldprt_path,
@@ -3256,6 +3192,7 @@ def zemax_export_solidworks_assembly(
     return {
         "status": "success",
         "dry_run": False,
+        "cad_backend": "solidworks",
         "system_name": parsed["system_name"],
         "barrel_envelope": cal["barrel_envelope"],
         "thermal_clearance_audit": cal["thermal_clearance_audit"],

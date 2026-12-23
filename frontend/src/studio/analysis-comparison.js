@@ -5,6 +5,7 @@
  */
 import { qualityMetrics } from '../stage-quality-artifact.js';
 import { historicalMetrics } from '../workbench-analysis-history.js';
+import { fmtFixed, fmtSigned } from './format-num.js';
 
 const REASON_EN_MAP = {
   '请选择两条完整历史记录': 'Select two complete historical analysis records to compare.',
@@ -49,20 +50,47 @@ export function localizeHistoryError(message, locale = 'zh') {
   return String(message);
 }
 
+const CRITERIA_EN = {
+  mtf: '30 lp/mm T/S; exact sample or linear interpolation',
+  wavefront: 'RMS ≤ 1/14 λ & Est. Strehl ≥ 0.80 over active fields',
+  spot: 'Diagnostic data (INFO — Airy comparison is not a pass/fail gate)',
+  ray_fan: 'Diagnostic data (INFO — transverse ray fan aberrations)',
+  seidel: 'Third-order Seidel aberration decomposition',
+  huygens_psf: 'Huygens-Fresnel point spread function',
+  chromatic_focal_shift: 'Paraxial chromatic focal shift vs wavelength',
+  through_focus_mtf: 'Through-focus MTF at 30 lp/mm',
+  footprint: 'Surface beam footprint distribution',
+};
+
+const CRITERIA_ZH = {
+  mtf: '30 lp/mm 切向/弧矢（精确采样或线性插值）',
+  wavefront: '活动视场 RMS ≤ 1/14 λ 且马雷夏尔 Strehl ≥ 0.80',
+  spot: '诊断参考（INFO — 点列斑与艾里斑对比不作验收门禁）',
+  ray_fan: '诊断参考（INFO — 垂轴光线扇像差）',
+  seidel: '三阶塞德尔像差分解',
+  huygens_psf: '惠更斯-菲涅耳点扩散函数（PSF）',
+  chromatic_focal_shift: '近轴色焦移（随波长变化）',
+  through_focus_mtf: '30 lp/mm 离焦 MTF',
+  footprint: '各表面光束足迹分布',
+};
+
 export function localizeVerdictCriteria(verdict, isEn, isSimulated = false) {
   const raw = String(verdict?.criteria || '');
-  if (!isEn) {
-    return isSimulated ? raw.replace(/原生/g, '模拟') : raw;
-  }
   const key = verdict?.analysis;
-  if (key === 'mtf') return '30 lp/mm T/S; exact sample or linear interpolation';
-  if (key === 'wavefront') return 'RMS ≤ 1/14 λ & Est. Strehl ≥ 0.80 over active fields';
-  if (key === 'spot') return 'Diagnostic data (INFO — Airy comparison is not a pass/fail gate)';
-  if (key === 'ray_fan') return 'Diagnostic data (INFO — transverse ray fan aberrations)';
+  if (!isEn) {
+    if (key === 'field_curvature') {
+      const zh = /[\u4e00-\u9fff]/.test(raw) ? raw : '|畸变| %；原生 +Y 视场扫描';
+      return isSimulated ? zh.replace(/原生/g, '模拟') : zh;
+    }
+    if (/[\u4e00-\u9fff]/.test(raw)) {
+      return isSimulated ? raw.replace(/原生/g, '模拟') : raw;
+    }
+    return CRITERIA_ZH[key] || raw;
+  }
   if (key === 'field_curvature') {
     return isSimulated ? '|Distortion| %; simulated +Y field scan' : '|Distortion| %; native +Y field scan';
   }
-  return raw;
+  return CRITERIA_EN[key] || raw;
 }
 
 export function localizeCoverageWarning(warning, isEn) {
@@ -79,7 +107,7 @@ export function localizeCoverageWarning(warning, isEn) {
 
 const isFin = (v) => typeof v === 'number' && Number.isFinite(v);
 
-export function computeMetricDelta(a, b, { lowerIsBetter = false, absMode = false, eps = 1e-6 } = {}) {
+function computeMetricDelta(a, b, { lowerIsBetter = false, absMode = false, eps = 1e-6 } = {}) {
   if (!isFin(a) || !isFin(b)) {
     return {
       a: isFin(a) ? a : null,
@@ -158,9 +186,6 @@ export function computeAnalysisComparison(resultA, resultB) {
   };
 }
 
-const fmtVal = (v, digits = 4) => (isFin(v) ? Number(v).toFixed(digits) : '—');
-const fmtSigned = (v, digits = 4) => (isFin(v) ? `${v > 0 ? '+' : ''}${Number(v).toFixed(digits)}` : '—');
-
 export function formatComparisonAgentPrompt(resultA, resultB, comparison, locale = 'zh') {
   const isEn = locale === 'en';
   const comp = comparison || computeAnalysisComparison(resultA, resultB);
@@ -169,25 +194,25 @@ export function formatComparisonAgentPrompt(resultA, resultB, comparison, locale
   const revA = comp.revA ?? '?';
   const revB = comp.revB ?? '?';
   const fieldLines = comp.fields.map((row) => (
-    `F${row.field}: WFE ${fmtVal(row.wavefrontRms.a, 4)}→${fmtVal(row.wavefrontRms.b, 4)}λ (${fmtSigned(row.wavefrontRms.delta, 4)}), `
-    + `Strehl ${fmtVal(row.strehl.a, 3)}→${fmtVal(row.strehl.b, 3)}, `
-    + `MTF@30 ${fmtVal(row.mtf30.a, 3)}→${fmtVal(row.mtf30.b, 3)}`
+    `F${row.field}: WFE ${fmtFixed(row.wavefrontRms.a, 4)}→${fmtFixed(row.wavefrontRms.b, 4)}λ (${fmtSigned(row.wavefrontRms.delta, 4)}), `
+    + `Strehl ${fmtFixed(row.strehl.a, 3)}→${fmtFixed(row.strehl.b, 3)}, `
+    + `MTF@30 ${fmtFixed(row.mtf30.a, 3)}→${fmtFixed(row.mtf30.b, 3)}`
   )).join('; ');
 
   if (isEn) {
     return `Analyze the A→B optical revision change from r${revA} to r${revB}:\n`
-      + `- Wavefront RMS: ${fmtVal(wavefrontRms.a, 4)} → ${fmtVal(wavefrontRms.b, 4)} λ (Δ ${fmtSigned(wavefrontRms.delta, 4)} λ)\n`
-      + `- Est. Strehl: ${fmtVal(strehl.a, 3)} → ${fmtVal(strehl.b, 3)} (Δ ${fmtSigned(strehl.delta, 3)})\n`
-      + `- Min MTF@30: ${fmtVal(mtf30.a, 3)} → ${fmtVal(mtf30.b, 3)} (Δ ${fmtSigned(mtf30.delta, 3)})\n`
-      + `- Max Distortion: ${fmtVal(maxDistortion.a, 2)}% → ${fmtVal(maxDistortion.b, 2)}% (Δ ${fmtSigned(maxDistortion.delta, 2)}%)\n`
+      + `- Wavefront RMS: ${fmtFixed(wavefrontRms.a, 4)} → ${fmtFixed(wavefrontRms.b, 4)} λ (Δ ${fmtSigned(wavefrontRms.delta, 4)} λ)\n`
+      + `- Est. Strehl: ${fmtFixed(strehl.a, 3)} → ${fmtFixed(strehl.b, 3)} (Δ ${fmtSigned(strehl.delta, 3)})\n`
+      + `- Min MTF@30: ${fmtFixed(mtf30.a, 3)} → ${fmtFixed(mtf30.b, 3)} (Δ ${fmtSigned(mtf30.delta, 3)})\n`
+      + `- Max Distortion: ${fmtFixed(maxDistortion.a, 2)}% → ${fmtFixed(maxDistortion.b, 2)}% (Δ ${fmtSigned(maxDistortion.delta, 2)}%)\n`
       + (fieldLines ? `- Per-field: ${fieldLines}\n` : '')
       + `Identify which aberrations improved or regressed and recommend the next optimization step.`;
   }
   return `请分析镜头从修订 r${revA} 到 r${revB} 的像质 A→B 变化：\n`
-    + `- 最差波前 RMS：${fmtVal(wavefrontRms.a, 4)} → ${fmtVal(wavefrontRms.b, 4)} λ（Δ ${fmtSigned(wavefrontRms.delta, 4)} λ）\n`
-    + `- Strehl 估计：${fmtVal(strehl.a, 3)} → ${fmtVal(strehl.b, 3)}（Δ ${fmtSigned(strehl.delta, 3)}）\n`
-    + `- 最低 MTF@30：${fmtVal(mtf30.a, 3)} → ${fmtVal(mtf30.b, 3)}（Δ ${fmtSigned(mtf30.delta, 3)}）\n`
-    + `- 最大几何畸变：${fmtVal(maxDistortion.a, 2)}% → ${fmtVal(maxDistortion.b, 2)}%（Δ ${fmtSigned(maxDistortion.delta, 2)}%）\n`
+    + `- 最差波前 RMS：${fmtFixed(wavefrontRms.a, 4)} → ${fmtFixed(wavefrontRms.b, 4)} λ（Δ ${fmtSigned(wavefrontRms.delta, 4)} λ）\n`
+    + `- Strehl 估计：${fmtFixed(strehl.a, 3)} → ${fmtFixed(strehl.b, 3)}（Δ ${fmtSigned(strehl.delta, 3)}）\n`
+    + `- 最低 MTF@30：${fmtFixed(mtf30.a, 3)} → ${fmtFixed(mtf30.b, 3)}（Δ ${fmtSigned(mtf30.delta, 3)}）\n`
+    + `- 最大几何畸变：${fmtFixed(maxDistortion.a, 2)}% → ${fmtFixed(maxDistortion.b, 2)}%（Δ ${fmtSigned(maxDistortion.delta, 2)}%）\n`
     + (fieldLines ? `- 分视场变化：${fieldLines}\n` : '')
     + `请定位哪些像差改善或退化，并给出下一步优化与公差平衡建议。`;
 }

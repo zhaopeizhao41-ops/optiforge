@@ -13,9 +13,14 @@ frontend/node_modules/
 frontend/dist/
 desktop/node_modules/
 
-# Runtime workbench credentials & SQLite state
-output/workbench_service/
-output/.design-workflow.sqlite3
+# Runtime workbench credentials, SQLite state & local design outputs
+OptiForge Studio.exe
+output/
+tmp/
+tmp_check/
+scratch/
+.worktrees/
+MEMORY.md
 
 # Temporary files & Logs
 *.tmp

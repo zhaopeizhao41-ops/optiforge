@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CornerDownLeft, Eraser, RotateCcw, Terminal } from 'lucide-react';
+import { CornerDownLeft, Eraser, RotateCcw, ShieldAlert, Terminal } from 'lucide-react';
 import { stripAnsi } from './terminal-utils.js';
 import { useLocale } from './i18n.js';
 
-export default function TerminalPane({ sync, initialCommand = '' }) {
+export default function TerminalPane({ sync, initialCommand = '', disabled = false }) {
   const { t } = useLocale();
+  const isDisabled = disabled || sync?.capabilities?.terminal === false;
   const quickCommands = [
     [t('term.check_env'), 'node -v; python --version'],
     [t('term.service_env'), '$env:OPTIFORGE_SERVICE_FILE'],
@@ -24,6 +25,10 @@ export default function TerminalPane({ sync, initialCommand = '' }) {
   const bottomRef = useRef(null);
 
   useEffect(() => {
+    if (isDisabled) {
+      setStatus('disabled');
+      return undefined;
+    }
     const token = sync.api.getSession()?.token;
     if (!token || typeof window === 'undefined' || typeof window.WebSocket !== 'function') {
       setStatus('unavailable');
@@ -60,7 +65,7 @@ export default function TerminalPane({ sync, initialCommand = '' }) {
       wsRef.current = null;
       try { ws.close(); } catch { /* ignore */ }
     };
-  }, [sync.engine?.service_instance_id]);
+  }, [sync.engine?.service_instance_id, isDisabled]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: 'end' });
@@ -74,6 +79,27 @@ export default function TerminalPane({ sync, initialCommand = '' }) {
     setHistory((prev) => [line, ...prev.filter((x) => x !== line)].slice(0, 30));
     setHistIdx(-1);
   };
+
+  if (isDisabled) {
+    return (
+      <div className="flex-1 min-h-0 flex items-center justify-center p-5 bg-[var(--st-bg)]" data-testid="terminal-disabled-notice">
+        <div className="instrument-sheet max-w-[320px] w-full p-4 space-y-2.5 text-center">
+          <div className="flex justify-center">
+            <span className="badge-status badge-warn inline-flex items-center gap-1.5">
+              <ShieldAlert size={12} />
+              <span>{t('term.disabled_badge')}</span>
+            </span>
+          </div>
+          <div className="text-[12.5px] font-semibold text-[var(--st-text)]">
+            {t('term.disabled_title')}
+          </div>
+          <p className="text-[11px] text-[var(--st-muted)] leading-relaxed">
+            {t('term.disabled_desc')}
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">

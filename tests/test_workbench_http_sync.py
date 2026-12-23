@@ -14,8 +14,9 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.workbench_client import WorkbenchClient
-from core.workbench_service import EngineWorker, WorkbenchHTTPServer, write_service_file
+from core.workbench_engine import EngineWorker
 from core.workbench_state import CONTEXT_KEYS
+from tests._v2_test_server import TestWorkbenchV2Server, write_test_service_file
 
 
 class HTTPTests(unittest.TestCase):
@@ -46,14 +47,12 @@ class HTTPTests(unittest.TestCase):
                          "zemax_lookup_manual": lambda: {"text": "knowledge"}, "echo": lambda **arguments: arguments}
         self.engine = EngineWorker(self.registry, metadata=lambda: {"active_project": self.project,
             "model_project": self.project, "proposal_confirmed": False, "session_identity": session})
-        self.server = WorkbenchHTTPServer(("127.0.0.1", port), self.engine)
-        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
-        self.thread.start()
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
-        write_service_file(self.server, self.credentials)
+        self.server = TestWorkbenchV2Server(self.engine, port=port, output_root=self.root / "output").start()
+        self.url = self.server.url
+        write_test_service_file(self.server, self.credentials)
 
     def stop_server(self):
-        self.server.shutdown(); self.server.server_close(); self.thread.join(2)
+        self.server.shutdown(); self.server.server_close()
         self.engine.executor.shutdown()
 
     def request(self, path, body=None, headers=None):
@@ -173,10 +172,9 @@ class HTTPTests(unittest.TestCase):
     def test_chinese_context_is_ascii_encoded_and_import_returns_own_state(self):
         self.engine.call("zemax_get_workbench_snapshot")
         context = self.engine.state.context()
-        with patch("core.workbench_service.ROOT", self.root):
-            status, value = self.request("/api/model/import", b"fixture", {
-                "Content-Type": "application/octet-stream", "X-File-Name": urllib.parse.quote("验收.zmx"),
-                "X-OptiForge-Protocol": "2", "X-Expected-Context": urllib.parse.quote(json.dumps(context, ensure_ascii=False))})
+        status, value = self.request("/api/model/import", b"fixture", {
+            "Content-Type": "application/octet-stream", "X-File-Name": urllib.parse.quote("验收.zmx"),
+            "X-OptiForge-Protocol": "2", "X-Expected-Context": urllib.parse.quote(json.dumps(context, ensure_ascii=False))})
         self.assertEqual(status, 200)
         self.assertEqual(value["result"]["status"], "success")
         self.assertEqual(value["state"]["active_project"], "中文验收")
@@ -186,7 +184,8 @@ class HTTPTests(unittest.TestCase):
         entered = threading.Event()
         original = self.engine.state.wait_events
         def entered_wait(*args):
-            entered.set()
+            if len(args) >= 3 and args[2] == 20000:
+                entered.set()
             return original(*args)
         with patch.object(self.engine.state, "wait_events", side_effect=entered_wait), ThreadPoolExecutor() as clients:
             waiting = clients.submit(self.events, self.engine.state.seq, 20000)

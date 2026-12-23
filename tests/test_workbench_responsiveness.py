@@ -25,8 +25,9 @@ from core.workbench_client import (  # noqa: E402
     WorkbenchClient,
     loopback_connect_url,
 )
-from core.workbench_service import EngineWorker, WorkbenchHTTPServer, write_service_file  # noqa: E402
+from core.workbench_engine import EngineWorker  # noqa: E402
 from core.workbench_state import WorkbenchState  # noqa: E402
+from tests._v2_test_server import TestWorkbenchV2Server, write_test_service_file  # noqa: E402
 from core.zos_session import ZOSSession  # noqa: E402
 from mcp import Client  # noqa: E402
 from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
@@ -85,19 +86,16 @@ class ResponsivenessTests(unittest.TestCase):
             },
             analysis=lambda *args: {"status": "success"},
         )
-        self.server = WorkbenchHTTPServer(("127.0.0.1", 0), self.engine, dist=self.root)
-        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-        self.thread.start()
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.server = TestWorkbenchV2Server(self.engine, dist=self.root, output_root=self.root).start()
+        self.url = self.server.url
         self.credentials = self.root / "service.json"
-        write_service_file(self.server, self.credentials)
+        write_test_service_file(self.server, self.credentials)
         self.addCleanup(self._stop_server)
 
     def _stop_server(self):
         self.release.set()
         self.server.shutdown()
         self.server.server_close()
-        self.thread.join(2)
         self.engine.close()
 
     def _get(self, path):

@@ -143,7 +143,7 @@ _PARAM_ALIASES = {
 
 def _scalar(value: Any) -> float:
     import numpy as np
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     arr = np.asarray(be.to_numpy(value), dtype=float)
     if arr.size == 0:
@@ -198,7 +198,7 @@ class OptilandMCEManager:
         self.reset_to_single()
 
     def reset_to_single(self) -> None:
-        from optiland.multiconfig.multi_configuration import MultiConfiguration
+        from core.optics_kernel.multiconfig.multi_configuration import MultiConfiguration
 
         self.mc = MultiConfiguration(self.engine.optic)
         self.current_config: int = 1
@@ -312,7 +312,7 @@ class OptilandMCEManager:
                 raise ValueError(f"GLSS surface {p1} out of range.")
             gname = str(value).strip()
             mat_spec, _ = self.engine._resolve_material(gname)
-            from optiland.materials import IdealMaterial, Material
+            from core.optics_kernel.materials import IdealMaterial, Material
 
             if mat_spec == "air":
                 optic.updater.set_material(IdealMaterial(n=1.0), p1)
@@ -478,7 +478,7 @@ def _apply_param_slot_on_optic(
     slot: int,
     val: float,
 ) -> None:
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     surf = optic.surfaces[surface_index]
     meta = surface_meta.setdefault(surface_index, {})
@@ -540,8 +540,8 @@ def _apply_param_slot_on_optic(
 
 
 def set_surface_type(engine: Any, surface_index: int, surface_type: str) -> Dict[str, Any]:
-    from optiland.geometries import EvenAsphere, Plane, PlaneGrating, StandardGeometry
-    from optiland.interactions.diffractive_model import DiffractiveInteractionModel
+    from core.optics_kernel.geometries import EvenAsphere, Plane, PlaneGrating, StandardGeometry
+    from core.optics_kernel.interactions.diffractive_model import DiffractiveInteractionModel
 
     num_surf = len(engine.optic.surfaces)
     idx = int(surface_index)
@@ -659,7 +659,7 @@ def set_solve(
     solve_type: str,
     params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    from optiland.solves.factory import SolveFactory
+    from core.optics_kernel.solves.factory import SolveFactory
 
     num_surf = len(engine.optic.surfaces)
     idx = int(surface_index)
@@ -892,7 +892,7 @@ class OptilandMFEManager:
         if c == "EFLA":
             s_a = max(1, p1)
             s_b = min(num_surf - 2, p2 if p2 >= s_a else num_surf - 2)
-            from optiland.optimization.operand.paraxial import ParaxialOperand
+            from core.optics_kernel.optimization.operand.paraxial import ParaxialOperand
 
             return _scalar(ParaxialOperand.f2_range(optic, s_a, s_b))
         if c == "TOTR":
@@ -935,7 +935,7 @@ class OptilandMFEManager:
             t2 = 0.0 if (not math.isfinite(r2) or abs(r2) < 1e-9) else (d2 / r2)
             return abs(t1 - t2)
         if c in {"REAY", "REAA", "RAID"}:
-            import optiland.backend as be
+            import core.optics_kernel.backend as be
 
             surf_idx = max(1, min(num_surf - 1, p1 if p1 > 0 else num_surf - 1))
             optic.ray_tracer.trace_generic(
@@ -947,7 +947,7 @@ class OptilandMFEManager:
                 m_dir = float(be.to_numpy(optic.surfaces.M)[surf_idx, 0])
                 n_dir = float(be.to_numpy(optic.surfaces.N)[surf_idx, 0])
                 return math.degrees(math.atan2(m_dir, n_dir))
-            from optiland.optimization.operand.ray import RayOperand
+            from core.optics_kernel.optimization.operand.ray import RayOperand
 
             aoi_deg = _scalar(
                 RayOperand.AOI(
@@ -962,14 +962,14 @@ class OptilandMFEManager:
             )
             return abs(float(aoi_deg))
         if c in {"SPHA", "COMA", "ASTI", "FCUR", "DIST"}:
-            from optiland.analysis import SeidelDiagram
+            from core.optics_kernel.analysis import SeidelDiagram
 
             sd = SeidelDiagram(optic)
             idx_map = {"SPHA": 0, "COMA": 1, "ASTI": 2, "FCUR": 3, "DIST": 4}[c]
             # Convert CODE V sign to Zemax sign convention
             return -float(_scalar(sd.data["sum"][idx_map]))
         if c == "STRH":
-            from optiland.wavefront import OPD
+            from core.optics_kernel.wavefront import OPD
 
             f_idx = max(1, p2 if p2 >= 1 else 1)
             coords = optic.fields.get_field_coords()
@@ -978,7 +978,7 @@ class OptilandMFEManager:
             rms_v = _scalar(opd.rms())
             return math.exp(-((2.0 * math.pi * rms_v) ** 2))
         if c in {"AXCL", "LACS"}:
-            from optiland.analysis import ChromaticFocalShift
+            from core.optics_kernel.analysis import ChromaticFocalShift
 
             wls = [float(w.value) for w in optic.wavelengths.wavelengths]
             lo, hi = (min(wls), max(wls)) if len(wls) > 1 and min(wls) < max(wls) else (wl * 0.9, wl * 1.1)
@@ -1271,7 +1271,7 @@ def setup_tissue_stack(
     depths_um: List[float],
     cover_layers: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    from optiland.materials import AbbeMaterial, IdealMaterial, Material
+    from core.optics_kernel.materials import AbbeMaterial, IdealMaterial, Material
 
     num_surf = len(engine.optic.surfaces)
     gap_idx = int(gap_surface)
@@ -1420,8 +1420,8 @@ def confocal_response(
     config: Optional[int] = None,
 ) -> Dict[str, Any]:
     import numpy as np
-    import optiland.backend as be
-    from optiland.psf.huygens_fresnel import ScalarHuygensPSF
+    import core.optics_kernel.backend as be
+    from core.optics_kernel.psf.huygens_fresnel import ScalarHuygensPSF
 
     steps = max(3, int(num_steps))
     span_um = abs(float(defocus_range_um))
@@ -1511,8 +1511,8 @@ def fiber_coupling(
     config: Optional[int] = None,
 ) -> Dict[str, Any]:
     import numpy as np
-    import optiland.backend as be
-    from optiland.psf.huygens_fresnel import ScalarHuygensPSF
+    import core.optics_kernel.backend as be
+    from core.optics_kernel.psf.huygens_fresnel import ScalarHuygensPSF
 
     with engine._mce.temporary_config(config) as optic:
         coords = optic.fields.get_field_coords()
@@ -1592,7 +1592,7 @@ def scan_pupil_check(
     config: Optional[int] = None,
     telecentric_tolerance_deg: float = 0.5,
 ) -> Dict[str, Any]:
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     with engine._mce.temporary_config(config) as optic:
         num_surf = len(optic.surfaces)
@@ -1666,8 +1666,8 @@ def _evaluate_thin_film_reflectance(
     custom_layers: Optional[List[Dict[str, float]]] = None,
 ) -> Optional[float]:
     """Compute exact unpolarized multilayer reflectance via Optiland ThinFilmStack TMM."""
-    from optiland.materials import IdealMaterial
-    from optiland.thin_film import Layer, ThinFilmStack
+    from core.optics_kernel.materials import IdealMaterial
+    from core.optics_kernel.thin_film import Layer, ThinFilmStack
 
     cname = (coating_name or "").strip().upper()
     layers_obj: List[Any] = []
@@ -1717,7 +1717,7 @@ def audit_retroreflection(
     coating_stacks: Optional[Dict[int, List[Dict[str, float]]]] = None,
     include_ghost_analysis: bool = True,
 ) -> Dict[str, Any]:
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     optic = engine.optic
     num_surf = len(optic.surfaces)
@@ -1730,7 +1730,7 @@ def audit_retroreflection(
 
     wl_um = float(optic.primary_wavelength)
     # Trace marginal-field chief ray (Hx=0, Hy=1, Px=0, Py=0) for RAID AOI evaluation
-    from optiland.optimization.operand.ray import RayOperand
+    from core.optics_kernel.optimization.operand.ray import RayOperand
 
     problem_surfaces: List[Dict[str, Any]] = []
     per_surface_reflectance: Dict[int, float] = {}
@@ -1826,7 +1826,7 @@ def audit_retroreflection(
 
     if include_ghost_analysis and not has_mirror and len(per_surface_reflectance) >= 2:
         try:
-            from optiland.analysis import GhostAnalysis
+            from core.optics_kernel.analysis import GhostAnalysis
 
             ga = GhostAnalysis(
                 optic,
@@ -1875,7 +1875,7 @@ def generate_folded_drawing(
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import numpy as np
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     out_abs = os.path.abspath(output_path)
     ext = os.path.splitext(out_abs)[1].lower()
@@ -1991,7 +1991,7 @@ def substitute_preferred_glasses(
       - Evaluates each candidate with continuous DLS+KKT re-optimization and keeps only
         substitutions that strictly improve the merit function.
     """
-    from optiland.materials import IdealMaterial, Material
+    from core.optics_kernel.materials import IdealMaterial, Material
 
     optic = engine.optic
     num_surf = len(optic.surfaces)
@@ -2148,8 +2148,8 @@ def asphere_warm_start(
         or a fast central-difference Adam warm-start on NumPy/Numba, followed by DLS+KKT polish.
     """
     import numpy as np
-    import optiland.backend as be
-    from optiland.optimization import OptimizationProblem
+    import core.optics_kernel.backend as be
+    from core.optics_kernel.optimization import OptimizationProblem
 
     if int(max_even_order) > 6 or int(max_even_order) not in {0, 4, 6}:
         raise ValueError(
@@ -2271,7 +2271,7 @@ def asphere_warm_start(
             if max_even_order >= 6:
                 polish_prob.add_variable(optic, "asphere_coeff", surface_number=s_idx, coeff_number=2)
         try:
-            from optiland.optimization import minimize
+            from core.optics_kernel.optimization import minimize
 
             res = minimize(polish_prob, method="dls", maxiter=int(polish_dls_iter), tol=1e-5)
             cand_loss = float(getattr(res, "fun", polish_prob.sum_squared()))
@@ -2325,7 +2325,7 @@ def build_optiland_2d_display_layout(engine: Any, model: Dict[str, Any], validat
     preserving 100% of existing axial layout contracts.
     """
     import numpy as np
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     optic = engine.optic
     num_surf = len(optic.surfaces)

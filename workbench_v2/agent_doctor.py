@@ -74,74 +74,24 @@ def _sort_efforts(efforts: Any) -> list[str]:
     return cleaned
 
 
-def detect_antigravity_desktop_permissions(home: Path) -> dict[str, Any]:
-    """Read Antigravity Desktop shared permission settings from `~/.gemini/config/config.json`."""
-    cfg_path = home / ".gemini" / "config" / "config.json"
-    result: dict[str, Any] = {
-        "detected": False,
-        "source": str(cfg_path),
-        "policy": "default",
-        "permission_preset": None,
-        "auto_execution_policy": None,
-        "artifact_review_mode": None,
-        "non_workspace_file_access_policy": None,
-        "skip_permissions": False,
-        "target_mode": None,
-        "label_zh": "Desktop 询问",
-        "label_en": "Desktop Ask",
-    }
-    if not cfg_path.is_file():
-        return result
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore"))
-    except Exception:
-        return result
-    if not isinstance(data, dict):
-        return result
-    us = data.get("userSettings") if isinstance(data.get("userSettings"), dict) else data
-    if not isinstance(us, dict):
-        return result
-
-    preset = us.get("permissionPreset")
-    auto_exec = us.get("autoExecutionPolicy")
-    artifact_mode = us.get("artifactReviewMode")
-    non_ws = us.get("nonWorkspaceFileAccessPolicy")
-    if not any([preset, auto_exec, artifact_mode, non_ws]):
-        return result
-
-    result["detected"] = True
-    result["permission_preset"] = str(preset) if preset is not None else None
-    result["auto_execution_policy"] = str(auto_exec) if auto_exec is not None else None
-    result["artifact_review_mode"] = str(artifact_mode) if artifact_mode is not None else None
-    result["non_workspace_file_access_policy"] = str(non_ws) if non_ws is not None else None
-
-    preset_up = str(preset or "").upper()
-    exec_up = str(auto_exec or "").upper()
-    if "TURBO" in preset_up or "TURBO" in exec_up:
-        result.update({
-            "policy": "turbo",
-            "skip_permissions": True,
-            "target_mode": "auto",
-            "label_zh": "Desktop 极速",
-            "label_en": "Desktop Turbo",
-        })
-    elif "AUTO" in preset_up or "AUTO" in exec_up or "EAGER" in exec_up:
-        result.update({
-            "policy": "auto",
-            "skip_permissions": False,
-            "target_mode": "auto",
-            "label_zh": "Desktop 自动",
-            "label_en": "Desktop Auto",
-        })
-    elif "ACCEPT_EDITS" in preset_up:
-        result.update({
-            "policy": "accept-edits",
-            "skip_permissions": False,
-            "target_mode": "accept-edits",
-            "label_zh": "Desktop 自动编辑",
-            "label_en": "Desktop Accept Edits",
-        })
-    return result
+def _redact_home_path(value: str | None, home: Path) -> str | None:
+    """Replace leading user home directory paths with `~` in public diagnostic display strings."""
+    if not value:
+        return value
+    out = str(value)
+    candidates: list[str] = []
+    real_home = Path.home()
+    for p in (home, home.resolve(), real_home, real_home.resolve()):
+        s = str(p).rstrip("/\\")
+        if s and s not in candidates:
+            candidates.append(s)
+        posix_s = s.replace("\\", "/")
+        if posix_s and posix_s not in candidates:
+            candidates.append(posix_s)
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    for prefix in sorted(candidates, key=len, reverse=True):
+        out = re.sub(re.escape(prefix) + r"(?=[/\\]|$)", "~", out, flags=flags)
+    return out
 
 
 def parse_antigravity_models(output: str) -> list[dict[str, Any]]:
@@ -269,6 +219,7 @@ def discover_local_models(
     home: Path,
     *,
     cache_path: Path | None = None,
+    include_external_history: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Discover real configured & previously used models for an agent without hardcoded fakes."""
     by_id: dict[str, dict[str, Any]] = {}
@@ -334,23 +285,24 @@ def discover_local_models(
                         )
             except Exception:
                 pass
-        sess_dir = home / ".codex" / "sessions"
-        if sess_dir.is_dir():
-            try:
-                files = sorted(sess_dir.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:15]
-            except OSError:
-                files = []
-            for fpath in files:
+        if include_external_history:
+            sess_dir = home / ".codex" / "sessions"
+            if sess_dir.is_dir():
                 try:
-                    for line in fpath.read_text(encoding="utf-8", errors="ignore").splitlines():
-                        if '"turn_context"' not in line:
-                            continue
-                        obj = json.loads(line)
-                        if obj.get("type") == "turn_context":
-                            mdl = (obj.get("payload") or {}).get("model")
-                            add_model(mdl)
-                except Exception:
-                    continue
+                    files = sorted(sess_dir.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:15]
+                except OSError:
+                    files = []
+                for fpath in files:
+                    try:
+                        for line in fpath.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            if '"turn_context"' not in line:
+                                continue
+                            obj = json.loads(line)
+                            if obj.get("type") == "turn_context":
+                                mdl = (obj.get("payload") or {}).get("model")
+                                add_model(mdl)
+                    except Exception:
+                        continue
 
     elif agent_id == "claude":
         settings_json = home / ".claude" / "settings.json"
@@ -362,22 +314,23 @@ def discover_local_models(
                     add_model(configured)
             except Exception:
                 pass
-        proj_dir = home / ".claude" / "projects"
-        if proj_dir.is_dir():
-            try:
-                files = sorted(proj_dir.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:20]
-            except OSError:
-                files = []
-            for fpath in files:
+        if include_external_history:
+            proj_dir = home / ".claude" / "projects"
+            if proj_dir.is_dir():
                 try:
-                    for line in fpath.read_text(encoding="utf-8", errors="ignore").splitlines():
-                        if '"model"' not in line:
-                            continue
-                        obj = json.loads(line)
-                        mdl = (obj.get("message") or {}).get("model")
-                        add_model(mdl)
-                except Exception:
-                    continue
+                    files = sorted(proj_dir.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:20]
+                except OSError:
+                    files = []
+                for fpath in files:
+                    try:
+                        for line in fpath.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            if '"model"' not in line:
+                                continue
+                            obj = json.loads(line)
+                            mdl = (obj.get("message") or {}).get("model")
+                            add_model(mdl)
+                    except Exception:
+                        continue
 
     elif agent_id == "antigravity":
         for rel in (".gemini/antigravity-acp/settings.json", ".gemini/antigravity-cli/settings.json"):
@@ -420,458 +373,91 @@ def discover_local_models(
     return models, configured
 
 
+_NPM_ROOTS = ["~/.local/bin", "${APPDATA}/npm"]
+
+
+def _cat(
+    aid: str,
+    name: str,
+    vendor: str,
+    cli_bins: list[str],
+    *,
+    registry_id: str | None = None,
+    priority: str = "ecosystem",
+    transport: str = "acp",
+    acp_bins: list[str] | None = None,
+    acp_bin_args: list[str] | None = (),
+    env_var: str | None = None,
+    install_roots: list[str] | None = None,
+    login_command: str | None = None,
+    install_hint: str | None = None,
+    install_hint_zh: str | None = None,
+    install_hint_en: str | None = None,
+    npx_pkg: str | None = None,
+    npx_args: list[str] | None = None,
+    cfg_paths: list[str] | None = None,
+    app_dirs: list[str] | None = None,
+    supports_acp: bool = True,
+    registry_installable: bool = False,
+) -> dict[str, Any]:
+    resolved_args = list(acp_bin_args) if acp_bin_args is not None else None
+    entry: dict[str, Any] = {
+        "id": aid,
+        "registry_id": aid if registry_id is None and supports_acp else registry_id,
+        "name": name,
+        "vendor": vendor,
+        "priority": priority,
+        "transport": transport,
+        "cli_bins": list(cli_bins),
+        "acp_bins": list(cli_bins) if acp_bins is None else list(acp_bins),
+        "acp_bin_args": resolved_args,
+        "npx_pkg": npx_pkg,
+        "npx_args": list(npx_args) if npx_args is not None else (list(resolved_args or []) if npx_pkg else []),
+        "cfg_paths": list(cfg_paths) if cfg_paths is not None else [f".{aid}"],
+        "supports_acp": supports_acp,
+        "registry_installable": registry_installable,
+    }
+    if env_var:
+        entry["env_var"] = env_var
+    if install_roots:
+        entry["install_roots"] = list(install_roots)
+    if login_command:
+        entry["login_command"] = login_command
+    if install_hint_zh or install_hint:
+        entry["install_hint_zh"] = install_hint_zh or install_hint
+    if install_hint_en or install_hint:
+        entry["install_hint_en"] = install_hint_en or install_hint
+    if app_dirs:
+        entry["app_dirs"] = list(app_dirs)
+    return entry
+
+
 _CATALOG: list[dict[str, Any]] = [
-    {
-        "id": "antigravity",
-        "registry_id": "antigravity-acp",
-        "name": "Antigravity",
-        "vendor": "Google",
-        "priority": "primary",
-        "transport": "acp",
-        "cli_bins": ["agy", "agy_acp_server"],
-        "acp_bins": ["agy", "agy_acp_server"],
-        "acp_bin_args": None,
-        "env_var": "OPTIFORGE_ANTIGRAVITY_COMMAND",
-        "install_roots": ["${LOCALAPPDATA}/agy/bin", "~/.local/bin", "~/.gemini/antigravity/bin"],
-        "login_command": "agy acp --login",
-        "install_hint_zh": "可一键下载官方 ACP 服务或安装 CLI：irm https://antigravity.google/cli/install.ps1 | iex",
-        "install_hint_en": "Install official ACP binary or run `irm https://antigravity.google/cli/install.ps1 | iex`",
-        "npx_pkg": None,
-        "npx_args": [],
-        "cfg_paths": [".gemini/antigravity", ".gemini/antigravity-acp", ".gemini/antigravity-cli"],
-        "app_dirs": ["Programs/antigravity"],
-        "supports_acp": True,
-        "registry_installable": True,
-    },
-    {
-        "id": "codex",
-        "registry_id": "codex-acp",
-        "name": "Codex",
-        "vendor": "OpenAI",
-        "priority": "primary",
-        "transport": "acp",
-        "cli_bins": ["codex"],
-        "acp_bins": ["codex-acp"],
-        "acp_bin_args": [],
-        "env_var": "OPTIFORGE_CODEX_COMMAND",
-        "install_roots": ["~/.local/bin", "${APPDATA}/npm"],
-        "login_command": "codex login",
-        "install_hint_zh": "npm i -g @openai/codex @agentclientprotocol/codex-acp",
-        "install_hint_en": "npm i -g @openai/codex @agentclientprotocol/codex-acp",
-        "npx_pkg": "@agentclientprotocol/codex-acp",
-        "npx_args": [],
-        "cfg_paths": [".codex"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "claude",
-        "registry_id": "claude-acp",
-        "name": "Claude Code",
-        "vendor": "Anthropic",
-        "priority": "primary",
-        "transport": "acp",
-        "cli_bins": ["claude"],
-        "acp_bins": ["claude-agent-acp"],
-        "acp_bin_args": [],
-        "env_var": "OPTIFORGE_CLAUDE_COMMAND",
-        "install_roots": ["~/.claude/local", "~/.local/bin", "${APPDATA}/npm"],
-        "login_command": "claude",
-        "install_hint_zh": "npm i -g @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp",
-        "install_hint_en": "npm i -g @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp",
-        "npx_pkg": "@agentclientprotocol/claude-agent-acp",
-        "npx_args": [],
-        "cfg_paths": [".claude"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "gemini",
-        "registry_id": "gemini",
-        "name": "Gemini CLI",
-        "vendor": "Google",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["gemini"],
-        "acp_bins": ["gemini"],
-        "acp_bin_args": ["--acp"],
-        "env_var": "OPTIFORGE_GEMINI_COMMAND",
-        "install_roots": ["~/.local/bin", "${APPDATA}/npm"],
-        "login_command": "gemini",
-        "npx_pkg": "@google/gemini-cli",
-        "npx_args": ["--acp"],
-        "cfg_paths": [".gemini"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "cursor",
-        "registry_id": "cursor",
-        "name": "Cursor",
-        "vendor": "Cursor",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["cursor-agent", "cursor"],
-        "acp_bins": ["cursor-agent"],
-        "acp_bin_args": ["acp"],
-        "env_var": "OPTIFORGE_CURSOR_COMMAND",
-        "install_roots": ["${LOCALAPPDATA}/Programs/cursor/resources/app/bin", "~/.local/bin"],
-        "login_command": "cursor-agent login",
-        "npx_pkg": None,
-        "npx_args": [],
-        "cfg_paths": [".cursor"],
-        "app_dirs": ["Programs/cursor"],
-        "supports_acp": True,
-        "registry_installable": True,
-    },
-    {
-        "id": "opencode",
-        "registry_id": "opencode",
-        "name": "OpenCode",
-        "vendor": "OpenCode",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["opencode"],
-        "acp_bins": ["opencode"],
-        "acp_bin_args": ["acp"],
-        "env_var": "OPTIFORGE_OPENCODE_COMMAND",
-        "install_roots": ["~/.opencode/bin", "~/.local/bin"],
-        "npx_pkg": None,
-        "npx_args": [],
-        "cfg_paths": [".config/opencode"],
-        "supports_acp": True,
-        "registry_installable": True,
-    },
-    {
-        "id": "deepseek",
-        "registry_id": "dsh",
-        "name": "DeepSeek Harness",
-        "vendor": "DeepSeek",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["dsh"],
-        "acp_bins": ["dsh"],
-        "acp_bin_args": ["--profile", "acp"],
-        "env_var": "OPTIFORGE_DEEPSEEK_COMMAND",
-        "install_roots": ["~/.local/bin", "${APPDATA}/npm"],
-        "install_hint_zh": "npm i -g @deepseek-ai/dsh@latest",
-        "install_hint_en": "npm i -g @deepseek-ai/dsh@latest",
-        "npx_pkg": "@deepseek-ai/dsh",
-        "npx_args": ["--profile", "acp"],
-        "cfg_paths": [".dsh", ".deepseek"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "hermes",
-        "registry_id": "hermes",
-        "name": "Hermes Agent",
-        "vendor": "NousResearch",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["hermes"],
-        "acp_bins": ["hermes"],
-        "acp_bin_args": ["acp"],
-        "env_var": "OPTIFORGE_HERMES_COMMAND",
-        "install_roots": ["~/.local/bin"],
-        "install_hint_zh": "安装 NousResearch Hermes Agent 后可直接通过 `hermes acp` 接入。",
-        "install_hint_en": "Install Hermes Agent and connect via `hermes acp`.",
-        "npx_pkg": None,
-        "npx_args": [],
-        "cfg_paths": [".hermes"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "pi",
-        "registry_id": "pi-acp",
-        "name": "Pi Agent",
-        "vendor": "Pi",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["pi", "pi-acp"],
-        "acp_bins": ["pi-acp"],
-        "acp_bin_args": [],
-        "env_var": "OPTIFORGE_PI_COMMAND",
-        "install_roots": ["~/.local/bin", "${APPDATA}/npm"],
-        "install_hint_zh": "npm i -g @earendil-works/pi-coding-agent pi-acp",
-        "install_hint_en": "npm i -g @earendil-works/pi-coding-agent pi-acp",
-        "npx_pkg": "pi-acp",
-        "npx_args": [],
-        "cfg_paths": [".pi"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "qoder",
-        "registry_id": "qodercli",
-        "name": "Qoder CLI",
-        "vendor": "Alibaba",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["qodercli", "qodercn"],
-        "acp_bins": ["qodercli", "qodercn"],
-        "acp_bin_args": ["--acp"],
-        "env_var": "OPTIFORGE_QODER_COMMAND",
-        "install_roots": ["~/.local/bin", "${APPDATA}/npm"],
-        "login_command": "qodercli login",
-        "install_hint_zh": "npm i -g @qoder-ai/qodercli && qodercli login",
-        "install_hint_en": "npm i -g @qoder-ai/qodercli && qodercli login",
-        "npx_pkg": "@qoder-ai/qodercli",
-        "npx_args": ["--acp"],
-        "cfg_paths": [".qoder"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "grok",
-        "registry_id": "grok-build",
-        "name": "Grok Build",
-        "vendor": "xAI",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["grok"],
-        "acp_bins": ["grok"],
-        "acp_bin_args": ["agent", "stdio"],
-        "env_var": "OPTIFORGE_GROK_COMMAND",
-        "install_roots": ["~/.local/bin", "${APPDATA}/npm"],
-        "install_hint_zh": "npm i -g @xai-official/grok",
-        "install_hint_en": "npm i -g @xai-official/grok",
-        "npx_pkg": "@xai-official/grok",
-        "npx_args": ["agent", "stdio"],
-        "cfg_paths": [".grok"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "qwen",
-        "registry_id": "qwen-code",
-        "name": "Qwen Code",
-        "vendor": "Alibaba",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["qwen"],
-        "acp_bins": ["qwen"],
-        "acp_bin_args": ["--acp"],
-        "npx_pkg": "@qwen-code/qwen-code",
-        "npx_args": ["--acp"],
-        "cfg_paths": [".qwen"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "kimi",
-        "registry_id": "kimi-code",
-        "name": "Kimi Code",
-        "vendor": "Moonshot",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["kimi"],
-        "acp_bins": ["kimi"],
-        "acp_bin_args": ["acp"],
-        "install_roots": ["~/.kimi-code/bin", "~/.local/bin"],
-        "npx_pkg": "@moonshot-ai/kimi-code",
-        "npx_args": ["acp"],
-        "cfg_paths": [".kimi"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "copilot",
-        "registry_id": "github-copilot-cli",
-        "name": "GitHub Copilot",
-        "vendor": "GitHub",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["copilot"],
-        "acp_bins": ["copilot"],
-        "acp_bin_args": ["--acp"],
-        "npx_pkg": "@github/copilot",
-        "npx_args": ["--acp"],
-        "cfg_paths": [".copilot"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "cline",
-        "registry_id": "cline",
-        "name": "Cline",
-        "vendor": "Cline",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["cline"],
-        "acp_bins": ["cline"],
-        "acp_bin_args": ["--acp"],
-        "npx_pkg": "cline",
-        "npx_args": ["--acp"],
-        "cfg_paths": [".cline"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "goose",
-        "registry_id": "goose",
-        "name": "Goose",
-        "vendor": "Block",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["goose"],
-        "acp_bins": ["goose"],
-        "acp_bin_args": ["acp"],
-        "npx_pkg": None,
-        "npx_args": [],
-        "cfg_paths": [".config/goose"],
-        "supports_acp": True,
-        "registry_installable": True,
-    },
-    {
-        "id": "kiro",
-        "registry_id": "kiro",
-        "name": "Kiro CLI",
-        "vendor": "AWS",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["kiro-cli"],
-        "acp_bins": ["kiro-cli"],
-        "acp_bin_args": ["acp"],
-        "login_command": "kiro-cli login",
-        "npx_pkg": None,
-        "npx_args": [],
-        "cfg_paths": [".kiro"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "codebuddy",
-        "registry_id": "codebuddy-code",
-        "name": "CodeBuddy",
-        "vendor": "Tencent",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["codebuddy"],
-        "acp_bins": ["codebuddy"],
-        "acp_bin_args": ["--acp"],
-        "install_roots": ["${LOCALAPPDATA}/codebuddy/bin", "~/.local/bin"],
-        "npx_pkg": "@tencent-ai/codebuddy-code",
-        "npx_args": ["--acp"],
-        "cfg_paths": [".codebuddy"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "auggie",
-        "registry_id": "auggie",
-        "name": "Auggie CLI",
-        "vendor": "Augment",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["auggie"],
-        "acp_bins": ["auggie"],
-        "acp_bin_args": ["--acp"],
-        "npx_pkg": "@augmentcode/auggie",
-        "npx_args": ["--acp"],
-        "cfg_paths": [".augment"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "kilo",
-        "registry_id": "kilo",
-        "name": "Kilo Code",
-        "vendor": "Kilo",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["kilo"],
-        "acp_bins": ["kilo"],
-        "acp_bin_args": ["acp"],
-        "npx_pkg": "@kilocode/cli",
-        "npx_args": ["acp"],
-        "cfg_paths": [".kilocode"],
-        "supports_acp": True,
-        "registry_installable": True,
-    },
-    {
-        "id": "minimax",
-        "registry_id": "minimax-code",
-        "name": "MiniMax Code",
-        "vendor": "MiniMax",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["mcode", "minimax-code"],
-        "acp_bins": ["mcode", "minimax-code"],
-        "acp_bin_args": ["acp"],
-        "npx_pkg": "@minimax-ai/code-acp",
-        "npx_args": ["acp"],
-        "cfg_paths": [".minimax"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "glm",
-        "registry_id": "glm-acp-agent",
-        "name": "GLM Agent",
-        "vendor": "Zhipu",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["glm-acp-agent"],
-        "acp_bins": ["glm-acp-agent"],
-        "acp_bin_args": [],
-        "npx_pkg": "glm-acp-agent",
-        "npx_args": [],
-        "cfg_paths": [".glm"],
-        "supports_acp": True,
-        "registry_installable": False,
-    },
-    {
-        "id": "amp",
-        "registry_id": "amp-acp",
-        "name": "Amp",
-        "vendor": "Sourcegraph",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["amp-acp", "amp"],
-        "acp_bins": ["amp-acp"],
-        "acp_bin_args": [],
-        "npx_pkg": None,
-        "npx_args": [],
-        "cfg_paths": [".config/amp"],
-        "supports_acp": True,
-        "registry_installable": True,
-    },
-    {
-        "id": "mistral",
-        "registry_id": "mistral-vibe",
-        "name": "Mistral Vibe",
-        "vendor": "Mistral",
-        "priority": "ecosystem",
-        "transport": "acp",
-        "cli_bins": ["vibe-acp"],
-        "acp_bins": ["vibe-acp"],
-        "acp_bin_args": [],
-        "npx_pkg": None,
-        "npx_args": [],
-        "cfg_paths": [".vibe"],
-        "supports_acp": True,
-        "registry_installable": True,
-    },
-    {
-        "id": "trae",
-        "registry_id": None,
-        "name": "TRAE",
-        "vendor": "ByteDance",
-        "priority": "ecosystem",
-        "transport": "mcp",
-        "cli_bins": ["trae-solo-cn", "trae"],
-        "acp_bins": [],
-        "acp_bin_args": [],
-        "install_roots": ["${LOCALAPPDATA}/Programs/TRAE SOLO CN/bin", "${LOCALAPPDATA}/Programs/Trae/bin"],
-        "npx_pkg": None,
-        "npx_args": [],
-        "cfg_paths": [".trae"],
-        "app_dirs": ["Programs/TRAE SOLO CN", "Programs/Trae"],
-        "supports_acp": False,
-        "registry_installable": False,
-    },
+    _cat("antigravity", "Antigravity", "Google", ["agy", "agy_acp_server"], registry_id="antigravity-acp", priority="primary", acp_bin_args=None, env_var="OPTIFORGE_ANTIGRAVITY_COMMAND", install_roots=["${LOCALAPPDATA}/agy/bin", "~/.local/bin", "~/.gemini/antigravity/bin"], login_command="agy acp --login", install_hint_zh="可一键下载官方 ACP 服务或安装 CLI：irm https://antigravity.google/cli/install.ps1 | iex", install_hint_en="Install official ACP binary or run `irm https://antigravity.google/cli/install.ps1 | iex`", cfg_paths=[".gemini/antigravity", ".gemini/antigravity-acp", ".gemini/antigravity-cli"], app_dirs=["Programs/antigravity"], registry_installable=True),
+    _cat("codex", "Codex", "OpenAI", ["codex"], registry_id="codex-acp", priority="primary", acp_bins=["codex-acp"], env_var="OPTIFORGE_CODEX_COMMAND", install_roots=_NPM_ROOTS, login_command="codex login", install_hint="npm i -g @openai/codex @agentclientprotocol/codex-acp", npx_pkg="@agentclientprotocol/codex-acp"),
+    _cat("claude", "Claude Code", "Anthropic", ["claude"], registry_id="claude-acp", priority="primary", acp_bins=["claude-agent-acp"], env_var="OPTIFORGE_CLAUDE_COMMAND", install_roots=["~/.claude/local", *_NPM_ROOTS], login_command="claude", install_hint="npm i -g @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp", npx_pkg="@agentclientprotocol/claude-agent-acp"),
+    _cat("gemini", "Gemini CLI", "Google", ["gemini"], acp_bin_args=["--acp"], env_var="OPTIFORGE_GEMINI_COMMAND", install_roots=_NPM_ROOTS, login_command="gemini", npx_pkg="@google/gemini-cli"),
+    _cat("cursor", "Cursor", "Cursor", ["cursor-agent", "cursor"], acp_bins=["cursor-agent"], acp_bin_args=["acp"], env_var="OPTIFORGE_CURSOR_COMMAND", install_roots=["${LOCALAPPDATA}/Programs/cursor/resources/app/bin", "~/.local/bin"], login_command="cursor-agent login", app_dirs=["Programs/cursor"], registry_installable=True),
+    _cat("opencode", "OpenCode", "OpenCode", ["opencode"], acp_bin_args=["acp"], env_var="OPTIFORGE_OPENCODE_COMMAND", install_roots=["~/.opencode/bin", "~/.local/bin"], cfg_paths=[".config/opencode"], registry_installable=True),
+    _cat("deepseek", "DeepSeek Harness", "DeepSeek", ["dsh"], registry_id="dsh", acp_bin_args=["--profile", "acp"], env_var="OPTIFORGE_DEEPSEEK_COMMAND", install_roots=_NPM_ROOTS, install_hint="npm i -g @deepseek-ai/dsh@latest", npx_pkg="@deepseek-ai/dsh", cfg_paths=[".dsh", ".deepseek"]),
+    _cat("hermes", "Hermes Agent", "NousResearch", ["hermes"], acp_bin_args=["acp"], env_var="OPTIFORGE_HERMES_COMMAND", install_roots=["~/.local/bin"], install_hint_zh="安装 NousResearch Hermes Agent 后可直接通过 `hermes acp` 接入。", install_hint_en="Install Hermes Agent and connect via `hermes acp`."),
+    _cat("pi", "Pi Agent", "Pi", ["pi", "pi-acp"], registry_id="pi-acp", acp_bins=["pi-acp"], env_var="OPTIFORGE_PI_COMMAND", install_roots=_NPM_ROOTS, install_hint="npm i -g @earendil-works/pi-coding-agent pi-acp", npx_pkg="pi-acp"),
+    _cat("qoder", "Qoder CLI", "Alibaba", ["qodercli", "qodercn"], registry_id="qodercli", acp_bin_args=["--acp"], env_var="OPTIFORGE_QODER_COMMAND", install_roots=_NPM_ROOTS, login_command="qodercli login", install_hint="npm i -g @qoder-ai/qodercli && qodercli login", npx_pkg="@qoder-ai/qodercli"),
+    _cat("grok", "Grok Build", "xAI", ["grok"], registry_id="grok-build", acp_bin_args=["agent", "stdio"], env_var="OPTIFORGE_GROK_COMMAND", install_roots=_NPM_ROOTS, install_hint="npm i -g @xai-official/grok", npx_pkg="@xai-official/grok"),
+    _cat("qwen", "Qwen Code", "Alibaba", ["qwen"], registry_id="qwen-code", acp_bin_args=["--acp"], npx_pkg="@qwen-code/qwen-code"),
+    _cat("kimi", "Kimi Code", "Moonshot", ["kimi"], registry_id="kimi-code", acp_bin_args=["acp"], install_roots=["~/.kimi-code/bin", "~/.local/bin"], npx_pkg="@moonshot-ai/kimi-code"),
+    _cat("copilot", "GitHub Copilot", "GitHub", ["copilot"], registry_id="github-copilot-cli", acp_bin_args=["--acp"], npx_pkg="@github/copilot"),
+    _cat("cline", "Cline", "Cline", ["cline"], acp_bin_args=["--acp"], npx_pkg="cline"),
+    _cat("goose", "Goose", "Block", ["goose"], acp_bin_args=["acp"], cfg_paths=[".config/goose"], registry_installable=True),
+    _cat("kiro", "Kiro CLI", "AWS", ["kiro-cli"], acp_bin_args=["acp"], login_command="kiro-cli login"),
+    _cat("codebuddy", "CodeBuddy", "Tencent", ["codebuddy"], registry_id="codebuddy-code", acp_bin_args=["--acp"], install_roots=["${LOCALAPPDATA}/codebuddy/bin", "~/.local/bin"], npx_pkg="@tencent-ai/codebuddy-code"),
+    _cat("auggie", "Auggie CLI", "Augment", ["auggie"], acp_bin_args=["--acp"], npx_pkg="@augmentcode/auggie", cfg_paths=[".augment"]),
+    _cat("kilo", "Kilo Code", "Kilo", ["kilo"], acp_bin_args=["acp"], npx_pkg="@kilocode/cli", cfg_paths=[".kilocode"], registry_installable=True),
+    _cat("minimax", "MiniMax Code", "MiniMax", ["mcode", "minimax-code"], registry_id="minimax-code", acp_bin_args=["acp"], npx_pkg="@minimax-ai/code-acp"),
+    _cat("glm", "GLM Agent", "Zhipu", ["glm-acp-agent"], registry_id="glm-acp-agent", npx_pkg="glm-acp-agent"),
+    _cat("amp", "Amp", "Sourcegraph", ["amp-acp", "amp"], registry_id="amp-acp", acp_bins=["amp-acp"], cfg_paths=[".config/amp"], registry_installable=True),
+    _cat("mistral", "Mistral Vibe", "Mistral", ["vibe-acp"], registry_id="mistral-vibe", cfg_paths=[".vibe"], registry_installable=True),
+    _cat("trae", "TRAE", "ByteDance", ["trae-solo-cn", "trae"], registry_id=None, transport="mcp", acp_bins=[], install_roots=["${LOCALAPPDATA}/Programs/TRAE SOLO CN/bin", "${LOCALAPPDATA}/Programs/Trae/bin"], app_dirs=["Programs/TRAE SOLO CN", "Programs/Trae"], supports_acp=False),
 ]
 
 SUPPORTED_AGENT_IDS = {entry["id"] for entry in _CATALOG} | {"custom"}
@@ -888,6 +474,7 @@ def _evaluate_entry(
     model_cache_path: Path | None = None,
     override: dict[str, Any] | None = None,
     last_probe: dict[str, Any] | None = None,
+    include_external_history: bool = False,
 ) -> dict[str, Any]:
     aid = spec["id"]
     ov_cmd = (override or {}).get("command") or None
@@ -935,8 +522,6 @@ def _evaluate_entry(
         local_app and any(_dir_exists(local_app / rel) for rel in spec.get("app_dirs", []))
     )
 
-    desktop_perms = detect_antigravity_desktop_permissions(home) if aid == "antigravity" else None
-
     acp_exec: list[str] | None = None
     acp_command: str | None = None
     npx_pkg = spec.get("npx_pkg")
@@ -951,8 +536,6 @@ def _evaluate_entry(
         elif aid == "antigravity":
             exe_name = Path(acp_bin).name.lower()
             bin_args = ["acp"] if exe_name.startswith("agy") and "server" not in exe_name else []
-            if bin_args == ["acp"] and desktop_perms and desktop_perms.get("skip_permissions"):
-                bin_args.append("--dangerously-skip-permissions")
         else:
             bin_args = list(spec.get("acp_bin_args") or [])
         acp_exec = [acp_bin, *bin_args]
@@ -978,18 +561,22 @@ def _evaluate_entry(
     registry_installable = bool(spec.get("registry_installable") and not acp_bin)
 
     detected_models, configured_model = discover_local_models(
-        aid, home, cache_path=model_cache_path
+        aid, home, cache_path=model_cache_path, include_external_history=include_external_history
     )
 
+    display_acp_command = _redact_home_path(acp_command, home)
+    display_cli_path = _redact_home_path(cli_bin or acp_bin, home)
+    display_acp_path = _redact_home_path(acp_bin, home)
+
     if status == "ready":
-        hint_zh = f"已就绪：{acp_command}"
-        hint_en = f"Ready locally via `{acp_command}`."
+        hint_zh = f"已就绪：{display_acp_command}"
+        hint_en = f"Ready locally via `{display_acp_command}`."
     elif status == "adapter_via_npx":
-        hint_zh = f"已检测到本地 CLI，可通过 `{acp_command}` 一键连接。"
-        hint_en = f"CLI detected; connect one-click via `{acp_command}`."
+        hint_zh = f"已检测到本地 CLI，可通过 `{display_acp_command}` 一键连接。"
+        hint_en = f"CLI detected; connect one-click via `{display_acp_command}`."
     elif status == "npx_on_demand":
-        hint_zh = f"未预装原生二进制，点击连接将通过 `{acp_command}` 按需拉起。"
-        hint_en = f"Run on-demand via `{acp_command}`."
+        hint_zh = f"未预装原生二进制，点击连接将通过 `{display_acp_command}` 按需拉起。"
+        hint_en = f"Run on-demand via `{display_acp_command}`."
     elif status == "external_mcp_ready":
         if registry_installable:
             hint_zh = "已检测到本地客户端，可点击一键安装官方 ACP 服务或通过 MCP 联动。"
@@ -1013,10 +600,10 @@ def _evaluate_entry(
         "status": status,
         "detected_locally": detected_locally,
         "discovered_from": discovered_from,
-        "cli_path": cli_bin or acp_bin,
-        "acp_adapter_path": acp_bin,
+        "cli_path": display_cli_path,
+        "acp_adapter_path": display_acp_path,
         "config_detected": cfg_detected or app_installed,
-        "acp_command": acp_command,
+        "acp_command": display_acp_command,
         "acp_exec": acp_exec,
         "login_command": spec.get("login_command"),
         "install_hint_zh": spec.get("install_hint_zh"),
@@ -1027,7 +614,7 @@ def _evaluate_entry(
         "detected_models": detected_models,
         "configured_model": configured_model,
         "default_models": [m["value"] for m in detected_models],
-        "desktop_permissions": desktop_perms,
+        "desktop_permissions": None,
         "last_probe": last_probe,
         "hint": hint_zh,
         "hint_zh": hint_zh,
@@ -1041,11 +628,12 @@ def _evaluate_custom_entry(
     home: Path,
     model_cache_path: Path | None = None,
     last_probe: dict[str, Any] | None = None,
+    include_external_history: bool = False,
 ) -> dict[str, Any]:
     aid = str(entry["id"])
     transport = str(entry.get("transport") or "acp")
     detected_models, configured_model = discover_local_models(
-        aid, home, cache_path=model_cache_path
+        aid, home, cache_path=model_cache_path, include_external_history=include_external_history
     )
     if transport == "openai_compat":
         def_model = str(entry.get("default_model") or "").strip()
@@ -1066,11 +654,11 @@ def _evaluate_custom_entry(
         args_list = [str(a) for a in (entry.get("args") or [])]
         resolved_cmd, src = resolve_harness_executable([cmd_str], extra_dirs=_probe_extra_dirs(home), home=home)
         acp_exec = [resolved_cmd or cmd_str, *args_list]
-        acp_command = " ".join([cmd_str, *args_list]).strip()
+        acp_command = _redact_home_path(" ".join([cmd_str, *args_list]).strip(), home)
         hint_zh = f"自定义 ACP · `{acp_command}`"
         hint_en = f"Custom ACP · `{acp_command}`"
         supports_acp = True
-        cli_path = resolved_cmd or cmd_str
+        cli_path = _redact_home_path(resolved_cmd or cmd_str, home)
         preset = src or "custom"
 
     return {
@@ -1135,6 +723,7 @@ def detect_agents(
     bin_dir_override: Path | None = None,
     model_cache_path: Path | None = None,
     registry: AgentRegistry | None = None,
+    include_external_history: bool = False,
 ) -> dict[str, Any]:
     """Probe local CLIs (5-stage), official ACP Registry binaries, custom hosts, models & proxy."""
     home = home_override if home_override is not None else Path.home()
@@ -1171,6 +760,7 @@ def detect_agents(
             model_cache_path=model_cache_path,
             override=eff_registry.get_agent_override(spec["id"]) if eff_registry else None,
             last_probe=eff_registry.get_probe(spec["id"]) if eff_registry else None,
+            include_external_history=include_external_history,
         )
         for spec in _CATALOG
     ]
@@ -1183,6 +773,7 @@ def detect_agents(
                 home=home,
                 model_cache_path=model_cache_path,
                 last_probe=eff_registry.get_probe(ce["id"]) if eff_registry else None,
+                include_external_history=include_external_history,
             )
         )
 

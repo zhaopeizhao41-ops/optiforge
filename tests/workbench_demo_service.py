@@ -64,7 +64,8 @@ class Demo:
 
     # ------------------------------------------------------------- engine
     def start_server(self):
-        from core.workbench_service import EngineWorker, WorkbenchHTTPServer
+        from core.workbench_engine import EngineWorker
+        from tests._v2_test_server import TestWorkbenchV2Server, write_test_service_file
         from tools.collaboration_tools import zemax_design_workflow, zemax_claim_design_task, zemax_update_design_task
         from tools.system_tools import get_current_design_proposal
 
@@ -82,13 +83,19 @@ class Demo:
             "active_project": self.projects.get_active_project_name(), "model_project": PROJECT,
             "proposal_confirmed": get_current_design_proposal().get("user_confirmed_to_simulate") is True,
             "session_identity": self.session}, trace=optics.trace_adapter, analysis=optics.analysis_adapter)
-        self.server = WorkbenchHTTPServer(("127.0.0.1", self.port), self.engine)
-        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": .1}, daemon=True).start()
-        # Credentials for an Agent's server.py (OPTIFORGE_SERVICE_URL / _FILE); temporary workspace only.
-        from core.workbench_service import write_service_file
         self.service_file = self.temp / "service.json"
-        write_service_file(self.server, self.service_file)
+        self.server = TestWorkbenchV2Server(
+            self.engine,
+            port=self.port,
+            output_root=self.temp,
+            demo_mode=True,
+            service_file=self.service_file,
+        ).start()
+        # Credentials for an Agent's server.py (OPTIFORGE_SERVICE_URL / _FILE); temporary workspace only.
+        write_test_service_file(self.server, self.service_file)
         log(f"SIMULATED 工作台：http://127.0.0.1:{self.server.server_port}/  （临时工作区 {self.temp}）")
+        if self.server.bootstrap_token:
+            log(f"SIMULATED 工作台认证入口：http://127.0.0.1:{self.server.server_port}/#bootstrap={self.server.bootstrap_token}")
         log(f"Agent 接入：OPTIFORGE_SERVICE_URL=http://127.0.0.1:{self.server.server_port} "
             f"OPTIFORGE_SERVICE_FILE={self.service_file}")
 

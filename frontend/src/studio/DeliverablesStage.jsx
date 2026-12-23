@@ -488,24 +488,34 @@ export default function DeliverablesStage({ sync, resolvedTheme = 'light', onAsk
                   <span>{catLabel(cat)}</span>
                   <span className="font-mono-tech opacity-70">{items.length}</span>
                 </div>
-                {items.map((item) => (
-                  <button
-                    key={item.rel_path}
-                    type="button"
-                    data-deliverable-file={item.name}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => openPreview(item, targetProject)}
-                    className={`w-full text-left px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 transition-colors ${
-                      selectedFile?.rel_path === item.rel_path ? 'bg-[var(--st-accent-soft)] font-medium' : 'hover:bg-[var(--st-soft)]'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      {fileIcon(item)}
-                      <span className="truncate">{item.name}</span>
-                    </span>
-                    <span className="text-[10px] font-mono-tech text-[var(--st-muted)] flex-shrink-0">{formatBytes(item.size_bytes)}</span>
-                  </button>
-                ))}
+                {items.map((item) => {
+                  const dotIdx = item.name.lastIndexOf('.');
+                  const hasExt = dotIdx > 0 && dotIdx < item.name.length - 1;
+                  const stem = hasExt ? item.name.slice(0, dotIdx) : item.name;
+                  const ext = hasExt ? item.name.slice(dotIdx) : '';
+                  return (
+                    <button
+                      key={item.rel_path}
+                      type="button"
+                      title={item.name}
+                      data-deliverable-file={item.name}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => openPreview(item, targetProject)}
+                      className={`w-full text-left px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 transition-colors ${
+                        selectedFile?.rel_path === item.rel_path ? 'bg-[var(--st-accent-soft)] font-medium' : 'hover:bg-[var(--st-soft)]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        {fileIcon(item)}
+                        <span className="flex items-baseline min-w-0">
+                          <span className="truncate">{stem}</span>
+                          {ext && <span className="flex-shrink-0 font-mono-tech text-[10.5px] opacity-80">{ext}</span>}
+                        </span>
+                      </span>
+                      <span className="text-[10px] font-mono-tech text-[var(--st-muted)] flex-shrink-0">{formatBytes(item.size_bytes)}</span>
+                    </button>
+                  );
+                })}
               </div>
             ))
           )}

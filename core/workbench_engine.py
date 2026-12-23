@@ -714,6 +714,48 @@ class EngineWorker:
             envelope["state"] = state
         return envelope
 
+    def switch_adapters(self, *, registry, metadata=None, trace=None, analysis=None, native_enabled=True, capture=None):
+        """Atomically hot-swap optical engine adapters on the worker thread without restarting HTTP/WS."""
+        def _swap():
+            with self.submit_lock:
+                self.registry = registry
+                self.native_enabled = bool(native_enabled)
+                self.capture = capture
+                self.trace_adapter = trace
+                self.analysis_adapter = analysis
+                self.analysis_enabled = registry is None or analysis is not None
+                fake_session = object()
+                self.metadata = metadata or (native_metadata if registry is None else lambda: {
+                    "active_project": None, "model_project": None, "proposal_confirmed": False,
+                    "session_identity": fake_session, "recovery_error": None,
+                })
+                self.seen_session = None
+                self.uncertainty = None
+                self.observed_model = None
+                self.trace_blocked = None
+                self.trace_pending.clear()
+                self.analysis_pending.clear()
+            current = self.state.read()
+            self.state.publish(
+                metadata={
+                    "active_project": current.get("active_project"),
+                    "model_project": None,
+                    "proposal_confirmed": bool(current.get("proposal_confirmed")),
+                },
+                snapshot=None,
+                validity="unavailable",
+                context_valid=True,
+                replace=True,
+                error=None,
+            )
+            return self.state.read()
+
+        with self.submit_lock:
+            if self.closed:
+                raise RuntimeError("工程服务正在停止")
+            future = self.executor.submit(_swap)
+        return future.result()
+
     def close(self):
         with self.submit_lock:
             if self.closed:

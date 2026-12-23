@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core import design_workflow as f
 from core.workbench_engine import EngineWorker
 from core.workbench_client import WorkbenchClient
-from core.workbench_service import WorkbenchHTTPServer, write_service_file
+from tests._v2_test_server import TestWorkbenchV2Server, write_test_service_file
 from core.workbench_effects import KNOWLEDGE, CONTEXT_READS, CONTEXT_WRITES
 from tools import project_manager as projects
 from tools.system_tools import (
@@ -627,13 +627,11 @@ print(json.dumps(zemax_claim_design_task('test_a','race',1,sys.argv[2],30)))
         }
         engine = EngineWorker(registry, native_enabled=False)
         self.addCleanup(engine.close)
-        server = WorkbenchHTTPServer(("127.0.0.1", 0), engine, model_import=False)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
-        worker.start()
+        server = TestWorkbenchV2Server(engine, model_import=False, output_root=Path(self.temp.name)).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         path = Path(self.temp.name) / "service.json"
-        write_service_file(server, path)
+        write_test_service_file(server, path)
         bridge = WorkbenchClient("http://127.0.0.1:" + str(server.server_port), path)
         first = bridge.call("zemax_design_workflow", {})
         other = engine.call(

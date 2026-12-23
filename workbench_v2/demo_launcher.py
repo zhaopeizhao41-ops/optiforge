@@ -7,6 +7,8 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+from core.optics_math import surface_sag
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -267,18 +269,12 @@ class SimulatedDemoSession:
         ct = float(s1["thickness"])
         sd = max(float(s1["semi_diameter"]), float(s2["semi_diameter"]), 8.0)
 
-        def _sag(r: float, y: float) -> float:
-            if not math.isfinite(r) or r == 0:
-                return 0.0
-            k = (y / r) ** 2
-            return (y * y / r) / (1.0 + math.sqrt(max(0.0, 1.0 - k)))
-
         front_pts = []
         back_pts = []
         for i in range(41):
             y = -sd + (2.0 * sd * i) / 40.0
-            z1 = _sag(r1, y)
-            z2 = ct + _sag(r2, y)
+            z1 = surface_sag(r1, y, out_of_domain="clamp")
+            z2 = ct + surface_sag(r2, y, out_of_domain="clamp")
             front_pts.append((cx + (z1 - ct * 0.5) * scale, cy + y * scale))
             back_pts.append((cx + (z2 - ct * 0.5) * scale, cy + y * scale))
         profile_loop = front_pts + list(reversed(back_pts))
@@ -312,12 +308,6 @@ class SimulatedDemoSession:
         ct = float(s1["thickness"])
         sd = max(float(s1["semi_diameter"]), float(s2["semi_diameter"]), 8.0)
 
-        def _sag(r: float, y: float) -> float:
-            if not math.isfinite(r) or r == 0:
-                return 0.0
-            k = (y / r) ** 2
-            return (y * y / r) / (1.0 + math.sqrt(max(0.0, 1.0 - k)))
-
         lines = [
             "ISO-10303-21;",
             "HEADER;",
@@ -343,8 +333,8 @@ class SimulatedDemoSession:
         eid = 20
         for r_idx, frac in enumerate((0.25, 0.55, 0.82, 1.0)):
             rad = sd * frac
-            zf = _sag(r1, rad)
-            zb = ct + _sag(r2, rad)
+            zf = surface_sag(r1, rad, out_of_domain="clamp")
+            zb = ct + surface_sag(r2, rad, out_of_domain="clamp")
             n_ang = 24
             for k in range(n_ang):
                 ang = (2.0 * math.pi * k) / n_ang
@@ -371,12 +361,6 @@ class SimulatedDemoSession:
         ct = float(s1["thickness"])
         sd = max(float(s1["semi_diameter"]), float(s2["semi_diameter"]), 8.0)
 
-        def _sag(r: float, y: float) -> float:
-            if not math.isfinite(r) or r == 0:
-                return 0.0
-            k = (y / r) ** 2
-            return (y * y / r) / (1.0 + math.sqrt(max(0.0, 1.0 - k)))
-
         n_seg = 32
         n_rad = 8
         tris = []
@@ -394,7 +378,7 @@ class SimulatedDemoSession:
             for i in range(n_rad):
                 y0 = sd * i / n_rad
                 y1 = sd * (i + 1) / n_rad
-                z0, z1 = _sag(r1, y0), _sag(r1, y1)
+                z0, z1 = surface_sag(r1, y0, out_of_domain="clamp"), surface_sag(r1, y1, out_of_domain="clamp")
                 p00 = (y0 * c0, y0 * sn0, z0)
                 p10 = (y1 * c0, y1 * sn0, z1)
                 p11 = (y1 * c1, y1 * sn1, z1)
@@ -407,7 +391,7 @@ class SimulatedDemoSession:
             for i in range(n_rad):
                 y0 = sd * i / n_rad
                 y1 = sd * (i + 1) / n_rad
-                z0, z1 = ct + _sag(r2, y0), ct + _sag(r2, y1)
+                z0, z1 = ct + surface_sag(r2, y0, out_of_domain="clamp"), ct + surface_sag(r2, y1, out_of_domain="clamp")
                 p00 = (y0 * c0, y0 * sn0, z0)
                 p10 = (y1 * c0, y1 * sn0, z1)
                 p11 = (y1 * c1, y1 * sn1, z1)
@@ -417,8 +401,8 @@ class SimulatedDemoSession:
                 else:
                     add_quad(p00, p10, p11, p01)
             # Cylindrical outer rim
-            zf = _sag(r1, sd)
-            zb = ct + _sag(r2, sd)
+            zf = surface_sag(r1, sd, out_of_domain="clamp")
+            zb = ct + surface_sag(r2, sd, out_of_domain="clamp")
             add_quad(
                 (sd * c0, sd * sn0, zf),
                 (sd * c1, sd * sn1, zf),

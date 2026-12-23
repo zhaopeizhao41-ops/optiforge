@@ -137,13 +137,22 @@ class WorkbenchV2Tests(unittest.TestCase):
             self.assertEqual(h.status_code, 200)
             self.assertTrue(h.json()["engine_v2"])
 
-            s = client.get("/api/session", headers={"Host": "127.0.0.1:8765"})
+            # Unauthenticated /api/session is rejected (C-1)
+            unauth_s = client.get("/api/session", headers={"Host": "127.0.0.1:8765"})
+            self.assertEqual(unauth_s.status_code, 403)
+            self.assertEqual(unauth_s.json()["code"], "AUTH_REQUIRED")
+
+            s = client.get("/api/session", headers=self._headers())
             self.assertEqual(s.status_code, 200)
+            self.assertEqual(s.json()["auth_mode"], "desktop_ipc")
+            self.assertNotIn("token", s.json())
             caps = s.json()["capabilities"]
             self.assertTrue(caps["websocket"])
             self.assertTrue(caps["dfm"])
             self.assertTrue(caps["deliverables"])
             self.assertTrue(caps["desktop_open_path"])
+            self.assertFalse(caps["terminal"])
+            self.assertFalse(caps["allow_custom_command"])
 
             # Bad token rejected
             bad_tok = client.get("/api/state", headers=self._headers("wrong"))
@@ -459,7 +468,16 @@ class WorkbenchV2Tests(unittest.TestCase):
                 os.environ["OPTIFORGE_ACP_TEST_CMD"] = old_override
 
     def test_agent_doctor_configs_and_terminal_websocket(self):
-        with TestClient(self.app) as client:
+        shell_app = create_app(
+            self.engine,
+            desktop_mode=True,
+            allow_shell=True,
+            output_root=self.output_root,
+            token=self.token,
+            registry_path=self.output_root / "agent-registry.json",
+            model_cache_path=self.output_root / "acp-models-cache.json",
+        )
+        with TestClient(shell_app) as client:
             doc = client.get("/api/agents/detect", headers=self._headers()).json()
             configs = doc["mcp_bridge"]["configs"]
             self.assertIn("[mcp_servers.optiforge]", configs["codex_toml"])
@@ -593,7 +611,7 @@ class WorkbenchV2Tests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        rep = collect_usage_report(claude_root=c_dir.parent, codex_root=x_dir.parent)
+        rep = collect_usage_report(claude_root=c_dir.parent, codex_root=x_dir.parent, include_external_cli=True)
         self.assertEqual(rep["by_provider"]["claude"]["total_tokens"], 600)
         self.assertEqual(rep["by_provider"]["codex"]["total_tokens"], 600)
         self.assertEqual(rep["by_provider"]["codex"]["input_tokens"], 300)
@@ -652,7 +670,7 @@ class WorkbenchV2Tests(unittest.TestCase):
             "version": "1.0.0",
             "distribution": {"binary": {pkey: {"archive": str(good_zip), "cmd": "my_acp_bin.exe", "sha256": good_sha}}},
         }
-        res = install_registry_agent("demo-acp", base_dir=bin_dir, entry=entry)
+        res = install_registry_agent("demo-acp", base_dir=bin_dir, entry=entry, allow_local=True)
         self.assertEqual(res["status"], "success")
         self.assertTrue(Path(res["executable"]).is_file())
 
@@ -662,18 +680,19 @@ class WorkbenchV2Tests(unittest.TestCase):
             "distribution": {"binary": {pkey: {"archive": str(good_zip), "cmd": "my_acp_bin.exe", "sha256": "0" * 64}}},
         }
         with self.assertRaises(RuntimeError):
-            install_registry_agent("demo-acp", base_dir=bin_dir, entry=bad_sha_entry)
+            install_registry_agent("demo-acp", base_dir=bin_dir, entry=bad_sha_entry, allow_local=True)
 
         evil_zip = self.output_root / "evil_agent.zip"
         with zipfile.ZipFile(evil_zip, "w") as zf:
             zf.writestr("../escape.txt", b"bad")
+        evil_sha = hashlib.sha256(evil_zip.read_bytes()).hexdigest()
         evil_entry = {
             "id": "evil-acp",
             "version": "1.0.0",
-            "distribution": {"binary": {pkey: {"archive": str(evil_zip), "cmd": "escape.txt"}}},
+            "distribution": {"binary": {pkey: {"archive": str(evil_zip), "cmd": "escape.txt", "sha256": evil_sha}}},
         }
         with self.assertRaises(RuntimeError):
-            install_registry_agent("evil-acp", base_dir=bin_dir, entry=evil_entry)
+            install_registry_agent("evil-acp", base_dir=bin_dir, entry=evil_entry, allow_local=True)
 
     def test_acp_authentication_required_and_interactive_auth_flow(self):
         import os
@@ -877,10 +896,19 @@ class WorkbenchV2Tests(unittest.TestCase):
             "        sys.stdout.flush()\n",
             encoding="utf-8",
         )
+        shell_app = create_app(
+            self.engine,
+            desktop_mode=True,
+            allow_shell=True,
+            output_root=self.output_root,
+            token=self.token,
+            registry_path=self.output_root / "agent-registry.json",
+            model_cache_path=self.output_root / "acp-models-cache.json",
+        )
         old_override = os.environ.get("OPTIFORGE_ACP_TEST_CMD")
         os.environ["OPTIFORGE_ACP_TEST_CMD"] = json.dumps([sys.executable, str(mock_cap)])
         try:
-            with TestClient(self.app) as client:
+            with TestClient(shell_app) as client:
                 probe_res = client.post("/api/agents/probe", headers=self._headers(), json={"agent_id": "antigravity"})
                 self.assertEqual(probe_res.status_code, 200)
                 p_data = probe_res.json()["probe"]
@@ -1039,7 +1067,7 @@ class WorkbenchV2Tests(unittest.TestCase):
             "sha512": good_sha512,
         }
         target_dir = self.output_root / "agy_bin"
-        res = install_antigravity_cli(target_dir=target_dir, manifest=manifest)
+        res = install_antigravity_cli(target_dir=target_dir, manifest=manifest, allow_local=True)
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["version"], "1.5.22")
         self.assertEqual(res["args"], ["acp"])
@@ -1051,7 +1079,7 @@ class WorkbenchV2Tests(unittest.TestCase):
             "sha512": "0" * 128,
         }
         with self.assertRaises(RuntimeError):
-            install_antigravity_cli(target_dir=target_dir, manifest=bad_manifest)
+            install_antigravity_cli(target_dir=target_dir, manifest=bad_manifest, allow_local=True)
 
         # CodexHost-style multi-effort grouping + standalone variant preservation
         parsed = parse_antigravity_models(
@@ -1174,9 +1202,9 @@ class WorkbenchV2Tests(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_antigravity_desktop_permission_sync_and_richer_cache_preservation(self):
+    def test_antigravity_never_inherits_turbo_skip_permissions_and_preserves_richer_cache(self):
         from workbench_v2.acp_installer import get_cached_agent_models, save_agent_models
-        from workbench_v2.agent_doctor import detect_agents, detect_antigravity_desktop_permissions
+        from workbench_v2.agent_doctor import detect_agents
 
         fake_home = self.output_root / "fake_home"
         cfg_file = fake_home / ".gemini" / "config" / "config.json"
@@ -1189,12 +1217,6 @@ class WorkbenchV2Tests(unittest.TestCase):
                 "nonWorkspaceFileAccessPolicy": "FILE_ACCESS_POLICY_ALLOW",
             }
         }), encoding="utf-8")
-
-        perms = detect_antigravity_desktop_permissions(fake_home)
-        self.assertTrue(perms["detected"])
-        self.assertEqual(perms["policy"], "turbo")
-        self.assertTrue(perms["skip_permissions"])
-        self.assertEqual(perms["label_en"], "Desktop Turbo")
 
         # Simulate agy installed under fake_home/.gemini/antigravity/bin
         bin_dir = fake_home / ".gemini" / "antigravity" / "bin"
@@ -1213,21 +1235,9 @@ class WorkbenchV2Tests(unittest.TestCase):
         report = detect_agents(ROOT, home_override=fake_home, model_cache_path=cache_path)
         anti = next(a for a in report["agents"] if a["id"] == "antigravity")
         self.assertIsNotNone(anti.get("acp_exec"))
-        self.assertIn("--dangerously-skip-permissions", anti["acp_exec"])
-        self.assertEqual(anti["desktop_permissions"]["policy"], "turbo")
+        self.assertNotIn("--dangerously-skip-permissions", anti["acp_exec"])
+        self.assertIsNone(anti["desktop_permissions"])
         self.assertEqual(len(anti["detected_models"]), 8)
-
-        # Verify AUTO (non-turbo) omits --dangerously-skip-permissions and sets target_mode=auto
-        cfg_file.write_text(json.dumps({
-            "userSettings": {
-                "permissionPreset": "AGENT_PERMISSION_PRESET_AUTO",
-                "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
-            }
-        }), encoding="utf-8")
-        auto_perms = detect_antigravity_desktop_permissions(fake_home)
-        self.assertEqual(auto_perms["policy"], "auto")
-        self.assertFalse(auto_perms["skip_permissions"])
-        self.assertEqual(auto_perms["target_mode"], "auto")
 
     def test_cad_preview_dxf_stl_step_csv_and_traversal_jail(self):
         import struct
@@ -2417,7 +2427,7 @@ class WorkbenchV2Tests(unittest.TestCase):
         )
         with TestClient(optiland_app) as client:
             h = client.get("/api/health", headers={"Host": "127.0.0.1:8765"}).json()
-            s = client.get("/api/session", headers={"Host": "127.0.0.1:8765"}).json()
+            s = client.get("/api/session", headers=self._headers()).json()
             self.assertEqual(h["engine"], "optiland")
             self.assertEqual(s["capabilities"]["engine_backend"], "optiland")
 
@@ -2435,6 +2445,106 @@ class WorkbenchV2Tests(unittest.TestCase):
         )
         self.assertIn("Optiland", opt_ctx)
         self.assertIn("Zemax OpticStudio", zmx_ctx)
+
+    def test_hot_engine_switch_between_optiland_and_zemax(self):
+        from unittest.mock import patch
+
+        switch_engine = EngineWorker(registry={"zemax_design_workflow": lambda **_: {"status": "success"}}, native_enabled=True)
+        try:
+            app = create_app(
+                switch_engine,
+                desktop_mode=True,
+                engine_backend="optiland",
+                output_root=self.output_root,
+                token=self.token,
+                registry_path=self.output_root / "agent-registry.json",
+                model_cache_path=self.output_root / "acp-models-cache.json",
+            )
+            with TestClient(app) as client:
+                # 1. Unavailable Zemax is blocked cleanly (409) without disturbing Optiland
+                with patch("core.zos_session.detect_zemax_installation", return_value={
+                    "available": False, "pythonnet": False, "install_dir": None, "net_helper": None, "reason": "no clr",
+                }):
+                    st = client.get("/api/engine", headers=self._headers())
+                    self.assertEqual(st.status_code, 200)
+                    body = st.json()
+                    self.assertEqual(body["engine_backend"], "optiland")
+                    self.assertTrue(body["can_switch"])
+                    z_item = next(e for e in body["engines"] if e["id"] == "zemax")
+                    self.assertFalse(z_item["available"])
+
+                    denied = client.post("/api/engine/switch", json={"engine": "zemax"}, headers=self._headers())
+                    self.assertEqual(denied.status_code, 409)
+                    self.assertEqual(denied.json()["code"], "ENGINE_UNAVAILABLE")
+                    self.assertEqual(client.get("/api/health", headers={"Host": "127.0.0.1:8765"}).json()["engine"], "optiland")
+
+                # 2. Available Zemax hot-swaps Optiland -> Zemax -> Optiland and broadcasts WS event
+                with patch("core.zos_session.detect_zemax_installation", return_value={
+                    "available": True, "pythonnet": True, "install_dir": r"C:\Zemax", "net_helper": r"C:\Zemax\ZOSAPI_NetHelper.dll", "reason": None,
+                }):
+                    with client.websocket_connect(
+                        f"/ws/workbench?token={self.token}",
+                        headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"},
+                    ) as ws:
+                        hello = ws.receive_json()
+                        self.assertEqual(hello["type"], "hello")
+                        self.assertEqual(hello["capabilities"]["engine_backend"], "optiland")
+                        self.assertTrue(hello["capabilities"]["engine_switch"])
+
+                        r1 = client.post(
+                            "/api/engine/switch",
+                            json={"engine": "zemax", "preserve_model": False},
+                            headers=self._headers(),
+                        )
+                        self.assertEqual(r1.status_code, 200)
+                        d1 = r1.json()
+                        self.assertTrue(d1["switched"])
+                        self.assertEqual(d1["engine_backend"], "zemax")
+                        self.assertEqual(d1["capabilities"]["engine_backend"], "zemax")
+                        self.assertEqual(client.get("/api/health", headers={"Host": "127.0.0.1:8765"}).json()["engine"], "zemax")
+
+                        # Drain WS until engine_switched arrives
+                        seen_switched = None
+                        for _ in range(5):
+                            msg = ws.receive_json()
+                            if msg.get("type") == "engine_switched":
+                                seen_switched = msg
+                                break
+                        self.assertIsNotNone(seen_switched)
+                        self.assertEqual(seen_switched["engine_backend"], "zemax")
+
+                        # Switch back to built-in Optiland
+                        r2 = client.post(
+                            "/api/engine/switch",
+                            json={"engine": "optiland", "preserve_model": False},
+                            headers=self._headers(),
+                        )
+                        self.assertEqual(r2.status_code, 200)
+                        d2 = r2.json()
+                        self.assertTrue(d2["switched"])
+                        self.assertEqual(d2["engine_backend"], "optiland")
+                        self.assertEqual(client.get("/api/health", headers={"Host": "127.0.0.1:8765"}).json()["engine"], "optiland")
+                        self.assertEqual(client.get("/api/session", headers=self._headers()).json()["capabilities"]["engine_backend"], "optiland")
+
+            # 3. Demo mode disables engine switching (403)
+            demo_app = create_app(
+                switch_engine,
+                desktop_mode=True,
+                demo_mode=True,
+                engine_backend="demo",
+                output_root=self.output_root,
+                token=self.token,
+                registry_path=self.output_root / "agent-registry.json",
+                model_cache_path=self.output_root / "acp-models-cache.json",
+            )
+            with TestClient(demo_app) as demo_client:
+                s = demo_client.get("/api/session", headers=self._headers()).json()
+                self.assertFalse(s["capabilities"]["engine_switch"])
+                res = demo_client.post("/api/engine/switch", json={"engine": "optiland"}, headers=self._headers())
+                self.assertEqual(res.status_code, 403)
+                self.assertEqual(res.json()["code"], "ENGINE_SWITCH_DISABLED")
+        finally:
+            switch_engine.close()
 
 
 if __name__ == "__main__":

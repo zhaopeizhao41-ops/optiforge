@@ -211,7 +211,7 @@ class _MFEProxy:
             if key == "AXCL":
                 if self._waves.NumberOfWavelengths < 2:
                     return 0.0
-                from optiland.analysis import ChromaticFocalShift
+                from core.optics_kernel.analysis import ChromaticFocalShift
 
                 wls = [self._waves.GetWavelength(i).Wavelength for i in range(1, self._waves.NumberOfWavelengths + 1)]
                 lo, hi = min(wls), max(wls)

@@ -12,6 +12,7 @@ import { MtfCurveIcon, WavefrontMarkIcon } from './OpticalIcons.jsx';
 import { useLocale } from './i18n.js';
 import { buildGlassMapOption, computeOpticalTelemetry, isSimulatedEngine, powerScaleToInverseMeters, resolveEngineBadge } from './optical-metrics.js';
 import { localizeVerdictCriteria } from './analysis-comparison.js';
+import { fmtMetric as fmt, fmtStrehl } from './format-num.js';
 import {
   CRAMERI_VIK_GRADIENT,
   WAVE_COLORS_DARK,
@@ -31,22 +32,6 @@ const ANALYSIS_NAMES_EN = {
   spot: 'Spot Diagram',
   ray_fan: 'Ray Aberration',
   field_curvature: 'Field Curvature & Distortion',
-};
-
-const fmt = (v) => {
-  if (v === null || v === undefined) return '—';
-  const n = Number(v);
-  if (!Number.isFinite(n)) return '—';
-  if (n === 0) return '0';
-  if (Math.abs(n) < 0.0001) return n.toExponential(2);
-  return n.toLocaleString(undefined, { maximumSignificantDigits: 4 });
-};
-
-const fmtStrehl = (v) => {
-  if (v === null || v === undefined) return '—';
-  const n = Number(v);
-  if (!Number.isFinite(n)) return '—';
-  return n < 0.001 ? '< 0.001' : n.toFixed(3);
 };
 
 function WavefrontViewer({ item, fields, field, onSelectField, isDark }) {
@@ -1021,7 +1006,7 @@ export default function AnalysisStage({
                       </div>
                       <span
                         data-testid="analysis-engine-badge"
-                        className={`badge-status flex-shrink-0 ${analysisEngineBadge.tone === 'pass' ? 'badge-pass' : analysisEngineBadge.tone === 'warn' ? 'badge-warn' : 'badge-info'}`}
+                        className={`badge-status flex-shrink-0 ${analysisEngineBadge.tone === 'pass' ? 'badge-pass' : analysisEngineBadge.tone === 'blue' ? 'badge-blue' : analysisEngineBadge.tone === 'warn' ? 'badge-warn' : 'badge-info'}`}
                       >
                         {analysisEngineBadge.label}
                       </span>

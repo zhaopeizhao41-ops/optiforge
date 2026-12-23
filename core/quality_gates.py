@@ -36,6 +36,7 @@ import math
 from typing import Dict, Any, List, Callable, Tuple
 from core.zos_session import ZOSSession
 from core.editor_cells import read_cell
+from core.optics_math import surface_sag
 
 
 # ==============================================================================
@@ -379,17 +380,6 @@ def check_manufacturability() -> Tuple[bool, List[str], List[str]]:
             return float("nan")
         return out if math.isfinite(out) else float("nan")
 
-    def _sag(radius: float, y: float) -> float:
-        """Signed sagitta, matching OpticalRuleCheck.compute_edge_thickness (positive for R > 0).
-
-        A hyper-hemispheric surface (|y| >= |R|) has no finite sag; return 0 rather than
-        raise, since the shape itself is reported by the hemisphere rule.
-        """
-        if radius == 0 or not math.isfinite(radius) or abs(y) >= abs(radius):
-            return 0.0
-        sign = 1.0 if radius > 0 else -1.0
-        return radius - sign * math.sqrt(radius * radius - y * y)
-
     for i in range(1, lde.NumberOfSurfaces - 1):
         surf = lde.GetSurfaceAt(i)
         material = str(surf.Material).strip()
@@ -407,7 +397,7 @@ def check_manufacturability() -> Tuple[bool, List[str], List[str]]:
 
         # Edge thickness at the blanked diameter (CA + 1 mm), the value a shop quotes.
         semi_prime = semi + 0.5
-        et = ct - _sag(r1, semi_prime) + (_sag(r2, semi_prime) if math.isfinite(r2) else 0.0)
+        et = ct - surface_sag(r1, semi_prime) + (surface_sag(r2, semi_prime) if math.isfinite(r2) else 0.0)
         if et < MIN_EDGE_THICKNESS_MM:
             warnings.append(
                 f"Surface {i} ({material}) edge thickness {et:.2f} mm at the {2 * semi_prime:.1f} mm "
@@ -433,12 +423,12 @@ def check_manufacturability() -> Tuple[bool, List[str], List[str]]:
                 f"concentric radii or re-split the power."
             )
 
-        # Concentric radii: how much material must come off while centering?
+        # Concentric radii: exact separation between curvature centers C1 = R1, C2 = CT + R2 -> |R1 - R2 - CT|.
         if math.isfinite(r2) and r1 != 0 and r2 != 0 and (r1 > 0) == (r2 > 0):
-            margin = abs(r1 - r2 - ct) if r1 > 0 else abs(r1 - r2 + ct)
+            margin = abs(r1 - r2 - ct)
             if margin < CONCENTRICITY_MIN_MM:
                 warnings.append(
-                    f"Surface {i} ({material}) concentricity |R1 - R2 -/+ CT| = {margin:.2f} mm < "
+                    f"Surface {i} ({material}) concentricity |R1 - R2 - CT| = {margin:.2f} mm < "
                     f"{CONCENTRICITY_MIN_MM} mm: centering has to remove a lot of material to fix "
                     f"surface-to-surface decentering. FIX: make the radii less concentric."
                 )
@@ -453,10 +443,10 @@ def check_manufacturability() -> Tuple[bool, List[str], List[str]]:
                     f"{HEMISPHERIC_RADIUS_RATIO} x diameter ({dia:.2f} mm): a hemispheric bowl is "
                     f"very hard to grind and polish. FIX: increase |R| or split the element."
                 )
-            elif 0 < abs(_sag(radius, semi)) <= NEAR_FLAT_SAG_MM:
+            elif 0 < abs(surface_sag(radius, semi)) <= NEAR_FLAT_SAG_MM:
                 warnings.append(
                     f"Surface {i} ({material}, {label} face) has a sag of "
-                    f"{abs(_sag(radius, semi)) * 1000:.1f} um: effectively a flat, which is as hard "
+                    f"{abs(surface_sag(radius, semi)) * 1000:.1f} um: effectively a flat, which is as hard "
                     f"to make as a deep curve because the radius cannot be verified against a test "
                     f"plate. FIX: make it truly flat (radius = inf) or give it real curvature."
                 )
@@ -544,32 +534,6 @@ def run_quality_gates(enforce_warnings: bool = False) -> Dict[str, Any]:
         "message": f"Design passed all {len(QUALITY_GATES)} quality gates" +
                   (f" with {len(all_warnings)} warning(s)." if has_warnings else "."),
     }
-
-
-def print_gate_report(result: Dict[str, Any]) -> None:
-    """Pretty-print quality gate results."""
-    print("\n" + "="*70)
-    print("QUALITY GATES REPORT")
-    print("="*70)
-    print(f"Gates run: {result['gates_run']}")
-    print(f"Status: {result['status'].upper()}")
-
-    if result.get("issues"):
-        print(f"\n✗ CRITICAL ISSUES ({len(result['issues'])}):")
-        for issue in result["issues"]:
-            print(f"  - {issue}")
-
-    if result.get("warnings"):
-        print(f"\n⚠ WARNINGS ({len(result['warnings'])}):")
-        for warning in result["warnings"]:
-            print(f"  - {warning}")
-
-    if result["passed"]:
-        print("\n✓ Design passed quality gates and can be saved.")
-    else:
-        print("\n✗ Design FAILED quality gates. Fix issues above before saving.")
-
-    print("="*70)
 
 
 def run_quality_gates_on_snapshot(

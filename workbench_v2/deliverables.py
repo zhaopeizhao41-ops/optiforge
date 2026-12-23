@@ -7,6 +7,7 @@ from typing import Any
 
 MAX_PREVIEW_BYTES = 16 * 1024 * 1024
 CATEGORIES = ("cad", "drawings", "optomech", "reports", "rfq", "out")
+_FORBIDDEN_PROJECT_DIRS = frozenset({"workbench_service"})
 PREVIEW_KINDS = {
     ".png": "image",
     ".jpg": "image",
@@ -42,9 +43,17 @@ class DeliverableError(Exception):
 def _project_root(output_root: Path, project_name: str | None) -> Path:
     if not project_name or any(sep in project_name for sep in ("/", "\\", "..")):
         raise DeliverableError("DELIVERABLE_PROJECT_INVALID", "请先激活有效的工程项目", 400)
+    clean_name = project_name.strip()
+    if not clean_name or clean_name.startswith(".") or clean_name.lower() in _FORBIDDEN_PROJECT_DIRS:
+        raise DeliverableError("DELIVERABLE_PROJECT_FORBIDDEN", "禁止访问内部或隐藏目录", 403)
     base = output_root.resolve()
-    target = (base / project_name).resolve()
-    if not target.is_relative_to(base) or target == base:
+    target = (base / clean_name).resolve()
+    if (
+        not target.is_relative_to(base)
+        or target == base
+        or target.name.startswith(".")
+        or target.name.lower() in _FORBIDDEN_PROJECT_DIRS
+    ):
         raise DeliverableError("DELIVERABLE_PROJECT_INVALID", "工程路径越界", 403)
     return target
 
@@ -69,7 +78,8 @@ def list_deliverables(output_root: Path, project_name: str | None) -> dict[str, 
             if not resolved.is_relative_to(project_dir):
                 continue
             rel = resolved.relative_to(project_dir).as_posix()
-            if rel.startswith("recovery/"):
+            rel_parts = Path(rel).parts
+            if rel.startswith("recovery/") or any(p.startswith(".") or p.lower() in _FORBIDDEN_PROJECT_DIRS for p in rel_parts):
                 continue
             stat = resolved.stat()
             ext = resolved.suffix.lower()
@@ -101,7 +111,7 @@ def list_deliverable_projects(output_root: Path) -> dict[str, Any]:
 
     projects: list[dict[str, Any]] = []
     for entry in base.iterdir():
-        if not entry.is_dir() or entry.name.startswith("."):
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name.lower() in _FORBIDDEN_PROJECT_DIRS:
             continue
         resolved = entry.resolve()
         if not resolved.is_relative_to(base):
@@ -146,7 +156,14 @@ def list_deliverable_projects(output_root: Path) -> dict[str, Any]:
 
 def read_deliverable_file(output_root: Path, project_name: str | None, rel_path: str) -> tuple[bytes, str, str]:
     project_dir = _project_root(output_root, project_name)
-    if not rel_path or "\\" in rel_path or rel_path.startswith("/") or ".." in Path(rel_path).parts:
+    rel_parts = Path(rel_path).parts if rel_path else ()
+    if (
+        not rel_path
+        or "\\" in rel_path
+        or rel_path.startswith("/")
+        or ".." in rel_parts
+        or any(p.startswith(".") or p.lower() in _FORBIDDEN_PROJECT_DIRS for p in rel_parts)
+    ):
         raise DeliverableError("DELIVERABLE_PATH_INVALID", "非法交付物路径", 403)
     target = (project_dir / rel_path).resolve()
     if not target.is_relative_to(project_dir) or not target.is_file():

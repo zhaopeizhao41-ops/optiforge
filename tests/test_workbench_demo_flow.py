@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+import urllib.error
 import urllib.request
 
 sys.dont_write_bytecode = True
@@ -29,7 +30,11 @@ class DemoFlowTests(unittest.TestCase):
         cls.demo.confirm()
         cls.demo.stages()
         cls.url = f"http://127.0.0.1:{cls.demo.server.server_port}"
-        with urllib.request.urlopen(cls.url + "/api/session") as response:
+        session_req = urllib.request.Request(
+            cls.url + "/api/session",
+            headers={"X-OptiForge-Bootstrap": cls.demo.server.bootstrap_token},
+        )
+        with urllib.request.urlopen(session_req) as response:
             cls.token = json.load(response)["token"]
 
     @classmethod
@@ -97,6 +102,9 @@ class DemoFlowTests(unittest.TestCase):
     def test_demo_used_an_isolated_workspace(self):
         self.assertFalse(Path(self.demo.temp).resolve().is_relative_to((ROOT / "output").resolve()))
         self.assertTrue((Path(self.demo.temp) / ".design-workflow.sqlite3").is_file())
+        with self.assertRaises(urllib.error.HTTPError) as unauth:
+            urllib.request.urlopen(self.url + "/api/session")
+        self.assertEqual(unauth.exception.code, 403)
 
 
 class OpticsSanityTests(unittest.TestCase):

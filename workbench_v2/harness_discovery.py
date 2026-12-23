@@ -72,8 +72,6 @@ def _npm_global_dir(env: Mapping[str, str] | None = None) -> Path | None:
             return p
     appdata = _env_ci(eff_env, "APPDATA")
     candidates = [
-        Path("D:/NODE/node_global"),
-        Path("D:/npm_global"),
         (Path(appdata) / "npm") if appdata else None,
     ]
     for candidate in candidates:
@@ -133,8 +131,6 @@ def version_manager_bin_dirs(
         if pnpm_home:
             add_dir(Path(pnpm_home))
         add_dir(Path(localapp) / "pnpm")
-        add_dir(Path("D:/NODE/node_global"))
-        add_dir(Path("D:/npm_global"))
         add_dir(Path(appdata) / "npm")
         add_dir(home / "scoop" / "shims")
         add_dir(Path(localapp) / "Microsoft" / "WinGet" / "Links")
@@ -395,6 +391,76 @@ def merge_no_proxy(existing: str | None) -> str:
     return ",".join(tokens)
 
 
+_SCRUB_EXACT_ENV_KEYS = frozenset({
+    "OPTIFORGE_SESSION_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "NPM_TOKEN",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "STRIPE_API_KEY",
+    "STRIPE_SECRET_KEY",
+    "SLACK_TOKEN",
+    "SLACK_BOT_TOKEN",
+    "TELEGRAM_BOT_TOKEN",
+    "TWILIO_AUTH_TOKEN",
+    "SENDGRID_API_KEY",
+    "CLOUDFLARE_API_TOKEN",
+    "DIGITALOCEAN_ACCESS_TOKEN",
+    "HEROKU_API_KEY",
+    "VERCEL_TOKEN",
+    "NETLIFY_AUTH_TOKEN",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "KUBECONFIG",
+    "VAULT_TOKEN",
+    "OP_SERVICE_ACCOUNT_TOKEN",
+    "ONEPASSWORD_TOKEN",
+    "SENTRY_AUTH_TOKEN",
+})
+
+_SCRUB_ENV_PREFIXES = (
+    "AWS_",
+    "AZURE_",
+    "GCP_",
+    "PYPI_",
+    "TWINE_",
+    "DOCKER_",
+    "NPM_CONFIG__AUTH",
+    "CI_JOB_TOKEN",
+    "GITLAB_",
+    "BITBUCKET_",
+    "CIRCLE_",
+    "TRAVIS_",
+    "JENKINS_",
+    "TERRAFORM_",
+    "TF_VAR_",
+    "PULUMI_",
+    "DATADOG_",
+)
+
+_CMD_BATCH_META_CHARS = frozenset("&|<>^%!\r\n\x00")
+
+
+def _is_scrubbed_env_key(key: str) -> bool:
+    up = str(key or "").strip().upper()
+    if not up:
+        return True
+    if up in _SCRUB_EXACT_ENV_KEYS:
+        return True
+    return any(up.startswith(prefix) for prefix in _SCRUB_ENV_PREFIXES)
+
+
+def scrub_child_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of ``base_env`` with unrelated host secret credentials removed."""
+    src = base_env if base_env is not None else os.environ
+    return {k: v for k, v in src.items() if not _is_scrubbed_env_key(k)}
+
+
 def build_child_env(
     base_env: Mapping[str, str] | None = None,
     *,
@@ -405,13 +471,13 @@ def build_child_env(
     node_path: str | None = None,
     extra_path_dirs: list[Path] | None = None,
 ) -> dict[str, str]:
-    """Construct child subprocess environment with proxy injection and Node/executable PATH completion."""
-    child_env = dict(base_env if base_env is not None else os.environ)
+    """Construct child subprocess environment with secret scrubbing, proxy injection, and PATH completion."""
+    child_env = scrub_child_env(base_env)
     is_win = _is_windows()
 
     if extra_env:
         for k, v in extra_env.items():
-            if k and v is not None:
+            if k and v is not None and str(k).strip().upper() != "OPTIFORGE_SESSION_TOKEN":
                 child_env[str(k)] = str(v)
 
     # Clear AppImage loader env if inherited on Linux desktop launches
@@ -477,7 +543,13 @@ def wrap_windows_command(cmd: list[str]) -> list[str]:
         return cmd
     lower = cmd[0].lower()
     if lower.endswith((".cmd", ".bat")):
+        for arg in cmd:
+            if any(ch in str(arg) for ch in _CMD_BATCH_META_CHARS):
+                raise ValueError(f"Unsafe shell metacharacter rejected in Windows batch argument: {arg!r}")
         return ["cmd.exe", "/d", "/s", "/c", *cmd]
     if lower.endswith(".ps1"):
+        for arg in cmd:
+            if any(ch in str(arg) for ch in ("\r", "\n", "\x00")):
+                raise ValueError(f"Unsafe control character rejected in PowerShell script argument: {arg!r}")
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", *cmd]
     return cmd

@@ -1,67 +1,11 @@
 import React, { useMemo, useRef, useState, useLayoutEffect } from 'react';
-import { motion } from 'motion/react';
-import { Activity, RefreshCw, SlidersHorizontal } from 'lucide-react';
-import { Button, Modal, useBox } from './ui.jsx';
-import { SurfacePicker } from './SurfacePicker.jsx';
+import { Button, useBox } from './ui.jsx';
 import { projection } from './workbench-trace.js';
 import { wheelZoom, SceneDrag, frameBounds } from './workbench-camera.js';
 import { fieldColor } from './studio/echarts-options.js';
 import './workbench-trace.css';
 
 const colors = ['#c33f46', '#198868', '#bf841a', '#3974c5', '#bd5291', '#268f9c', '#9a722e', '#64852e', '#9a5e49'];
-export function TraceControls({ trace, model, layout }) {
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [detailsOpen, setDetailsOpen] = useState(false);
-  const settings = trace.settings;
-  if (!settings || !model) return null;
-  const toggle = (name, index, max) => {
-    const values = settings[name];
-    const next = values.includes(index) ? values.filter(v=>v!==index) : values.length < max ? [...values,index] : values;
-    if (next.length) trace.setSettings({ ...settings, [name]: next });
-  };
-  const labels = { waiting: '准备追迹', queued: '追迹排队中', running: '正在追迹', unknown: '结果待核对', failed: '追迹未完成' };
-  const count = trace.result?.counts;
-  const issues = [...new Set([...(layout?.issues || []), ...(layout?.validation_issues || [])])];
-  return <>
-    <div className="trace-toolbar">
-      <Button className="trace-toggle" aria-pressed={trace.enabled} onClick={()=>trace.enable(!trace.enabled)}>
-        <span className="trace-switch"><motion.span animate={{ x: trace.enabled ? 14 : 0 }} /></span>显示光线
-      </Button>
-      {trace.enabled && <>
-        <Button onClick={()=>setSettingsOpen(true)} aria-label="追迹设置"><SlidersHorizontal size={16} /><span>设置</span></Button>
-      </>}
-      <Button className="trace-info-button" onClick={()=>setDetailsOpen(true)} aria-label="光路详情">
-        <Activity size={16} /><span>光路详情</span>{(issues.length>0||trace.error)&&<span className="trace-info-dot" />}
-      </Button>
-    </div>
-    {trace.enabled && trace.message && <div className="trace-status" role="status" aria-live="polite">{trace.message}</div>}
-    {settingsOpen && <Modal title="光线追迹" className="trace-settings-dialog" onClose={()=>setSettingsOpen(false)}>
-      <h3>视场</h3><div className="trace-options">{(model.trace_fields || model.fields).filter(f=>!f.ignore&&f.is_active!==false).map(f=><Button key={f.index}
-        aria-pressed={settings.fields.includes(f.index)} onClick={()=>toggle('fields',f.index,9)}>F{f.index} · {f.x}, {f.y}</Button>)}</div>
-      <h3>波长</h3><div className="trace-options">{model.wavelengths.map(w=><Button key={w.index} aria-pressed={settings.wavelengths.includes(w.index)} onClick={()=>toggle('wavelengths',w.index,3)}>{w.wavelength_um} μm{w.is_primary ? ' · 主' : ''}</Button>)}</div>
-      <h3>光瞳采样</h3><SurfacePicker label="光瞳采样数量" value={settings.pupil_count} onChange={n=>trace.setSettings({...settings,pupil_count:n})} options={[3,5,9].map(value=>({value,label:`${value} 条 / 视场 / 波长`}))} />
-      <p>从 S1 追迹至像面</p>
-      {trace.settingsAdjusted && <p role="status">视场或波长表已更新，已采用当前模型中的可用项</p>}
-      <Button className="studio-modal-done" onClick={()=>setSettingsOpen(false)}>完成</Button>
-    </Modal>}
-    {detailsOpen && <Modal title="光路详情" className="trace-details-dialog" onClose={()=>setDetailsOpen(false)}>
-      {trace.enabled && <>
-        {count ? <div className="trace-result-counts">{[['到达像面',count.complete],['截光',count.vignetted],['错误',count.error]].map(([label,value])=><div key={label}><strong>{value}</strong><span>{label}</span></div>)}</div>
-          : <p className="trace-dialog-status" role="status">{trace.blocked || trace.error || labels[trace.status] || '等待可追迹模型'}</p>}
-        <Button className="trace-rerun" onClick={trace.retry} disabled={Boolean(trace.blocked)||['running','queued'].includes(trace.status)}><RefreshCw size={16} />重新追迹</Button>
-      </>}
-      {trace.result && <>
-      <p>{trace.result.elapsed_ms.toFixed(0)} ms · {trace.result.counts.total} 条 · {trace.result.units}</p>
-      {trace.result.counts.both > 0 && <p>{trace.result.counts.both} 条同时报告错误和截光，两项统计重叠</p>}
-      <div className="trace-diagnostics">{trace.result.rays.filter(r=>r.termination.kind!=='complete').map(r=><p key={r.id}>
-        F{r.field.index} · {r.wavelength_um} μm · Px {r.px}, Py {r.py}：{r.termination.kind==='vignetted'?'截光':'追迹错误'}，首见 S{r.termination.first_observed_surface}，错误码 {r.termination.error_code} / 渐晕码 {r.termination.vignette_code}
-      </p>)}{trace.result.counts.complete===trace.result.counts.total && <p>全部采样光线到达像面</p>}</div></>}
-      <h3>截面显示</h3><p>{layout?.status==='ready' ? layout.source==='zemax-primary-sag' ? 'Zemax 主矢高与机械半口径' : layout.source==='derived-display-aperture' ? '处方截面 · 半口径为显示推导值（未写入模型）' : '处方截面' : '当前轮廓不可用'}</p>
-      {issues.length>0&&<div className="trace-diagnostics"><h3>几何检查</h3>{issues.map((issue,i)=><p key={i}>{issue}</p>)}</div>}
-      {!trace.enabled&&<p>开启“显示光线”后读取真实追迹结果</p>}
-    </Modal>}
-  </>;
-}
 
 export function NativeScene({
   layout,

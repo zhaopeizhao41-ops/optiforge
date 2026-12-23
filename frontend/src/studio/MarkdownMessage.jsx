@@ -147,7 +147,7 @@ function InlineTokens({ tokens }) {
             key={idx}
             href={tok.href}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="underline decoration-[var(--st-muted)]/60 underline-offset-2 hover:decoration-[var(--st-text)] text-[var(--st-text)] transition-colors"
           >
             {tok.text}

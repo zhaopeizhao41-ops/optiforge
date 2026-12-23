@@ -14,7 +14,7 @@ import {
 
 const PANEL_EASE = [0.22, 1, 0.36, 1];
 
-export function ShimmerText({ children, active = true, className = '' }) {
+function ShimmerText({ children, active = true, className = '' }) {
   return (
     <span className={`${active ? 'studio-shimmer-text' : ''} ${className}`}>
       {children}
@@ -226,9 +226,10 @@ export function ToolExecutionTimeline({ toolCalls = [], locale = 'zh' }) {
   );
 }
 
-function fmtTok(n) {
+export function fmtTok(n, empty = '') {
   const num = Number(n || 0);
-  if (!Number.isFinite(num) || num <= 0) return '';
+  if (!Number.isFinite(num) || num <= 0) return empty;
+  if (num >= 1_000_000_000) return `${(num / 1_000_000_000).toFixed(2)}B`;
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
   if (num >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
   return String(Math.round(num));

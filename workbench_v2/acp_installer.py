@@ -10,8 +10,10 @@ from pathlib import Path
 import platform
 import shutil
 import stat
+import sys
 import tarfile
 from typing import Any
+from urllib.parse import urlparse
 import urllib.request
 import zipfile
 
@@ -80,13 +82,43 @@ def fetch_registry_agent(registry_id: str, timeout: float = 15.0) -> dict[str, A
     raise RuntimeError(f"Agent `{registry_id}` not found in ACP Registry.")
 
 
+def _fetch_package_bytes(
+    source_url: str,
+    *,
+    timeout: float,
+    user_agent: str,
+    allow_local: bool = False,
+) -> bytes:
+    raw = str(source_url or "").strip()
+    if not raw:
+        raise RuntimeError("Package download URL is empty.")
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        if not parsed.netloc:
+            raise RuntimeError(f"Invalid HTTPS URL: {raw}")
+        req = urllib.request.Request(raw, headers={"User-Agent": user_agent})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    if allow_local and not raw.startswith("\\\\") and scheme not in {"http", "file", "ftp"}:
+        local_src = Path(raw)
+        if local_src.is_file():
+            return local_src.read_bytes()
+    raise RuntimeError(f"Refused non-HTTPS package URL (local/UNC/plain HTTP disallowed): {raw}")
+
+
 def _safe_extract_zip(blob: bytes, target_dir: Path) -> None:
     root_resolved = target_dir.resolve()
     with zipfile.ZipFile(io.BytesIO(blob)) as zf:
         for info in zf.infolist():
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise RuntimeError(f"Unsafe zip symlink rejected: {info.filename}")
             rel = info.filename
             if not rel or rel.endswith("/"):
                 continue
+            if rel.startswith(("/", "\\")) or ".." in Path(rel).parts:
+                raise RuntimeError(f"Unsafe zip path outside target dir: {rel}")
             dest = (target_dir / rel).resolve()
             if not dest.is_relative_to(root_resolved):
                 raise RuntimeError(f"Unsafe zip path outside target dir: {rel}")
@@ -97,10 +129,24 @@ def _safe_extract_tar_gz(blob: bytes, target_dir: Path) -> None:
     root_resolved = target_dir.resolve()
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
         for member in tf.getmembers():
-            dest = (target_dir / member.name).resolve()
+            if (
+                member.issym()
+                or member.islnk()
+                or member.isdev()
+                or member.isfifo()
+                or not (member.isfile() or member.isdir())
+            ):
+                raise RuntimeError(f"Unsafe tar member type rejected: {member.name}")
+            name = member.name
+            if not name or name.startswith(("/", "\\")) or ".." in Path(name).parts:
+                raise RuntimeError(f"Unsafe tar path outside target dir: {name}")
+            dest = (target_dir / name).resolve()
             if not dest.is_relative_to(root_resolved):
-                raise RuntimeError(f"Unsafe tar path outside target dir: {member.name}")
-        tf.extractall(target_dir)
+                raise RuntimeError(f"Unsafe tar path outside target dir: {name}")
+        if sys.version_info >= (3, 12):
+            tf.extractall(target_dir, filter="data")
+        else:
+            tf.extractall(target_dir)
 
 
 def antigravity_cli_manifest_url() -> str:
@@ -129,6 +175,7 @@ def install_antigravity_cli(
     target_dir: Path | None = None,
     manifest: dict[str, Any] | None = None,
     timeout: float = 120.0,
+    allow_local: bool = False,
 ) -> dict[str, Any]:
     """Download, SHA-512 verify, and install the official Google Antigravity `agy` CLI."""
     if manifest is None:
@@ -143,21 +190,21 @@ def install_antigravity_cli(
     dl_url = str(manifest["url"])
     expected_sha512 = str(manifest.get("sha512") or "").strip().lower()
     version = str(manifest.get("version") or "")
+    if not expected_sha512:
+        raise RuntimeError("Refusing to install `agy` CLI without a required SHA-512 digest.")
 
-    local_src = Path(dl_url)
-    if local_src.is_file():
-        blob = local_src.read_bytes()
-    else:
-        req = urllib.request.Request(dl_url, headers={"User-Agent": "OptiForge-Studio/3.2"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            blob = resp.read()
+    blob = _fetch_package_bytes(
+        dl_url,
+        timeout=timeout,
+        user_agent="OptiForge-Studio/3.2",
+        allow_local=allow_local,
+    )
 
-    if expected_sha512:
-        actual_sha512 = hashlib.sha512(blob).hexdigest().lower()
-        if actual_sha512 != expected_sha512:
-            raise RuntimeError(
-                f"SHA-512 verification failed for `agy` CLI: expected {expected_sha512}, got {actual_sha512}."
-            )
+    actual_sha512 = hashlib.sha512(blob).hexdigest().lower()
+    if actual_sha512 != expected_sha512:
+        raise RuntimeError(
+            f"SHA-512 verification failed for `agy` CLI: expected {expected_sha512}, got {actual_sha512}."
+        )
 
     dest_dir = Path(target_dir) if target_dir is not None else default_antigravity_cli_dir()
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -187,10 +234,11 @@ def install_registry_agent(
     base_dir: Path | None = None,
     entry: dict[str, Any] | None = None,
     timeout: float = 120.0,
+    allow_local: bool = False,
 ) -> dict[str, Any]:
     """Download, SHA-256 verify, and safely extract a binary ACP Registry package."""
     if registry_id == "antigravity-acp" and entry is None and base_dir is None:
-        return install_antigravity_cli(timeout=timeout)
+        return install_antigravity_cli(timeout=timeout, allow_local=allow_local)
     agent_entry = entry if entry is not None else fetch_registry_agent(registry_id)
     bin_map = (agent_entry.get("distribution") or {}).get("binary") or {}
     pkey = platform_key()
@@ -200,23 +248,23 @@ def install_registry_agent(
 
     archive_url = str(dist["archive"])
     expected_sha = str(dist.get("sha256") or "").strip().lower()
+    if not expected_sha:
+        raise RuntimeError(f"Refusing to install `{registry_id}` without a required SHA-256 digest.")
     raw_cmd = str(dist["cmd"]).lstrip("./").lstrip(".\\")
     cmd_args = [str(a) for a in (dist.get("args") or [])]
 
-    local_candidate = Path(archive_url)
-    if local_candidate.is_file():
-        blob = local_candidate.read_bytes()
-    else:
-        req = urllib.request.Request(archive_url, headers={"User-Agent": "OptiForge-Studio/3.1"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            blob = resp.read()
+    blob = _fetch_package_bytes(
+        archive_url,
+        timeout=timeout,
+        user_agent="OptiForge-Studio/3.1",
+        allow_local=allow_local,
+    )
 
-    if expected_sha:
-        actual_sha = hashlib.sha256(blob).hexdigest().lower()
-        if actual_sha != expected_sha:
-            raise RuntimeError(
-                f"SHA-256 verification failed for `{registry_id}`: expected {expected_sha}, got {actual_sha}."
-            )
+    actual_sha = hashlib.sha256(blob).hexdigest().lower()
+    if actual_sha != expected_sha:
+        raise RuntimeError(
+            f"SHA-256 verification failed for `{registry_id}`: expected {expected_sha}, got {actual_sha}."
+        )
 
     root_dir = base_dir or DEFAULT_BIN_DIR
     target_dir = root_dir / registry_id

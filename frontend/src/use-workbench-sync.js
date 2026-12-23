@@ -24,5 +24,6 @@ export function useWorkbenchSync() {
     refresh: () => controller.refresh(),
     importModel: (file) => controller.importModel(file),
     openModelPath: (filepath) => controller.openModelPath(filepath),
+    switchEngine: (engine, opts) => controller.switchEngine(engine, opts),
   };
 }

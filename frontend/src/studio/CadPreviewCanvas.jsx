@@ -10,28 +10,22 @@ import {
   zoomCamera3D,
 } from './optical-3d-math.js';
 import { useLocale } from './i18n.js';
+import { usePanZoomCanvas } from './use-pan-zoom-canvas.js';
 
 const MAX_COLLAPSED_LAYERS = 10;
 
 /** Interactive High-DPI Vector DXF Blueprint Viewer (Cursor-Anchored Zoom, Pan, Layer Filters, Hatches, Aligned Text, Measure Tool). */
 export function DxfBlueprintViewer({ data, resolvedTheme = 'light' }) {
   const { t } = useLocale();
-  const hostRef = useRef(null);
-  const canvasRef = useRef(null);
   const overlayRef = useRef(null);
-  const dragRef = useRef(null);
-  const sizeRef = useRef({ width: 760, height: 500 });
 
   const [blueprintDark, setBlueprintDark] = useState(resolvedTheme === 'dark');
-  const [size, setSize] = useState({ width: 760, height: 500 });
   const [view, setView] = useState({ zoom: 1, panX: 0, panY: 0 });
   const [hiddenLayers, setHiddenLayers] = useState(() => new Set());
   const [layersExpanded, setLayersExpanded] = useState(false);
   const [cursorCoord, setCursorCoord] = useState(null);
   const [measureMode, setMeasureMode] = useState(false);
   const [measurePts, setMeasurePts] = useState([]);
-
-  sizeRef.current = size;
 
   useEffect(() => {
     setView({ zoom: 1, panX: 0, panY: 0 });
@@ -40,46 +34,43 @@ export function DxfBlueprintViewer({ data, resolvedTheme = 'light' }) {
     setMeasurePts([]);
   }, [data]);
 
-  useEffect(() => {
-    const el = hostRef.current;
-    if (!el) return undefined;
-    const update = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 20 && r.height > 20) setSize({ width: Math.round(r.width), height: Math.round(r.height) });
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  // Native non-passive wheel listener with cursor-anchored zoom
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return undefined;
-    const onWheel = (e) => {
-      if (!e.deltaY || !Number.isFinite(e.deltaY)) return;
-      e.preventDefault();
-      const rect = canvas.getBoundingClientRect();
-      const mx = e.clientX - rect.left;
-      const my = e.clientY - rect.top;
+  const transformRef = useRef(null);
+  const { hostRef, canvasRef, size, canvasHandlers } = usePanZoomCanvas({
+    initialSize: { width: 760, height: 500 },
+    hoverDuringDrag: true,
+    onWheel: (e, { mx, my, size: curSize }) => {
       const factor = e.deltaY < 0 ? 1.16 : 0.86;
-      const { width, height } = sizeRef.current;
       setView((prev) => {
         const nextZoom = Math.max(0.25, Math.min(24, prev.zoom * factor));
         const ratio = nextZoom / prev.zoom;
-        const ox = mx - width * 0.5;
-        const oy = my - height * 0.5;
+        const ox = mx - curSize.width * 0.5;
+        const oy = my - curSize.height * 0.5;
         return {
           zoom: nextZoom,
           panX: ox - (ox - prev.panX) * ratio,
           panY: oy - (oy - prev.panY) * ratio,
         };
       });
-    };
-    canvas.addEventListener('wheel', onWheel, { passive: false });
-    return () => canvas.removeEventListener('wheel', onWheel);
-  }, []);
+    },
+    canStartDrag: (e) => {
+      if (measureMode && e.button === 0) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const pt = transformRef.current.toWorld(e.clientX - rect.left, e.clientY - rect.top);
+        setMeasurePts((prev) => (prev.length >= 2 ? [pt] : [...prev, pt]));
+        return false;
+      }
+      return e.button === 0 || e.button === 1 || e.button === 2;
+    },
+    onDrag: ({ dx, dy }) => setView((v) => ({ ...v, panX: v.panX + dx, panY: v.panY + dy })),
+    onHover: (_e, { mx, my }) => {
+      const [wx, wy] = transformRef.current.toWorld(mx, my);
+      setCursorCoord({ x: wx, y: wy });
+    },
+    onLeave: () => setCursorCoord(null),
+    onDoubleClick: () => {
+      if (!measureMode) setView({ zoom: 1, panX: 0, panY: 0 });
+    },
+  });
 
   const transform = useMemo(() => {
     const [minX, minY, maxX, maxY] = data?.bounds || [0, 0, 100, 100];
@@ -102,6 +93,7 @@ export function DxfBlueprintViewer({ data, resolvedTheme = 'light' }) {
       ],
     };
   }, [data, size, view]);
+  transformRef.current = transform;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -527,45 +519,7 @@ export function DxfBlueprintViewer({ data, resolvedTheme = 'light' }) {
         <canvas
           ref={canvasRef}
           className={`h-full w-full block ${measureMode ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}`}
-          onPointerDown={(e) => {
-            if (measureMode && e.button === 0) {
-              const rect = e.currentTarget.getBoundingClientRect();
-              const pt = transform.toWorld(e.clientX - rect.left, e.clientY - rect.top);
-              setMeasurePts((prev) => (prev.length >= 2 ? [pt] : [...prev, pt]));
-              return;
-            }
-            if (e.button !== 0 && e.button !== 2 && e.button !== 1) return;
-            dragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
-            e.currentTarget.setPointerCapture(e.pointerId);
-          }}
-          onPointerMove={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            const [wx, wy] = transform.toWorld(e.clientX - rect.left, e.clientY - rect.top);
-            setCursorCoord({ x: wx, y: wy });
-            if (dragRef.current?.id === e.pointerId) {
-              const dx = e.clientX - dragRef.current.x;
-              const dy = e.clientY - dragRef.current.y;
-              dragRef.current.x = e.clientX;
-              dragRef.current.y = e.clientY;
-              setView((v) => ({ ...v, panX: v.panX + dx, panY: v.panY + dy }));
-            }
-          }}
-          onPointerUp={(e) => {
-            if (dragRef.current?.id === e.pointerId) {
-              dragRef.current = null;
-              if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
-            }
-          }}
-          onPointerCancel={(e) => {
-            if (dragRef.current?.id === e.pointerId) {
-              dragRef.current = null;
-              if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
-            }
-          }}
-          onPointerLeave={() => setCursorCoord(null)}
-          onDoubleClick={() => {
-            if (!measureMode) setView({ zoom: 1, panX: 0, panY: 0 });
-          }}
+          {...canvasHandlers}
         />
         <canvas
           ref={overlayRef}
@@ -863,9 +817,6 @@ export function renderSolidStepScene(ctx, {
 export function Mesh3DViewer({ data, resolvedTheme = 'light' }) {
   const { t } = useLocale();
   const isDark = resolvedTheme === 'dark';
-  const hostRef = useRef(null);
-  const canvasRef = useRef(null);
-  const dragRef = useRef(null);
 
   const hasStepSolidMesh = Boolean(
     data?.kind === 'step_info' && data?.solid_mesh?.triangle_count > 0 && Array.isArray(data?.solid_mesh?.tris),
@@ -883,7 +834,6 @@ export function Mesh3DViewer({ data, resolvedTheme = 'light' }) {
       : { ...DEFAULT_3D_CAMERA, yaw: -0.65, pitch: 0.4 }
   );
 
-  const [size, setSize] = useState({ width: 720, height: 420 });
   const [camera, setCamera] = useState(() => defaultCameraForKind(hasStepSolidMesh || hasStepWireframe));
   const [wireframe, setWireframe] = useState(false);
   const [stepMode, setStepMode] = useState(() => (hasBarrelInSolid ? 'cutaway' : 'solid')); // 'cutaway' | 'solid' | 'wireframe'
@@ -900,31 +850,12 @@ export function Mesh3DViewer({ data, resolvedTheme = 'light' }) {
     }
   }, [data, hasStepSolidMesh, hasStepWireframe, hasBarrelInSolid]);
 
-  // Native non-passive wheel zoom listener
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return undefined;
-    const onWheel = (e) => {
-      if (!e.deltaY || !Number.isFinite(e.deltaY)) return;
-      e.preventDefault();
-      setCamera((c) => zoomCamera3D(c, e.deltaY < 0 ? 1.12 : 0.89));
-    };
-    canvas.addEventListener('wheel', onWheel, { passive: false });
-    return () => canvas.removeEventListener('wheel', onWheel);
-  }, []);
-
-  useEffect(() => {
-    const el = hostRef.current;
-    if (!el) return undefined;
-    const update = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 20 && r.height > 20) setSize({ width: Math.round(r.width), height: Math.round(r.height) });
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const { hostRef, canvasRef, size, canvasHandlers } = usePanZoomCanvas({
+    initialSize: { width: 720, height: 420 },
+    onWheel: (e) => setCamera((c) => zoomCamera3D(c, e.deltaY < 0 ? 1.12 : 0.89)),
+    onDrag: ({ dx, dy, pan }) => setCamera((c) => (pan ? panCamera3D(c, dx, dy) : orbitCamera3D(c, dx, dy))),
+    onDoubleClick: () => setCamera(defaultCameraForKind(hasStepSolidMesh || hasStepWireframe)),
+  });
 
   const boundsMeta = useMemo(() => {
     const min = data?.bounds?.min || [0, 0, 0];
@@ -1264,32 +1195,7 @@ export function Mesh3DViewer({ data, resolvedTheme = 'light' }) {
         <canvas
           ref={canvasRef}
           className="h-full w-full block cursor-grab active:cursor-grabbing"
-          onPointerDown={(e) => {
-            dragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey };
-            e.currentTarget.setPointerCapture(e.pointerId);
-          }}
-          onPointerMove={(e) => {
-            const d = dragRef.current;
-            if (!d || d.id !== e.pointerId) return;
-            const dx = e.clientX - d.x;
-            const dy = e.clientY - d.y;
-            d.x = e.clientX;
-            d.y = e.clientY;
-            setCamera((c) => (d.pan ? panCamera3D(c, dx, dy) : orbitCamera3D(c, dx, dy)));
-          }}
-          onPointerUp={(e) => {
-            if (dragRef.current?.id === e.pointerId) {
-              dragRef.current = null;
-              if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
-            }
-          }}
-          onPointerCancel={(e) => {
-            if (dragRef.current?.id === e.pointerId) {
-              dragRef.current = null;
-              if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
-            }
-          }}
-          onDoubleClick={() => setCamera(defaultCameraForKind(hasStepWireframe))}
+          {...canvasHandlers}
         />
       </div>
     </div>

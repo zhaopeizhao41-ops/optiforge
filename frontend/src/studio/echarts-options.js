@@ -150,7 +150,7 @@ export function buildMtfOption(
         label: { color: t.gate, fontSize: 10, fontFamily: MONO_FONT },
         data: [
           { xAxis: 30, label: { formatter: '30 lp/mm', position: 'insideEndTop' } },
-          { yAxis: threshold30, label: { formatter: `Gate ≥ ${threshold30}`, position: 'insideStartTop' } },
+          { yAxis: threshold30, label: { formatter: `Gate ≥ ${threshold30}`, position: 'insideEndTop' } },
         ],
       };
     }
@@ -337,28 +337,6 @@ export function buildVerticalOpticalOption(curves, { xLabel, yLabel = '+Y Field'
     grid: { left: 50, right: 18, top: 16, bottom: 62 },
     xAxis: precisionAxis(t, xLabel, { min: -boundX, max: boundX }),
     yAxis: precisionAxis(t, yLabel, { nameGap: 34, min: 0, max: maxField }),
-    series,
-  };
-}
-
-export function buildLineCurvesOption(curves, { xLabel, yLabel, xMin = null, xMax = null, yMin = null, yMax = null, isDark = false } = {}) {
-  const t = themeTokens(isDark);
-  const series = (curves || []).map((c, idx) => ({
-    name: `${c.wavelength_um ?? ''} μm ${c.kind === 'sagittal' ? 'S' : c.kind === 'tangential' ? 'T' : ''}`.trim(),
-    type: 'line',
-    smooth: 0.16,
-    showSymbol: false,
-    data: (c.x || []).map((x, i) => [x, c.y?.[i]]),
-    lineStyle: { width: 1.6, type: c.kind === 'sagittal' ? 'dashed' : 'solid', color: wavelengthColor(idx, isDark) },
-    itemStyle: { color: wavelengthColor(idx, isDark) },
-  }));
-  return {
-    animationDuration: 240,
-    tooltip: baseTooltip(t, 'axis'),
-    legend: { bottom: 4, type: 'scroll', textStyle: { color: t.muted, fontSize: 11, fontFamily: MONO_FONT } },
-    grid: { left: 50, right: 18, top: 18, bottom: 62 },
-    xAxis: precisionAxis(t, xLabel, { min: xMin, max: xMax }),
-    yAxis: precisionAxis(t, yLabel, { nameGap: 36, min: yMin, max: yMax }),
     series,
   };
 }

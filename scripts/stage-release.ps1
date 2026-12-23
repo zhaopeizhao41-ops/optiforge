@@ -22,6 +22,7 @@ $Root = Split-Path -Parent $PSScriptRoot
 $SharedCoreDirs = @('core', 'domain', 'tools')
 $SharedRootFiles = @(
     'LICENSE',
+    'THIRD_PARTY_NOTICES.md',
     'README.md',
     'README.zh-CN.md',
     'requirements.txt',
@@ -35,11 +36,9 @@ $StudioExtraRootFiles = @(
     'AGENTS.md',
     'GEMINI.md',
     'CLAUDE.md',
+    'optiforge.py',
     'workbench_v2.py',
-    'start-desktop.ps1',
-    'start-desktop.bat',
-    'start-desktop-optiland.bat',
-    'start-desktop-demo.bat'
+    'start-desktop.ps1'
 )
 
 $ExcludedSubdirNames = @('__pycache__', '.pytest_cache', 'node_modules', '.git', '.venv', 'output', 'scratch')

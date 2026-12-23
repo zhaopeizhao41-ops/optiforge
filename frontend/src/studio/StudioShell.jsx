@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
-import { FileUp, History, Keyboard, Locate, LocateOff, Moon, Search, Sun } from 'lucide-react';
+import { Check, ChevronDown, FileUp, History, Keyboard, Loader2, Locate, LocateOff, Moon, Search, Sun } from 'lucide-react';
 import { Toaster, toast } from 'sonner';
 import { Modal, spring } from '../ui.jsx';
 import { useWorkbenchSync } from '../use-workbench-sync.js';
@@ -89,6 +89,9 @@ function StudioShellInner() {
   const [resizingAgent, setResizingAgent] = useState(false);
   const [dragHoverModel, setDragHoverModel] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [engineMenuOpen, setEngineMenuOpen] = useState(false);
+  const [engineProbe, setEngineProbe] = useState(null);
+  const engineMenuRef = useRef(null);
   const resizeCleanupRef = useRef(null);
 
   const [followAgent, setFollowAgent] = useState(() => {
@@ -349,13 +352,49 @@ function StudioShellInner() {
   };
   const allowJsonImport = sync.engineBackend === 'optiland';
   const engineBadge = resolveEngineBadge(null, sync.engineBackend, sync.demoMode);
-  const engineTitle = engineBadge.id === 'optiland'
-    ? (locale === 'en' ? 'Built-in Optiland Engine (Zero Zemax Dependency)' : '内置 Optiland 独立物理引擎（零 Zemax 依赖）')
-    : engineBadge.id === 'demo'
-      ? (locale === 'en' ? 'Isolated Simulated Demo Engine' : '隔离演示模拟引擎')
-      : engineBadge.id === 'workflow_only'
-        ? (locale === 'en' ? 'Collaboration Workflow Only' : '仅协作工作流模式')
-        : (locale === 'en' ? 'Native Zemax OpticStudio (ZOS-API)' : '原生 Zemax OpticStudio (ZOS-API)');
+  const engineTitle = sync.canSwitchEngine
+    ? t('engine.click_to_switch')
+    : engineBadge.id === 'optiland'
+      ? (locale === 'en' ? 'Built-in Optiland Engine (Zero Zemax Dependency)' : '内置 Optiland 独立物理引擎（零 Zemax 依赖）')
+      : engineBadge.id === 'demo'
+        ? (locale === 'en' ? 'Isolated Simulated Demo Engine' : '隔离演示模拟引擎')
+        : engineBadge.id === 'workflow_only'
+          ? (locale === 'en' ? 'Collaboration Workflow Only' : '仅协作工作流模式')
+          : (locale === 'en' ? 'Native Zemax OpticStudio (ZOS-API)' : '原生 Zemax OpticStudio (ZOS-API)');
+
+  useEffect(() => {
+    if (!engineMenuOpen) return undefined;
+    const ac = new AbortController();
+    sync.api.getEngineStatus(ac.signal).then((info) => {
+      if (!ac.signal.aborted) setEngineProbe(info);
+    }).catch(() => {});
+    const onPointerDown = (e) => {
+      if (engineMenuRef.current && !engineMenuRef.current.contains(e.target)) setEngineMenuOpen(false);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setEngineMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      ac.abort();
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [engineMenuOpen, sync.api]);
+
+  const handleSelectEngine = async (targetId) => {
+    setEngineMenuOpen(false);
+    if (!sync.canSwitchEngine || sync.switchingEngine || targetId === sync.engineBackend) return;
+    try {
+      const reply = await sync.switchEngine(targetId, { preserveModel: true });
+      if (!reply) return;
+      toast.success(targetId === 'zemax' ? t('engine.switched_zemax') : t('engine.switched_optiland'));
+      if (reply.model_sync_warning) toast.warning(reply.model_sync_warning);
+    } catch (error) {
+      toast.error(error?.message || (locale === 'en' ? 'Failed to switch optical engine' : '切换光学引擎失败'));
+    }
+  };
 
   const handleDrop = (e) => {
     e.preventDefault();
@@ -399,17 +438,90 @@ function StudioShellInner() {
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
       >
-        <header className="app-titlebar">
+        <header className="app-titlebar relative z-30">
           <div className="flex items-center gap-2 min-w-0">
             <OptiForgeBrandIcon size={18} className="text-[var(--st-text)] flex-shrink-0" />
             <span className="font-semibold text-[13px] tracking-tight">OptiForge</span>
-            <span
-              data-testid="studio-engine-badge"
-              className={`badge-status flex-shrink-0 ${engineBadge.tone === 'pass' ? 'badge-pass' : engineBadge.tone === 'warn' ? 'badge-warn' : 'badge-info'}`}
-              title={engineTitle}
-            >
-              {engineBadge.label}
-            </span>
+            {sync.canSwitchEngine ? (
+              <div ref={engineMenuRef} className="relative no-drag flex-shrink-0">
+                <button
+                  type="button"
+                  data-action="toggle-engine-menu"
+                  disabled={sync.switchingEngine}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setEngineMenuOpen((v) => !v)}
+                  className={`badge-status inline-flex items-center gap-1 cursor-pointer transition-opacity hover:opacity-85 ${
+                    engineBadge.tone === 'pass' ? 'badge-pass' : engineBadge.tone === 'blue' ? 'badge-blue' : engineBadge.tone === 'warn' ? 'badge-warn' : 'badge-info'
+                  }`}
+                  title={engineTitle}
+                >
+                  <span data-testid="studio-engine-badge">{engineBadge.label}</span>
+                  {sync.switchingEngine ? <Loader2 size={10} className="animate-spin" /> : <ChevronDown size={10} />}
+                </button>
+                <AnimatePresence>
+                  {engineMenuOpen && (
+                    <motion.div
+                      data-testid="engine-switcher-popover"
+                      initial={{ opacity: 0, y: -4, scale: 0.98 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: -4, scale: 0.98 }}
+                      transition={{ duration: 0.14 }}
+                      className="instrument-sheet absolute left-0 top-full mt-1.5 w-[272px] p-2 z-50 space-y-1 text-xs"
+                    >
+                      <div className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--st-muted)]">
+                        {t('engine.switch_title')}
+                      </div>
+                      {['optiland', 'zemax'].map((engId) => {
+                        const probeItem = engineProbe?.engines?.find((item) => item.id === engId);
+                        const isActive = sync.engineBackend === engId;
+                        const isAvailable = engId === 'optiland' ? true : (probeItem ? probeItem.available : true);
+                        const label = engId === 'optiland' ? t('engine.optiland_name') : t('engine.zemax_name');
+                        const desc = engId === 'optiland' ? t('engine.optiland_desc') : t('engine.zemax_desc');
+                        return (
+                          <button
+                            key={engId}
+                            type="button"
+                            data-engine-option={engId}
+                            disabled={sync.switchingEngine}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => handleSelectEngine(engId)}
+                            className={`w-full text-left px-2.5 py-2 rounded-xl flex items-start justify-between gap-2 transition-colors ${
+                              isActive ? 'bg-[var(--st-accent-soft)]' : 'hover:bg-[var(--st-soft)]'
+                            } ${!isAvailable && !isActive ? 'opacity-65' : ''}`}
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-1.5">
+                                <span className={`font-medium text-[12px] ${isActive ? 'text-[var(--st-text)]' : ''}`}>{label}</span>
+                                <span className={`badge-status !text-[9.5px] !px-1.5 !py-0 ${
+                                  isActive
+                                    ? (engId === 'optiland' ? 'badge-pass' : 'badge-blue')
+                                    : (isAvailable ? 'badge-info' : 'badge-warn')
+                                }`}>
+                                  {isActive ? t('engine.active') : (isAvailable ? t('engine.available') : t('engine.unavailable'))}
+                                </span>
+                              </div>
+                              <div className="text-[10.5px] text-[var(--st-muted)] leading-snug">{desc}</div>
+                              {!isAvailable && probeItem?.reason && (
+                                <div className="text-[10px] text-[var(--st-warn)] leading-snug break-words">{probeItem.reason}</div>
+                              )}
+                            </div>
+                            {isActive && <Check size={14} className="flex-shrink-0 mt-0.5 text-[var(--st-text)]" />}
+                          </button>
+                        );
+                      })}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            ) : (
+              <span
+                data-testid="studio-engine-badge"
+                className={`badge-status flex-shrink-0 ${engineBadge.tone === 'pass' ? 'badge-pass' : engineBadge.tone === 'blue' ? 'badge-blue' : engineBadge.tone === 'warn' ? 'badge-warn' : 'badge-info'}`}
+                title={engineTitle}
+              >
+                {engineBadge.label}
+              </span>
+            )}
             {model && (
               <span className="text-xs text-[var(--st-muted)] truncate">
                 {model.name} <span className="opacity-65 font-mono-tech">r{sync.engine?.model_revision ?? 0}</span>

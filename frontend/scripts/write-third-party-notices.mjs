@@ -32,10 +32,7 @@ for (const name of packages) {
 }
 await writeFile(
   path.join(frontend, 'THIRD_PARTY_NOTICES.md'),
-  [
-    ...notices,
-    `## stackedlol/ascii-sharks (MIT port in src/studio/ascii-sharks)\n\nMIT License\n\nCopyright (c) 2026 drewdi\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the "Software"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n`,
-  ].join('\n'),
+  notices.join('\n'),
   'utf8',
 );
-console.log(`Preserved notices for ${packages.length} runtime packages + stackedlol/ascii-sharks`);
+console.log(`Preserved notices for ${packages.length} runtime packages`);

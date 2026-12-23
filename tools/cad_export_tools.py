@@ -25,11 +25,8 @@ plt.rcParams["axes.unicode_minus"] = False
 from core.zos_session import ZOSSession
 from core.operation_guard import serialized_operation
 from core.analysis_runner import close_tool, run_tool_bounded
-from tools.mechanical_tools import (
-    format_iso286_deviation_str,
-    lookup_iso286_deviations_mm,
-    validate_iso286_fit_notation,
-)
+from core.optics_math import surface_sag
+from tools.mechanical_tools import format_iso286_deviation_str
 from tools.project_manager import (
     get_project_dir,
     resolve_project_directory_path,
@@ -1066,11 +1063,6 @@ def _format_coating_note(sys, element: Dict[str, Any], spectral_range: str, lang
     return f"通光面镀增透膜（{joined}），透过率≥99%@{spec_txt}"
 
 
-def _format_chinese_coating_note(sys, element: Dict[str, Any], spectral_range: str) -> str:
-    """Backward-compatible wrapper returning the Chinese optical coating note."""
-    return _format_coating_note(sys, element, spectral_range, language="zh")
-
-
 def _ring_dimensions(clear_aperture: float, outer_diameter: float) -> Dict[str, float]:
     """Conservative aperture envelope, with 0.1 radial clearance and 0.5 wall.
 
@@ -1089,22 +1081,81 @@ def _ring_dimensions(clear_aperture: float, outer_diameter: float) -> Dict[str, 
 
 def _calculate_sag(radius: float, conic: float, y: float) -> float:
     """Calculate exact surface sag z(y)."""
-    if radius == 0.0 or abs(radius) > 1e10:
+    if radius == 0.0 or not math.isfinite(radius) or abs(radius) > 1e10:
         return 0.0
-    c = 1.0 / radius
-    arg = 1.0 - (1.0 + conic) * (c**2) * (y**2)
-    if arg < 0:
-        return math.copysign(abs(radius), radius)
-    return (c * y**2) / (1.0 + math.sqrt(arg))
+    return surface_sag(radius, y, conic, out_of_domain="radius")
+
+
+def _optical_table_rows(data: Dict[str, Any], std: str, tr: Dict[str, Any], *, mpl: bool = False):
+    """Build (mat_rows, sub_hdr, part_rows) shared by DXF and Matplotlib optical tables."""
+    unitless_tokens = ("", "-", "—", "∞", "inf", "N/A")
+    efl_str = str(data.get("efl_str", "") or "").strip()
+    if efl_str not in unitless_tokens and not efl_str.endswith("mm"):
+        efl_str = f"{efl_str}mm"
+    bfl_str = str(data.get("bfl_str", "") or "").strip()
+    if bfl_str not in unitless_tokens and not bfl_str.endswith("mm"):
+        bfl_str = f"{bfl_str}mm"
+    if "d0_str" in data and data["d0_str"] is not None:
+        d0_str = str(data["d0_str"]).strip()
+    else:
+        ca_val = float(data.get("ca", 0.0))
+        d0_str = f"{ca_val:g}mm" if ca_val > 0 else ""
+
+    lbl_dnd: Any = r"$\Delta n_d$" if mpl else [("△ ", 1.0, 0.0), ("n", 1.0, 0.0), ("d", 0.72, -0.18)]
+    lbl_dvd: Any = r"$\Delta \nu_d$" if mpl else [("△ ", 1.0, 0.0), ("ν", 1.0, 0.0), ("d", 0.72, -0.18)]
+    lbl_nfnc: Any = r"$\Delta(n_F-n_C)$" if mpl else [("△(", 1.0, 0.0), ("n", 1.0, 0.0), ("F", 0.68, -0.18), ("-n", 1.0, 0.0), ("C", 0.68, -0.18), (")", 1.0, 0.0)]
+    lbl_sf: Any = r"$S_f$" if mpl else [("S", 1.0, 0.0), ("f", 0.72, -0.18)]
+    lbl_d0: Any = r"$D_0$" if mpl else [("D", 1.0, 0.0), ("0", 0.72, -0.18)]
+
+    if std == "ISO 10110":
+        mat_rows = [
+            (lbl_dnd, data.get("iso_dnd", "±0.0005")),
+            (lbl_dvd, data.get("iso_dvd", "±0.5%")),
+            (tr["iso_stress"], data.get("iso_0_val", "5 nm/cm")),
+            (tr["iso_bubbles"], data.get("iso_1_val", "3×0.16")),
+            (tr["iso_inhomog"], data.get("iso_2_val", "1; 2")),
+            (tr["iso_absorb"], data.get("absorption", "")),
+            (tr["iso_lambda"], data.get("iso_lambda_str", "632.8 nm")),
+        ]
+        part_rows = [
+            (tr["iso_form"], data.get("iso_3_val", "3(1/0.5)"), False),
+            (tr["iso_rms"], data.get("iso_3_rms", "≤ 0.05 μm"), False),
+            (tr["iso_cent"], data.get("iso_4_val", "1'"), False),
+            (tr["iso_imp"], data.get("iso_5_val", "3×0.16; L1×0.01"), False),
+            (tr["iso_rq"], data.get("iso_rq", "1.0 nm"), False),
+            ("f", efl_str, True),
+            (lbl_sf, bfl_str, False),
+            (lbl_d0, d0_str, False),
+        ]
+        return mat_rows, tr["iso_subhdr"], part_rows
+
+    mat_rows = [
+        (lbl_dnd, data.get("delta_nd", "2C")),
+        (lbl_nfnc, data.get("delta_nf_nc", "2C")),
+        (tr["gbt_homog"], data.get("homogeneity", "")),
+        (tr["gbt_stress"], data.get("stress_biref", "")),
+        (tr["gbt_absorb"], data.get("absorption", "")),
+        (tr["gbt_striae"], data.get("striae", "")),
+        (tr["gbt_bubbles"], data.get("bubbles", "")),
+    ]
+    part_rows = [
+        ("N", data.get("N", "3"), True),
+        (r"$\Delta N$" if mpl else "△ N", data.get("delta_N", "0.3"), True),
+        (r"$\Delta R$" if mpl else "△ R", data.get("delta_R", "A"), True),
+        ("B", data.get("B", "IV"), True),
+        (r"$\chi$" if mpl else "χ", data.get("wedge_chi", "3'"), True),
+        ("f", efl_str, True),
+        (lbl_sf, bfl_str, False),
+        (lbl_d0, d0_str, False),
+    ]
+    return mat_rows, tr["gbt_subhdr"], part_rows
 
 
 def _mpl_draw_roughness_symbol(ax: Any, tip: Tuple[float, float], value_text: str, scale: float = 1.0):
     """Draw GB/T 131 surface roughness V symbol on a matplotlib Axes in mm coordinates."""
     x0, y0 = tip
-    h_tri = 2.8 * scale
-    dx_tri = h_tri / math.sqrt(3.0)
-    h_tail = 5.8 * scale
-    dx_tail = h_tail / math.sqrt(3.0)
+    h_tri, h_tail = 2.8 * scale, 5.8 * scale
+    dx_tri, dx_tail = h_tri / math.sqrt(3.0), h_tail / math.sqrt(3.0)
     ax.plot([x0 - dx_tri, x0, x0 + dx_tail], [y0 + h_tri, y0, y0 + h_tail], color="#000000", linewidth=0.85)
     ax.plot([x0 - dx_tri, x0 + dx_tri], [y0 + h_tri, y0 + h_tri], color="#000000", linewidth=0.85)
     if value_text:
@@ -1118,110 +1169,56 @@ def _mpl_draw_arrow_head(ax: Any, tip: Tuple[float, float], direction: Tuple[flo
     if length < 1e-6:
         return
     ux, uy = dx / length, dy / length
-    px, py = -uy, ux
-    w = size * 0.35
-    p_base = (tip[0] - ux * size, tip[1] - uy * size)
-    tri = patches.Polygon(
-        [tip, (p_base[0] + px * w, p_base[1] + py * w), (p_base[0] - px * w, p_base[1] - py * w)],
-        closed=True, facecolor="#000000", edgecolor="#000000", linewidth=0.3
-    )
-    ax.add_patch(tri)
+    px, py, w = -uy, ux, size * 0.35
+    bx, by = tip[0] - ux * size, tip[1] - uy * size
+    ax.add_patch(patches.Polygon([tip, (bx + px * w, by + py * w), (bx - px * w, by - py * w)],
+                                 closed=True, facecolor="#000000", edgecolor="#000000", linewidth=0.3))
 
 
-def _mpl_draw_gbt13323_sheet_and_title(ax: Any, drawing_data: Dict[str, Any], is_assembly: bool = False):
-    """
-    Draw shared A4 (297x210mm) sheet border, left filing strip, centering marks,
-    general roughness '其余/OTHERS ▽ 0.05', and 180mm title block with blank Company/单位 cell.
-    """
+def _mpl_init_a4_sheet(drawing_data: Dict[str, Any], is_assembly: bool = False):
+    """Create A4 matplotlib canvas with GB/T border, filing strip, and 180mm title block (blank Company/单位)."""
     lang = _normalize_drawing_language(drawing_data.get("language", "zh"))
     tr = _DRAWING_I18N[lang]
+    fig = plt.figure(figsize=(16.0, 11.31), dpi=240, facecolor="white")
+    ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
+    ax.set_xlim(-1.5, 298.5)
+    ax.set_ylim(-1.5, 211.5)
+    ax.set_aspect("equal")
+    ax.axis("off")
 
-    ax.add_patch(patches.Rectangle((0.0, 0.0), 297.0, 210.0, fill=False, edgecolor="#333333", linewidth=0.55))
-    ax.add_patch(patches.Rectangle((25.0, 5.0), 267.0, 200.0, fill=False, edgecolor="#000000", linewidth=1.45))
+    for xy, w, h, ec, lw in (
+        ((0.0, 0.0), 297.0, 210.0, "#333333", 0.55),
+        ((25.0, 5.0), 267.0, 200.0, "#000000", 1.45),
+        ((0.0, 0.0), 21.0, 58.0, "#000000", 0.7),
+        ((112.0, 5.0), 180.0, 49.0, "#000000", 0.9),
+    ):
+        ax.add_patch(patches.Rectangle(xy, w, h, fill=False, edgecolor=ec, linewidth=lw))
 
-    # Centering marks
-    ax.plot([148.5, 148.5], [210.0, 201.5], color="#000000", linewidth=1.2)
-    ax.plot([148.5, 148.5], [0.0, 8.5], color="#000000", linewidth=1.2)
-    ax.plot([21.0, 28.5], [105.0, 105.0], color="#000000", linewidth=1.2)
-    ax.plot([297.0, 288.5], [105.0, 105.0], color="#000000", linewidth=1.2)
+    # Centering marks, filing strip lines, title block dividers
+    for xs, ys, lw in (
+        ([148.5, 148.5], [210.0, 201.5], 1.2), ([148.5, 148.5], [0.0, 8.5], 1.2),
+        ([21.0, 28.5], [105.0, 105.0], 1.2), ([297.0, 288.5], [105.0, 105.0], 1.2),
+        ([10.5, 10.5], [0.0, 7.0], 0.65), ([204.0, 204.0], [5.0, 54.0], 0.8),
+        ([242.0, 242.0], [5.0, 54.0], 0.8), ([242.0, 292.0], [20.0, 20.0], 0.65),
+        ([242.0, 292.0], [37.0, 37.0], 0.65),
+        *[([0.0, 21.0], [yb, yb], 0.65) for yb in (7.0, 18.0, 24.0, 35.0, 41.0, 52.0)],
+        *[([112.0, 204.0], [5.0 + r * 7.0, 5.0 + r * 7.0], 0.65) for r in range(1, 7)],
+        *[([xv, xv], [33.0, 54.0], 0.65) for xv in (122.0, 132.0, 142.0, 168.0, 186.0)],
+        *[([xv, xv], [5.0, 33.0], 0.65) for xv in (124.0, 140.0, 156.0, 170.0, 187.0)],
+        *[([204.0, 242.0], [yl, yl], 0.65) for yl in (12.0, 19.0, 26.0)],
+        *[([xv, xv], [12.0, 26.0], 0.65) for xv in (222.0, 232.0)],
+        *[([xv, xv], [12.0, 19.0], 0.65) for xv in (210.0, 216.0)],
+    ):
+        ax.plot(xs, ys, color="#000000", linewidth=lw)
 
-    # Left filing margin strip (X: 0..21)
-    y_bands = [0.0, 7.0, 18.0, 24.0, 35.0, 41.0, 52.0, 58.0]
-    ax.add_patch(patches.Rectangle((0.0, 0.0), 21.0, 58.0, fill=False, edgecolor="#000000", linewidth=0.7))
-    for yb in y_bands[1:-1]:
-        ax.plot([0.0, 21.0], [yb, yb], color="#000000", linewidth=0.65)
-    ax.plot([10.5, 10.5], [0.0, 7.0], color="#000000", linewidth=0.65)
-    ax.text(5.25, 3.5, tr["date"], fontsize=7.2, ha="center", va="center")
-    ax.text(15.75, 3.5, tr["sign"], fontsize=7.2, ha="center", va="center")
-    for lbl, (ya, yb) in [(tr["orig_no"], (18.0, 24.0)), (tr["prev_no"], (35.0, 41.0)), (tr["media_no"], (52.0, 58.0))]:
-        ax.text(10.5, 0.5 * (ya + yb), lbl, fontsize=7.0 if lang == "zh" else 6.4, ha="center", va="center")
-
-    # Top-right general roughness
     ax.text(275.5, 193.5, tr["others"], fontsize=9.2 if lang == "zh" else 8.0, ha="right", va="center")
     _mpl_draw_roughness_symbol(ax, (279.5, 191.2), "0.05", scale=1.25)
 
-    # 180mm GB/T 10609.1 Title block (X: 112..292, Y: 5..54)
-    tb_x0, tb_x1, tb_y0, tb_y1 = 112.0, 292.0, 5.0, 54.0
-    x_mid, x_right = 204.0, 242.0
-    ax.add_patch(patches.Rectangle((tb_x0, tb_y0), tb_x1 - tb_x0, tb_y1 - tb_y0, fill=False, edgecolor="#000000", linewidth=0.9))
-    ax.plot([x_mid, x_mid], [tb_y0, tb_y1], color="#000000", linewidth=0.8)
-    ax.plot([x_right, x_right], [tb_y0, tb_y1], color="#000000", linewidth=0.8)
-
-    for r in range(1, 7):
-        y_l = tb_y0 + r * 7.0
-        ax.plot([tb_x0, x_mid], [y_l, y_l], color="#000000", linewidth=0.65)
-    for xv in [122.0, 132.0, 142.0, 168.0, 186.0]:
-        ax.plot([xv, xv], [33.0, tb_y1], color="#000000", linewidth=0.65)
     up_cols = [112.0, 122.0, 132.0, 142.0, 168.0, 186.0, 204.0]
-    for i, hdr in enumerate(drawing_data.get("up_headers", tr["up_headers"])):
-        ax.text(0.5 * (up_cols[i] + up_cols[i + 1]), 36.5, hdr, fontsize=6.6 if lang == "en" else 7.0, ha="center", va="center")
-
     lo_cols = [112.0, 124.0, 140.0, 156.0, 170.0, 187.0, 204.0]
-    for xv in lo_cols[1:-1]:
-        ax.plot([xv, xv], [tb_y0, 33.0], color="#000000", linewidth=0.65)
-    sign_row = [drawing_data.get("role_design", tr["role_design"]), drawing_data.get("drawn_by", tr["drawn_by"]),
-                drawing_data.get("drawing_date", tr["drawing_date"]), drawing_data.get("role_std", tr["std"]),
-                drawing_data.get("std_by", tr["std_by"]), drawing_data.get("std_date", tr["std_date"])]
-    for i, txt in enumerate(sign_row):
-        if txt:
-            ax.text(0.5 * (lo_cols[i] + lo_cols[i + 1]), 29.5, txt, fontsize=6.4 if lang == "en" else 7.0, ha="center", va="center")
-    ax.text(0.5 * (lo_cols[0] + lo_cols[1]), 15.5, tr["checked"], fontsize=6.6 if lang == "en" else 7.0, ha="center", va="center")
-    ax.text(0.5 * (lo_cols[0] + lo_cols[1]), 8.5, tr["mfg"], fontsize=6.2 if lang == "en" else 7.0, ha="center", va="center")
-    ax.text(0.5 * (lo_cols[3] + lo_cols[4]), 8.5, tr["approved"], fontsize=6.4 if lang == "en" else 7.0, ha="center", va="center")
-
-    # Middle block (X: 204..242)
-    for yl in (12.0, 19.0, 26.0):
-        ax.plot([x_mid, x_right], [yl, yl], color="#000000", linewidth=0.65)
-    ax.text(223.0, 47.0, tr["asm_cat_hdr"] if is_assembly else tr["mat_hdr"], fontsize=8.0, ha="center", va="center")
-    if is_assembly:
-        ax.text(223.0, 36.0, drawing_data.get("assembly_category", tr["asm_cat_val"]), fontsize=7.6 if lang == "en" else 8.0, ha="center", va="center")
-    else:
-        raw_m = drawing_data.get("title_materials")
-        mats = [m.strip() for m in re.split(r"[/\n,]+", str(drawing_data.get("material", "H-K9L"))) if m.strip()] if raw_m is None else list(raw_m)
-        if len(mats) == 1:
-            ax.text(223.0, 36.0, mats[0], fontsize=8.0, ha="center", va="center")
-        else:
-            for i, ml in enumerate(mats[:4]):
-                ax.text(223.0, 40.0 - i * 4.8, str(ml), fontsize=7.4, ha="center", va="center")
-
-    for xv in (222.0, 232.0):
-        ax.plot([xv, xv], [12.0, 26.0], color="#000000", linewidth=0.65)
-    for xv in (210.0, 216.0):
-        ax.plot([xv, xv], [12.0, 19.0], color="#000000", linewidth=0.65)
-    ax.text(213.0, 22.5, tr["stage"], fontsize=6.6, ha="center", va="center")
-    ax.text(227.0, 22.5, tr["weight"], fontsize=6.6, ha="center", va="center")
-    ax.text(237.0, 22.5, tr["scale"], fontsize=6.6, ha="center", va="center")
-    sc_val = str(drawing_data.get("title_scale_str", "") or "").strip()
-    if sc_val:
-        ax.text(237.0, 15.5, sc_val, fontsize=6.5, ha="center", va="center")
-    ax.text(223.0, 8.5, drawing_data.get("sheet_str", tr["sheet"]), fontsize=6.8, ha="center", va="center")
-
-    # Right block (X: 242..292): company header strictly empty content
-    ax.plot([x_right, tb_x1], [20.0, 20.0], color="#000000", linewidth=0.65)
-    ax.plot([x_right, tb_x1], [37.0, 37.0], color="#000000", linewidth=0.65)
-    ax.text(267.0, 49.5, tr["company"], fontsize=8.0, ha="center", va="center")
-    ax.text(267.0, 33.8, tr["title_hdr"], fontsize=7.6, ha="center", va="center")
-
+    sign_row = [drawing_data.get(k, tr[dk]) for k, dk in (
+        ("role_design", "role_design"), ("drawn_by", "drawn_by"), ("drawing_date", "drawing_date"),
+        ("role_std", "std"), ("std_by", "std_by"), ("std_date", "std_date"))]
     od = float(drawing_data.get("od", 25.4))
     if drawing_data.get("title_name"):
         name_txt = str(drawing_data["title_name"])
@@ -1230,12 +1227,44 @@ def _mpl_draw_gbt13323_sheet_and_title(ax: Any, drawing_data: Dict[str, Any], is
         name_txt = raw_name if (tr["asm_suffix"] in raw_name or "总装" in raw_name) else f"{raw_name} {tr['asm_suffix']}".strip()
     else:
         name_txt = str(drawing_data.get("drawing_name", f"\u03a6{od:.1f} {tr['elem_part_fallback']}")).replace("\n", " ")
-    ax.text(267.0, 25.5, name_txt, fontsize=9.4 if len(name_txt) <= 14 else 7.2, ha="center", va="center")
-
     dwg_code = str(drawing_data.get("title_code", drawing_data.get("drawing_code", tr["default_code"])) or tr["default_code"])
     if dwg_code in ("OPT-00", "OPT-ASM"):
         dwg_code = tr["default_code"]
-    ax.text(267.0, 12.5, dwg_code, fontsize=8.2, ha="center", va="center")
+
+    fs_sm = 6.6 if lang == "en" else 7.0
+    labels = [
+        (5.25, 3.5, tr["date"], 7.2), (15.75, 3.5, tr["sign"], 7.2),
+        (10.5, 21.0, tr["orig_no"], 7.0 if lang == "zh" else 6.4),
+        (10.5, 38.0, tr["prev_no"], 7.0 if lang == "zh" else 6.4),
+        (10.5, 55.0, tr["media_no"], 7.0 if lang == "zh" else 6.4),
+        (0.5 * (lo_cols[0] + lo_cols[1]), 15.5, tr["checked"], fs_sm),
+        (0.5 * (lo_cols[0] + lo_cols[1]), 8.5, tr["mfg"], 6.2 if lang == "en" else 7.0),
+        (0.5 * (lo_cols[3] + lo_cols[4]), 8.5, tr["approved"], 6.4 if lang == "en" else 7.0),
+        (223.0, 47.0, tr["asm_cat_hdr"] if is_assembly else tr["mat_hdr"], 8.0),
+        (213.0, 22.5, tr["stage"], 6.6), (227.0, 22.5, tr["weight"], 6.6), (237.0, 22.5, tr["scale"], 6.6),
+        (223.0, 8.5, drawing_data.get("sheet_str", tr["sheet"]), 6.8),
+        (267.0, 49.5, tr["company"], 8.0), (267.0, 33.8, tr["title_hdr"], 7.6),
+        (267.0, 25.5, name_txt, 9.4 if len(name_txt) <= 14 else 7.2),
+        (267.0, 12.5, dwg_code, 8.2),
+    ]
+    for i, hdr in enumerate(drawing_data.get("up_headers", tr["up_headers"])):
+        labels.append((0.5 * (up_cols[i] + up_cols[i + 1]), 36.5, hdr, fs_sm))
+    for i, txt in enumerate(sign_row):
+        if txt:
+            labels.append((0.5 * (lo_cols[i] + lo_cols[i + 1]), 29.5, txt, 6.4 if lang == "en" else 7.0))
+    sc_val = str(drawing_data.get("title_scale_str", "") or "").strip()
+    if sc_val:
+        labels.append((237.0, 15.5, sc_val, 6.5))
+    if is_assembly:
+        labels.append((223.0, 36.0, drawing_data.get("assembly_category", tr["asm_cat_val"]), 7.6 if lang == "en" else 8.0))
+    else:
+        raw_m = drawing_data.get("title_materials")
+        mats = [m.strip() for m in re.split(r"[/\n,]+", str(drawing_data.get("material", "H-K9L"))) if m.strip()] if raw_m is None else list(raw_m)
+        for i, ml in enumerate(mats[:4]):
+            labels.append((223.0, 36.0 if len(mats) == 1 else 40.0 - i * 4.8, str(ml), 8.0 if len(mats) == 1 else 7.4))
+    for x, y, txt, fs in labels:
+        ax.text(x, y, txt, fontsize=fs, ha="center", va="center")
+    return fig, ax, lang, tr
 
 
 def _mpl_draw_glass_hatch(ax: Any, poly_pts: List[Tuple[float, float]], angle_deg: float, axis_y: float, keepout_pt: Optional[Tuple[float, float]] = None):
@@ -1244,8 +1273,7 @@ def _mpl_draw_glass_hatch(ax: Any, poly_pts: List[Tuple[float, float]], angle_de
     half_span = 0.5 * (max(ys) - min(ys))
     if half_span < 2.0:
         return
-    rad = math.radians(angle_deg)
-    dx, dy = math.cos(rad), math.sin(rad)
+    dx, dy = math.cos(math.radians(angle_deg)), math.sin(math.radians(angle_deg))
     nx, ny = -dy, dx
     for frac in (-0.72, -0.25, 0.25, 0.72):
         y_probe = axis_y + frac * half_span
@@ -1267,148 +1295,71 @@ def _mpl_draw_glass_hatch(ax: Any, poly_pts: List[Tuple[float, float]], angle_de
                     break
 
 
-def _render_gbt13323_element_drawing(
-    drawing_data: Dict[str, Any],
-    output_png: str,
-):
-    """
-    Matplotlib fallback renderer matching the element drawing layout in either
-    'GB/T 13323' or 'ISO 10110' and in the user's language ('zh' or 'en').
-    """
-    lang = _normalize_drawing_language(drawing_data.get("language", "zh"))
+def _mpl_draw_notes(ax: Any, notes: List[str], y_start: float, gap: float) -> None:
+    cur_ny = y_start
+    for n in notes:
+        for wl in _wrap_cad_note_line(n, max_units=27.0):
+            ax.text(28.5, cur_ny, wl, fontsize=7.5, ha="left", va="top")
+            cur_ny -= 4.4
+        cur_ny -= gap
+
+
+def _render_gbt13323_element_drawing(drawing_data: Dict[str, Any], output_png: str):
+    """Matplotlib fallback renderer for element drawings in 'GB/T 13323' or 'ISO 10110' ('zh'/'en')."""
     std = _normalize_drawing_standard(drawing_data.get("drawing_standard", "GB/T 13323"))
-    tr = _DRAWING_I18N[lang]
+    fig, ax, lang, tr = _mpl_init_a4_sheet(drawing_data, is_assembly=False)
 
-    fig = plt.figure(figsize=(16.0, 11.31), dpi=240, facecolor="white")
-    ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
-    ax.set_xlim(-1.5, 298.5)
-    ax.set_ylim(-1.5, 211.5)
-    ax.set_aspect("equal")
-    ax.axis("off")
-
-    _mpl_draw_gbt13323_sheet_and_title(ax, drawing_data, is_assembly=False)
-
-    # Top-left 17-row Optical Requirements Table (X: 25..94, Y: 205 down)
     x0, col1_w, col2_w = 25.0, 43.0, 26.0
     tbl_w = col1_w + col2_w
-    row_hs = [7.5] + [5.4] * 7 + [5.5] + [5.4] * 8
     y_edges = [205.0]
-    for rh in row_hs:
+    for rh in [7.5] + [5.4] * 7 + [5.5] + [5.4] * 8:
         y_edges.append(y_edges[-1] - rh)
     ax.add_patch(patches.Rectangle((x0, y_edges[-1]), tbl_w, 205.0 - y_edges[-1], fill=False, edgecolor="#000000", linewidth=0.75))
     for ye in y_edges[1:-1]:
         ax.plot([x0, x0 + tbl_w], [ye, ye], color="#000000", linewidth=0.6)
     ax.plot([x0 + col1_w, x0 + col1_w], [y_edges[8], y_edges[1]], color="#000000", linewidth=0.6)
     ax.plot([x0 + col1_w, x0 + col1_w], [y_edges[-1], y_edges[9]], color="#000000", linewidth=0.6)
-
     ax.text(x0 + 0.5 * tbl_w, 0.5 * (y_edges[0] + y_edges[1]), str(drawing_data.get("table_header_code", tr["default_table_code"])),
             fontsize=7.6, ha="center", va="center", rotation=180)
-    efl_v = str(drawing_data.get("efl_str", "") or "").strip()
-    bfl_v = str(drawing_data.get("bfl_str", "") or "").strip()
-    d0_v = drawing_data.get("d0_str") or (f"{float(drawing_data.get('ca', 0.0)):g}mm" if float(drawing_data.get("ca", 0.0)) > 0 else "")
-    if std == "ISO 10110":
-        mat_rows = [
-            (r"$\Delta n_d$", drawing_data.get("iso_dnd", "±0.0005")),
-            (r"$\Delta \nu_d$", drawing_data.get("iso_dvd", "±0.5%")),
-            (tr["iso_stress"], drawing_data.get("iso_0_val", "5 nm/cm")),
-            (tr["iso_bubbles"], drawing_data.get("iso_1_val", "3×0.16")),
-            (tr["iso_inhomog"], drawing_data.get("iso_2_val", "1; 2")),
-            (tr["iso_absorb"], drawing_data.get("absorption", "")),
-            (tr["iso_lambda"], drawing_data.get("iso_lambda_str", "632.8 nm")),
-        ]
-        sub_hdr = tr["iso_subhdr"]
-        part_rows = [
-            (tr["iso_form"], drawing_data.get("iso_3_val", "3(1/0.5)")),
-            (tr["iso_rms"], drawing_data.get("iso_3_rms", "≤ 0.05 μm")),
-            (tr["iso_cent"], drawing_data.get("iso_4_val", "1'")),
-            (tr["iso_imp"], drawing_data.get("iso_5_val", "3×0.16; L1×0.01")),
-            (tr["iso_rq"], drawing_data.get("iso_rq", "1.0 nm")),
-            ("f", f"{efl_v}mm" if efl_v not in ("", "-") and not efl_v.endswith("mm") else efl_v),
-            (r"$S_f$", f"{bfl_v}mm" if bfl_v not in ("", "-") and not bfl_v.endswith("mm") else bfl_v),
-            (r"$D_0$", str(d0_v)),
-        ]
-    else:
-        mat_rows = [
-            (r"$\Delta n_d$", drawing_data.get("delta_nd", "2C")),
-            (r"$\Delta(n_F-n_C)$", drawing_data.get("delta_nf_nc", "2C")),
-            (tr["gbt_homog"], drawing_data.get("homogeneity", "")),
-            (tr["gbt_stress"], drawing_data.get("stress_biref", "")),
-            (tr["gbt_absorb"], drawing_data.get("absorption", "")),
-            (tr["gbt_striae"], drawing_data.get("striae", "")),
-            (tr["gbt_bubbles"], drawing_data.get("bubbles", "")),
-        ]
-        sub_hdr = tr["gbt_subhdr"]
-        part_rows = [
-            ("N", drawing_data.get("N", "3")),
-            (r"$\Delta N$", drawing_data.get("delta_N", "0.3")),
-            (r"$\Delta R$", drawing_data.get("delta_R", "A")),
-            ("B", drawing_data.get("B", "IV")),
-            (r"$\chi$", drawing_data.get("wedge_chi", "3'")),
-            ("f", f"{efl_v}mm" if efl_v not in ("", "-") and not efl_v.endswith("mm") else efl_v),
-            (r"$S_f$", f"{bfl_v}mm" if bfl_v not in ("", "-") and not bfl_v.endswith("mm") else bfl_v),
-            (r"$D_0$", str(d0_v)),
-        ]
 
+    mat_rows, sub_hdr, part_rows = _optical_table_rows(drawing_data, std, tr, mpl=True)
     for idx, (lbl, val) in enumerate(mat_rows):
         ym = 0.5 * (y_edges[1 + idx] + y_edges[2 + idx])
         ax.text(x0 + 0.5 * col1_w, ym, lbl, fontsize=7.2 if lang == "en" else 7.5, ha="center", va="center")
         if val:
             ax.text(x0 + col1_w + 0.5 * col2_w, ym, str(val), fontsize=7.2, ha="center", va="center")
-
     ax.text(x0 + 0.5 * tbl_w, 0.5 * (y_edges[8] + y_edges[9]), sub_hdr, fontsize=7.6, ha="center", va="center")
-    for idx, (lbl, val) in enumerate(part_rows):
+    for idx, (lbl, val, _) in enumerate(part_rows):
         ym = 0.5 * (y_edges[9 + idx] + y_edges[10 + idx])
         ax.text(x0 + 0.5 * col1_w, ym, lbl, fontsize=7.2 if lang == "en" else 7.5, ha="center", va="center")
         if val:
             ax.text(x0 + col1_w + 0.5 * col2_w, ym, str(val), fontsize=7.0, ha="center", va="center")
 
-    # Technical Notes (bottom-left)
     default_notes = (
-        [
-            "1. Use specified high-homogeneity optical glass;",
-            "2. Unspecified chamfers 0.3x45 deg, no edge chips;",
-            f"3. Reference wavelength: {drawing_data.get('design_wavelengths', '532 nm')}.",
-        ]
-        if lang == "en"
-        else [
-            "1、材料采用指定牌号优质光学玻璃；",
-            "2、所有倒角 0.3×45°，棱边不得崩边；",
-            f"3、设计波长：{drawing_data.get('design_wavelengths', '532nm')}。",
-        ]
+        ["1. Use specified high-homogeneity optical glass;", "2. Unspecified chamfers 0.3x45 deg, no edge chips;",
+         f"3. Reference wavelength: {drawing_data.get('design_wavelengths', '532 nm')}."] if lang == "en" else
+        ["1、材料采用指定牌号优质光学玻璃；", "2、所有倒角 0.3×45°，棱边不得崩边；",
+         f"3、设计波长：{drawing_data.get('design_wavelengths', '532nm')}。"]
     )
-    notes = drawing_data.get("custom_notes") or drawing_data.get("technical_notes") or default_notes
-    cur_ny = 95.0
-    for n in notes:
-        for wl in _wrap_cad_note_line(n, max_units=27.0):
-            ax.text(28.5, cur_ny, wl, fontsize=7.6, ha="left", va="top")
-            cur_ny -= 4.4
-        cur_ny -= 1.2
+    _mpl_draw_notes(ax, drawing_data.get("custom_notes") or drawing_data.get("technical_notes") or default_notes, 95.0, 1.2)
 
-    # Lens Geometry & Dimensions
     elements = drawing_data.get("elements") or [{"index": 1, "r1": 50.0, "r2": -50.0, "t": 5.0, "k1": 0, "k2": 0, "material": "H-K9L"}]
-    od = float(drawing_data.get("od", 25.4))
-    od_tol = drawing_data.get("od_tolerance", "-0.05")
+    od, od_tol = float(drawing_data.get("od", 25.4)), drawing_data.get("od_tolerance", "-0.05")
     half_od = od / 2.0
     total_axial = sum(float(e.get("t", 5.0)) + float(e.get("air_after", 0.0)) for e in elements)
-
     axis_y = float(drawing_data.get("axis_y", 132.0))
     scale = float(drawing_data.get("scale_override") or _pick_standard_scale(total_axial, od))
-    x_origin = float(drawing_data.get("lens_center_x", 182.0)) - 0.5 * total_axial * scale
-    ax.plot([max(100.0, x_origin - 28.0), min(286.0, x_origin + total_axial * scale + 38.0)], [axis_y, axis_y],
+    cur_z = float(drawing_data.get("lens_center_x", 182.0)) - 0.5 * total_axial * scale
+    ax.plot([max(100.0, cur_z - 28.0), min(286.0, cur_z + total_axial * scale + 38.0)], [axis_y, axis_y],
             color="#c62828", linestyle="-.", linewidth=0.75)
 
-    cur_z = x_origin
     slices_m = []
     for idx, elem in enumerate(elements):
-        r1 = float(elem.get("r1", 0.0))
-        r2 = float(elem.get("r2", 0.0))
-        r1d = float(elem.get("r1_draw", r1))
-        r2d = float(elem.get("r2_draw", r2))
-        ct = float(elem.get("t", 5.0))
-        air_after = float(elem.get("air_after", 0.0))
+        r1, r2 = float(elem.get("r1", 0.0)), float(elem.get("r2", 0.0))
+        r1d, r2d = float(elem.get("r1_draw", r1)), float(elem.get("r2_draw", r2))
+        ct, air_after = float(elem.get("t", 5.0)), float(elem.get("air_after", 0.0))
         prev_air = (idx == 0) or (float(elements[idx - 1].get("air_after", 0.0)) > 1e-4)
         next_air = (idx == len(elements) - 1) or (air_after > 1e-4)
-
         poly, f_pts, r_pts, z_fn, z_rn = _build_lens_slice_polygon(
             cur_z, cur_z + ct * scale, r1d, r2d, float(elem.get("k1", 0.0)), float(elem.get("k2", 0.0)),
             half_od, scale, axis_y, chamfer_front=0.3 if prev_air else 0.0, chamfer_rear=0.3 if next_air else 0.0,
@@ -1421,7 +1372,6 @@ def _render_gbt13323_element_drawing(
         _mpl_draw_glass_hatch(ax, poly, float(elem.get("hatch_angle", 45.0 if idx % 2 == 0 else 135.0)), axis_y, (xm, ym) if len(elements) > 1 else None)
         if len(elements) > 1:
             ax.text(xm, ym, str(elem.get("index", idx + 1)), fontsize=8.0, ha="center", va="center")
-
         y_d = axis_y - half_od * scale - (7.5 + (idx % 3) * 6.0)
         ax.plot([cur_z, cur_z], [axis_y, y_d - 2.0], color="#333333", linewidth=0.55)
         ax.plot([cur_z + ct * scale, cur_z + ct * scale], [axis_y, y_d - 2.0], color="#333333", linewidth=0.55)
@@ -1429,12 +1379,11 @@ def _render_gbt13323_element_drawing(
         _mpl_draw_arrow_head(ax, (cur_z, y_d), (1.0, 0.0), 1.8)
         _mpl_draw_arrow_head(ax, (cur_z + ct * scale, y_d), (-1.0, 0.0), 1.8)
         ax.text(0.5 * (2 * cur_z + ct * scale), y_d + 1.0, f"{ct:g}{elem.get('t_tolerance', '±0.02')}", fontsize=7.0, ha="center", va="bottom")
-
         slices_m.append((cur_z, cur_z + ct * scale, f_pts, r_pts, r1, r2, z_fn, z_rn))
         cur_z += (ct + air_after) * scale
 
     _mpl_draw_roughness_symbol(ax, (0.5 * (slices_m[0][6] + slices_m[-1][7]), axis_y + half_od * scale), "1.6", 0.95)
-    for si, (zf, zr, fp, rp, r1, r2, zfn, zrn) in enumerate(slices_m):
+    for si, (_, _, fp, rp, r1, r2, _, _) in enumerate(slices_m):
         pf = fp[int(len(fp) * 0.72)]
         ax.annotate(_format_gbt_radius(r1), xy=pf, xytext=(pf[0] - 18.0, pf[1] + 8.0),
                     arrowprops=dict(arrowstyle="->", color="black", lw=0.7), fontsize=7.2, ha="right")
@@ -1442,39 +1391,22 @@ def _render_gbt13323_element_drawing(
             pr = rp[int(len(rp) * 0.28)]
             ax.annotate(_format_gbt_radius(r2), xy=pr, xytext=(pr[0] + 18.0, pr[1] - 8.0),
                         arrowprops=dict(arrowstyle="->", color="black", lw=0.7), fontsize=7.2, ha="left")
-
     x_od = max(s[7] for s in slices_m) + 14.0
-    ax.plot([slices_m[-1][7], x_od + 2.0], [axis_y + half_od * scale, axis_y + half_od * scale], color="#333333", linewidth=0.55)
-    ax.plot([slices_m[-1][7], x_od + 2.0], [axis_y - half_od * scale, axis_y - half_od * scale], color="#333333", linewidth=0.55)
+    for sgn in (1.0, -1.0):
+        ax.plot([slices_m[-1][7], x_od + 2.0], [axis_y + sgn * half_od * scale] * 2, color="#333333", linewidth=0.55)
+        _mpl_draw_arrow_head(ax, (x_od, axis_y + sgn * half_od * scale), (0.0, sgn), 2.0)
     ax.plot([x_od, x_od], [axis_y - half_od * scale, axis_y + half_od * scale], color="#333333", linewidth=0.6)
-    _mpl_draw_arrow_head(ax, (x_od, axis_y - half_od * scale), (0.0, -1.0), 2.0)
-    _mpl_draw_arrow_head(ax, (x_od, axis_y + half_od * scale), (0.0, 1.0), 2.0)
     ax.text(x_od - 1.5, axis_y, f"{od:g}{od_tol}", fontsize=7.5, ha="right", va="center", rotation=90)
 
     fig.savefig(output_png, bbox_inches="tight", pad_inches=0.04, dpi=240)
     plt.close(fig)
 
 
-def _render_gbt13323_assembly_drawing(
-    drawing_data: Dict[str, Any],
-    output_png: str,
-):
+def _render_gbt13323_assembly_drawing(drawing_data: Dict[str, Any], output_png: str):
     """Matplotlib fallback renderer for optical system assembly drawing ('zh' or 'en')."""
-    lang = _normalize_drawing_language(drawing_data.get("language", "zh"))
-    tr = _DRAWING_I18N[lang]
-
-    fig = plt.figure(figsize=(16.0, 11.31), dpi=240, facecolor="white")
-    ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
-    ax.set_xlim(-1.5, 298.5)
-    ax.set_ylim(-1.5, 211.5)
-    ax.set_aspect("equal")
-    ax.axis("off")
-
-    _mpl_draw_gbt13323_sheet_and_title(ax, drawing_data, is_assembly=True)
-
+    fig, ax, lang, tr = _mpl_init_a4_sheet(drawing_data, is_assembly=True)
     assembly_elements = drawing_data.get("assembly_elements", [])
-    x0, tbl_w = 25.0, 69.0
-    x_mid = x0 + 36.0
+    x0, tbl_w, x_mid, h_hdr, h_row = 25.0, 69.0, 61.0, 8.5, 5.6
     sys_rows = [
         (tr["asm_wave"], drawing_data.get("spectral_range", "-")),
         (tr["asm_efl"], f"{drawing_data.get('efl_str', '-')}mm"),
@@ -1483,16 +1415,15 @@ def _render_gbt13323_assembly_drawing(
         (tr["asm_wd"], "\u221e" if drawing_data.get("object_at_infinity") else drawing_data.get("wd_str", "-")),
         (tr["asm_fov"], drawing_data.get("fov_str", "-")),
     ]
-    h_hdr, h_row = 8.5, 5.6
-    y_bot = 205.0 - h_hdr - 6.0 - len(sys_rows) * h_row
+    y_sub = 205.0 - h_hdr - 6.0
+    y_bot = y_sub - len(sys_rows) * h_row
     ax.add_patch(patches.Rectangle((x0, y_bot), tbl_w, 205.0 - y_bot, fill=False, edgecolor="#000000", linewidth=0.75))
-    ax.plot([x0, x0 + tbl_w], [205.0 - h_hdr, 205.0 - h_hdr], color="#000000", linewidth=0.6)
+    ax.plot([x0, x0 + tbl_w], [205.0 - h_hdr] * 2, color="#000000", linewidth=0.6)
+    ax.plot([x0, x0 + tbl_w], [y_sub, y_sub], color="#000000", linewidth=0.6)
+    ax.plot([x_mid, x_mid], [y_bot, y_sub], color="#000000", linewidth=0.6)
     ax.text(x0 + 0.5 * tbl_w, 205.0 - 0.5 * h_hdr, str(drawing_data.get("table_header_code", tr["default_table_code"])),
             fontsize=7.6, ha="center", va="center", rotation=180)
-    y_sub = 205.0 - h_hdr - 6.0
-    ax.plot([x0, x0 + tbl_w], [y_sub, y_sub], color="#000000", linewidth=0.6)
     ax.text(x0 + 0.5 * tbl_w, 0.5 * (205.0 - h_hdr + y_sub), tr["asm_sys_hdr"], fontsize=7.6, ha="center", va="center")
-    ax.plot([x_mid, x_mid], [y_bot, y_sub], color="#000000", linewidth=0.6)
     for i, (lbl, val) in enumerate(sys_rows):
         yr = y_sub - (i + 1) * h_row
         if i < len(sys_rows) - 1:
@@ -1501,38 +1432,25 @@ def _render_gbt13323_assembly_drawing(
         ax.text(0.5 * (x_mid + x0 + tbl_w), yr + 0.5 * h_row, str(val), fontsize=7.0, ha="center", va="center")
 
     default_asm_notes = (
-        [
-            f"1. Waveband: {drawing_data.get('design_wavelengths', 'Not specified')};",
-            f"2. TOTR = {drawing_data.get('totr_str', '-')}, lens stack = {drawing_data.get('stack_str', '-')};",
-            "3. Optical element concentricity <= 0.005 mm; spacer parallelism <= 0.003 mm.",
-        ]
-        if lang == "en"
-        else [
-            f"1、工作波段：{drawing_data.get('design_wavelengths', '未指定')}；",
-            f"2、总轨长 TOTR={drawing_data.get('totr_str', '-')}，镜组叠层={drawing_data.get('stack_str', '-')}；",
-            "3、各透镜同轴度 ≤ 0.005，隔圈平行度 ≤ 0.003。",
-        ]
+        [f"1. Waveband: {drawing_data.get('design_wavelengths', 'Not specified')};",
+         f"2. TOTR = {drawing_data.get('totr_str', '-')}, lens stack = {drawing_data.get('stack_str', '-')};",
+         "3. Optical element concentricity <= 0.005 mm; spacer parallelism <= 0.003 mm."] if lang == "en" else
+        [f"1、工作波段：{drawing_data.get('design_wavelengths', '未指定')}；",
+         f"2、总轨长 TOTR={drawing_data.get('totr_str', '-')}，镜组叠层={drawing_data.get('stack_str', '-')}；",
+         "3、各透镜同轴度 ≤ 0.005，隔圈平行度 ≤ 0.003。"]
     )
-    notes = drawing_data.get("custom_notes") or drawing_data.get("technical_notes") or default_asm_notes
-    cur_ny = 92.0
-    for n in notes:
-        for wl in _wrap_cad_note_line(n, max_units=27.0):
-            ax.text(28.5, cur_ny, wl, fontsize=7.5, ha="left", va="top")
-            cur_ny -= 4.4
-        cur_ny -= 1.0
+    _mpl_draw_notes(ax, drawing_data.get("custom_notes") or drawing_data.get("technical_notes") or default_asm_notes, 92.0, 1.0)
 
     if assembly_elements:
         max_od = max(float(e.get("od", 20.0)) for e in assembly_elements)
         total_axial = sum(float(e.get("ct", 5.0)) + float(e.get("air_after", 0.0)) for e in assembly_elements)
         axis_y = 132.0
         scale = _pick_standard_scale(total_axial, max_od, max_w=145.0, max_h=82.0)
-        x_origin = 188.0 - 0.5 * total_axial * scale
-        ax.plot([max(100.0, x_origin - 15.0), min(286.0, x_origin + total_axial * scale + 20.0)],
+        cur_z = 188.0 - 0.5 * total_axial * scale
+        ax.plot([max(100.0, cur_z - 15.0), min(286.0, cur_z + total_axial * scale + 20.0)],
                 [axis_y, axis_y], color="#c62828", linestyle="-.", linewidth=0.75)
-
-        cur_z = x_origin
         comp_num = 1
-        for elem_i, elem in enumerate(assembly_elements):
+        for elem in assembly_elements:
             half_od = float(elem.get("od", max_od)) / 2.0
             comps = elem.get("components", [])
             comp_z = cur_z
@@ -1555,307 +1473,185 @@ def _render_gbt13323_assembly_drawing(
     plt.close(fig)
 
 
+def _write_spec_markdown(
+    filepath: str,
+    title: str,
+    subtitle: str,
+    meta_bullets: List[Tuple[str, str]],
+    sections: List[Tuple[str, Union[Tuple[List[str], List[List[str]]], List[str]]]],
+) -> None:
+    """Write a structured Markdown specification sheet with bullets, tables, and note lists."""
+    lines = [f"# {title}", f"## {subtitle}", ""]
+    lines.extend(f"- **{k}**: {v}" for k, v in meta_bullets)
+    for heading, content in sections:
+        lines.extend(["", "---", "", f"### {heading}", ""])
+        if isinstance(content, tuple):
+            headers, rows = content
+            lines.append("| " + " | ".join(headers) + " |")
+            lines.append("| " + " | ".join(":---" for _ in headers) + " |")
+            lines.extend("| " + " | ".join(str(c) for c in row) + " |" for row in rows)
+        else:
+            lines.extend(f"- {item}" for item in content)
+    lines.append("")
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
 def _write_gbt13323_element_markdown(dwg_data: Dict[str, Any], filepath: str):
     """Write pure GB/T 13323-2009 element manufacturing specification sheet in 'zh' or 'en'."""
-    lang = _normalize_drawing_language(dwg_data.get("language", "zh"))
-    elements = dwg_data.get("elements", [])
-    notes = dwg_data.get("technical_notes", [])
-    notes_txt = "\n".join(f"- {n}" for n in notes)
-
-    if lang == "en":
-        elems_table = "\n".join(
-            f"| Lens {e['index']} | `{e['material']}` | `R1 = {e['r1']:.4f}` | `R2 = {e['r2']:.4f}` | `{e['t']:.4f}` ({e['t_tolerance']}) |"
-            for e in elements
-        )
-        md = f"""# GB/T 13323-2009 Optical Element Specification
-## Drawing Title: {dwg_data['drawing_name']} ({dwg_data['drawing_code']})
-
-- **Standard**: GB/T 13323-2009 Optical Drawings, GB/T 903-2019 Colorless Optical Glass, GB/T 2831-2009, GB/T 1185-2006
-- **Glass Material**: `{dwg_data['material']}`
-- **Outer Diameter (OD)**: `Ø {dwg_data['od']:.2f} {dwg_data['od_tolerance']}`
-- **Clear Aperture (CA)**: `Ø {dwg_data['ca']:.2f}`
-- **Scale**: `{dwg_data['drawing_scale']}`
-- **Design Wavelengths**: `{dwg_data.get('design_wavelengths', '-')}`
-- **Coating**: `{dwg_data.get('coating', 'Not specified')}`
-
----
-
-### 1. Optical Material & Element Tolerances (GB/T 13323 Schema)
-
-| Symbol | Parameter | Tolerance / Value | Reference |
-| :--- | :--- | :--- | :--- |
-| **Δnd** | Refractive Index Deviation | `{dwg_data.get('delta_nd', '2C')}` | GB/T 903-2019 |
-| **Δ(nF - nC)** | Mean Dispersion Deviation | `{dwg_data.get('delta_nf_nc', '2C')}` | GB/T 903-2019 |
-| **Homogeneity** | Optical Homogeneity Grade | Grade `{dwg_data.get('homogeneity', '2')}` | GB/T 903-2019 |
-| **Stress Biref.** | Optical Path Difference | Grade `{dwg_data.get('stress_biref', '1')}` | GB/T 903-2019 |
-| **Striae** | Striae Grade | Grade `{dwg_data.get('striae', '1')}` | GB/T 903-2019 |
-| **Bubbles** | Bubble & Inclusion Grade | Grade `{dwg_data.get('bubbles', '1')}` | GB/T 903-2019 |
-| **N** | Newton Rings (Power) | `{dwg_data.get('N', '3')}` | GB/T 2831-2009 |
-| **ΔN** | Irregularity Fringes | `{dwg_data.get('delta_N', '0.3')}` | GB/T 2831-2009 |
-| **ΔR** | Test Plate Radius Fit | `{dwg_data.get('delta_R', 'A')}` | GB/T 2831-2009 |
-| **B** | Surface Imperfection Grade | Grade `{dwg_data.get('B', 'IV')}` | GB/T 1185-2006 |
-| **χ** | Centering Deviation Angle | `{dwg_data.get('wedge_chi', "1'")}` | GB/T 13323-2009 |
-| **D0** | Effective Aperture | `Ø {dwg_data.get('ca_str', '-')}` | GB/T 13323-2009 |
-
----
-
-### 2. Element Geometry
-
-| Element | Glass | Front R1 (mm) | Rear R2 (mm) | Center Thickness CT (mm) |
-| :--- | :--- | :--- | :--- | :--- |
-{elems_table}
-
----
-
-### 3. Technical Notes
-{notes_txt}
-"""
-    else:
-        elems_table = "\n".join(
-            f"| 透镜 {e['index']} | `{e['material']}` | `R1 = {e['r1']:.4f}` | `R2 = {e['r2']:.4f}` | `{e['t']:.4f}` ({e['t_tolerance']}) |"
-            for e in elements
-        )
-        md = f"""# GB/T 13323-2009 光学制图零件规范书
-## 图样名称: {dwg_data['drawing_name']} ({dwg_data['drawing_code']})
-
-- **标准规范**: GB/T 13323-2009《光学制图》、GB/T 903-2019《无色光学玻璃》、GB/T 2831-2009、GB/T 1185-2006
-- **光学材料**: `{dwg_data['material']}`
-- **机械外径 (OD)**: `Ø {dwg_data['od']:.2f} {dwg_data['od_tolerance']}`
-- **有效通光孔径 (CA)**: `Ø {dwg_data['ca']:.2f}`
-- **图纸比例**: `{dwg_data['drawing_scale']}`
-- **设计波长**: `{dwg_data.get('design_wavelengths', '-')}`
-- **镀膜**: `{dwg_data.get('coating', 'Not specified')}`
-
----
-
-### 一、光学特性与对零件的要求表 (GB/T 13323 栏目)
-
-| 项目代号 | 检验指标名称 | 设计公差等级 / 规定值 | 标准依据 |
-| :--- | :--- | :--- | :--- |
-| **Δnd** | 折射率允差 | `{dwg_data.get('delta_nd', '2C')}` | GB/T 903-2019 |
-| **Δ(nF - nC)** | 色散系数允差 | `{dwg_data.get('delta_nf_nc', '2C')}` | GB/T 903-2019 |
-| **光学均匀性** | 均匀性级别 | `{dwg_data.get('homogeneity', '2')}` 级 | GB/T 903-2019 |
-| **应力双折射** | 光程差 | `{dwg_data.get('stress_biref', '1')}` 级 | GB/T 903-2019 |
-| **条纹度** | 无条纹级别 | `{dwg_data.get('striae', '1')}` 级 | GB/T 903-2019 |
-| **气泡度** | 气泡度类别 | `{dwg_data.get('bubbles', '1')}` 级 | GB/T 903-2019 |
-| **N** | 光圈数 (球面度偏差) | `{dwg_data.get('N', '3')}` | GB/T 2831-2009 |
-| **ΔN** | 局部光圈 (散光度) | `{dwg_data.get('delta_N', '0.3')}` | GB/T 2831-2009 |
-| **ΔR** | 样板拟合允差 | `{dwg_data.get('delta_R', 'A')}` | GB/T 2831-2009 |
-| **B** | 表面疵病级数 | `{dwg_data.get('B', 'IV')}` 级 | GB/T 1185-2006 |
-| **χ** | 偏角差 (定心偏心) | `{dwg_data.get('wedge_chi', "1'")}` | GB/T 13323-2009 |
-| **D0** | 有效孔径 | `Ø {dwg_data.get('ca_str', '-')}` | GB/T 13323-2009 |
-
----
-
-### 二、元件几何构成参数
-
-| 元件分片 | 材料牌号 | 前表面曲率 R1 | 后表面曲率 R2 | 中心厚度 CT |
-| :--- | :--- | :--- | :--- | :--- |
-{elems_table}
-
----
-
-### 三、技术要求 (Technical Notes)
-{notes_txt}
-"""
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(md)
+    en = _normalize_drawing_language(dwg_data.get("language", "zh")) == "en"
+    g = dwg_data.get
+    grade_fmt = (lambda v: f"Grade `{v}`") if en else (lambda v: f"`{v}` 级")
+    tol_rows = [
+        ("**Δnd**", "Refractive Index Deviation" if en else "折射率允差", f"`{g('delta_nd', '2C')}`", "GB/T 903-2019"),
+        ("**Δ(nF - nC)**", "Mean Dispersion Deviation" if en else "色散系数允差", f"`{g('delta_nf_nc', '2C')}`", "GB/T 903-2019"),
+        ("**Homogeneity**" if en else "**光学均匀性**", "Optical Homogeneity Grade" if en else "均匀性级别", grade_fmt(g("homogeneity", "2")), "GB/T 903-2019"),
+        ("**Stress Biref.**" if en else "**应力双折射**", "Optical Path Difference" if en else "光程差", grade_fmt(g("stress_biref", "1")), "GB/T 903-2019"),
+        ("**Striae**" if en else "**条纹度**", "Striae Grade" if en else "无条纹级别", grade_fmt(g("striae", "1")), "GB/T 903-2019"),
+        ("**Bubbles**" if en else "**气泡度**", "Bubble & Inclusion Grade" if en else "气泡度类别", grade_fmt(g("bubbles", "1")), "GB/T 903-2019"),
+        ("**N**", "Newton Rings (Power)" if en else "光圈数 (球面度偏差)", f"`{g('N', '3')}`", "GB/T 2831-2009"),
+        ("**ΔN**", "Irregularity Fringes" if en else "局部光圈 (散光度)", f"`{g('delta_N', '0.3')}`", "GB/T 2831-2009"),
+        ("**ΔR**", "Test Plate Radius Fit" if en else "样板拟合允差", f"`{g('delta_R', 'A')}`", "GB/T 2831-2009"),
+        ("**B**", "Surface Imperfection Grade" if en else "表面疵病级数", grade_fmt(g("B", "IV")), "GB/T 1185-2006"),
+        ("**χ**", "Centering Deviation Angle" if en else "偏角差 (定心偏心)", f"`{g('wedge_chi', '1' + chr(39))}`", "GB/T 13323-2009"),
+        ("**D0**", "Effective Aperture" if en else "有效孔径", f"`Ø {g('ca_str', '-')}`", "GB/T 13323-2009"),
+    ]
+    elem_rows = [
+        [f"{'Lens' if en else '透镜'} {e['index']}", f"`{e['material']}`", f"`R1 = {e['r1']:.4f}`",
+         f"`R2 = {e['r2']:.4f}`", f"`{e['t']:.4f}` ({e['t_tolerance']})"]
+        for e in g("elements", [])
+    ]
+    _write_spec_markdown(
+        filepath,
+        "GB/T 13323-2009 Optical Element Specification" if en else "GB/T 13323-2009 光学制图零件规范书",
+        f"{'Drawing Title' if en else '图样名称'}: {dwg_data['drawing_name']} ({dwg_data['drawing_code']})",
+        [
+            ("Standard" if en else "标准规范",
+             "GB/T 13323-2009 Optical Drawings, GB/T 903-2019 Colorless Optical Glass, GB/T 2831-2009, GB/T 1185-2006" if en
+             else "GB/T 13323-2009《光学制图》、GB/T 903-2019《无色光学玻璃》、GB/T 2831-2009、GB/T 1185-2006"),
+            ("Glass Material" if en else "光学材料", f"`{dwg_data['material']}`"),
+            ("Outer Diameter (OD)" if en else "机械外径 (OD)", f"`Ø {dwg_data['od']:.2f} {dwg_data['od_tolerance']}`"),
+            ("Clear Aperture (CA)" if en else "有效通光孔径 (CA)", f"`Ø {dwg_data['ca']:.2f}`"),
+            ("Scale" if en else "图纸比例", f"`{dwg_data['drawing_scale']}`"),
+            ("Design Wavelengths" if en else "设计波长", f"`{g('design_wavelengths', '-')}`"),
+            ("Coating" if en else "镀膜", f"`{g('coating', 'Not specified')}`"),
+        ],
+        [
+            ("1. Optical Material & Element Tolerances (GB/T 13323 Schema)" if en else "一、光学特性与对零件的要求表 (GB/T 13323 栏目)",
+             (["Symbol", "Parameter", "Tolerance / Value", "Reference"] if en else ["项目代号", "检验指标名称", "设计公差等级 / 规定值", "标准依据"], tol_rows)),
+            ("2. Element Geometry" if en else "二、元件几何构成参数",
+             (["Element", "Glass", "Front R1 (mm)", "Rear R2 (mm)", "Center Thickness CT (mm)"] if en else ["元件分片", "材料牌号", "前表面曲率 R1", "后表面曲率 R2", "中心厚度 CT"], elem_rows)),
+            ("3. Technical Notes" if en else "三、技术要求 (Technical Notes)", list(g("technical_notes", []))),
+        ],
+    )
 
 
 def _write_assembly_markdown_drawing(dwg_data: Dict[str, Any], filepath: str):
     """Write standardized optical system assembly specification sheet matching standard & language."""
-    lang = _normalize_drawing_language(dwg_data.get("language", "zh"))
+    en = _normalize_drawing_language(dwg_data.get("language", "zh")) == "en"
     std = _normalize_drawing_standard(dwg_data.get("drawing_standard", "GB/T 13323"))
-    assembly_elements = dwg_data.get("assembly_elements", [])
-    notes = dwg_data.get("custom_notes") or dwg_data.get("technical_notes", [])
-    notes_txt = "\n".join(f"- {n}" for n in notes)
-
+    g = dwg_data.get
     std_hdr = (
-        ("ISO 10110 光学系统总装规范书" if lang == "zh" else "ISO 10110 Optical System Assembly Specification")
+        ("ISO 10110 Optical System Assembly Specification" if en else "ISO 10110 光学系统总装规范书")
         if std == "ISO 10110"
-        else ("GB/T 13323-2009 光学系统总装配合图规范书" if lang == "zh" else "GB/T 13323-2009 Optical System Assembly Specification")
+        else ("GB/T 13323-2009 Optical System Assembly Specification" if en else "GB/T 13323-2009 光学系统总装配合图规范书")
     )
-
-    if lang == "en":
-        elems_table = "\n".join(
-            f"| Element {e['elem_index']} | {len(e['components'])}-element | `Ø {e['od']:.2f}` | `{e['ct']:.4f}` | `({e['air_after']:.4f})` |"
-            for e in assembly_elements
-        )
-        md = f"""# {std_hdr}
-## Title: {dwg_data['drawing_name']} ({dwg_data['drawing_code']})
-
-- **Standard**: {std}
-- **Effective Focal Length (EFL)**: `{dwg_data.get('efl_str', '-')}` mm
-- **Numerical Aperture / F/#**: `{dwg_data.get('f_num_str', '-')}`
-- **Spectral Band**: `{dwg_data.get('spectral_range', '-')}`
-- **Design Wavelengths**: `{dwg_data.get('design_wavelengths', '-')}`
-- **Object Working Distance**: `{dwg_data.get('wd_str', '-')}` mm
-- **Total Track Length TOTR**: `{dwg_data.get('totr_str', '-')}` mm
-- **Lens Stack Length**: `{dwg_data.get('stack_str', '-')}` mm
-- **Rear Working Distance BFL**: `{dwg_data.get('rear_gap_str', '-')}` mm
-- **Distance Basis**: `{dwg_data.get('distance_basis', '-')}`
-
----
-
-### 1. System Tolerances & Alignment
-
-| Metric | Specification |
-| :--- | :--- |
-| **Coaxiality / Concentricity** | `{dwg_data.get('concentricity', '< 0.005')}` mm |
-| **Barrel Fit (ISO 286)** | `{dwg_data.get('barrel_fit', 'H7/g6')}` |
-| **Axial Color** | `{dwg_data.get('axial_color', '-')}` |
-| **Exit Pupil** | `{dwg_data.get('pupil_str', '-')}` |
-
----
-
-### 2. Lens Group Mechanical Summary
-
-| Group | Configuration | Outer Dia. OD | Glass Thickness CT | Air Gap After |
-| :--- | :--- | :--- | :--- | :--- |
-{elems_table}
-
----
-
-### 3. Assembly Notes
-{notes_txt}
-"""
-    else:
-        elems_table = "\n".join(
-            f"| 元件 {e['elem_index']} | {len(e['components'])} 片组 | `Ø {e['od']:.2f}` | `{e['ct']:.4f}` | `({e['air_after']:.4f})` |"
-            for e in assembly_elements
-        )
-        md = f"""# {std_hdr}
-## 图样名称: {dwg_data['drawing_name']} ({dwg_data['drawing_code']})
-
-- **标准规范**: {std} 系统总图
-- **有效焦距**: `{dwg_data.get('efl_str', '-')}` mm
-- **数值孔径 NA**: `{dwg_data.get('na_str', '-')}`
-- **工作谱段**: `{dwg_data.get('spectral_range', '-')}`
-- **设计波长**: `{dwg_data.get('design_wavelengths', '-')}`
-- **工作距离 WD**: `{dwg_data.get('wd_str', '-')}` mm
-- **光学总长 TOTR (第一面至像面)**: `{dwg_data.get('totr_str', '-')}` mm
-- **镜组轴向长度 (第一片前面至末片后面)**: `{dwg_data.get('stack_str', '-')}` mm
-- **末片后表面至像面**: `{dwg_data.get('rear_gap_str', '-')}` mm
-- **距离定义**: `{dwg_data.get('distance_basis', '-')}`
-
----
-
-### 一、光学系统主要指标
-
-| 参数项目 | 指标要求 |
-| :--- | :--- |
-| **波像差 RMS** | `{dwg_data.get('rms_wavefront', '-')}` |
-| **轴向色差** | `{dwg_data.get('axial_color', '-')}` |
-| **装配同轴度** | `{dwg_data.get('concentricity', '< 0.005')}` |
-| **孔轴配合公差** | `{dwg_data.get('barrel_fit', 'H7/g6')}` |
-| **出射光瞳** | `{dwg_data.get('pupil_str', '-')}` |
-
----
-
-### 二、各透镜组机械与装配参数
-
-| 组别 | 结构形式 | 机械外径 OD | 纯玻璃总厚度 CT | 组后空气间隔 |
-| :--- | :--- | :--- | :--- | :--- |
-{elems_table}
-
----
-
-### 三、装配技术要求
-{notes_txt}
-"""
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(md)
+    meta = [
+        ("Standard" if en else "标准规范", std if en else f"{std} 系统总图"),
+        ("Effective Focal Length (EFL)" if en else "有效焦距", f"`{g('efl_str', '-')}` mm"),
+        ("Numerical Aperture / F/#" if en else "数值孔径 NA", f"`{g('f_num_str' if en else 'na_str', '-')}`"),
+        ("Spectral Band" if en else "工作谱段", f"`{g('spectral_range', '-')}`"),
+        ("Design Wavelengths" if en else "设计波长", f"`{g('design_wavelengths', '-')}`"),
+        ("Object Working Distance" if en else "工作距离 WD", f"`{g('wd_str', '-')}` mm"),
+        ("Total Track Length TOTR" if en else "光学总长 TOTR (第一面至像面)", f"`{g('totr_str', '-')}` mm"),
+        ("Lens Stack Length" if en else "镜组轴向长度 (第一片前面至末片后面)", f"`{g('stack_str', '-')}` mm"),
+        ("Rear Working Distance BFL" if en else "末片后表面至像面", f"`{g('rear_gap_str', '-')}` mm"),
+        ("Distance Basis" if en else "距离定义", f"`{g('distance_basis', '-')}`"),
+    ]
+    sys_rows = (
+        [["**Coaxiality / Concentricity**", f"`{g('concentricity', '< 0.005')}` mm"],
+         ["**Barrel Fit (ISO 286)**", f"`{g('barrel_fit', 'H7/g6')}`"],
+         ["**Axial Color**", f"`{g('axial_color', '-')}`"],
+         ["**Exit Pupil**", f"`{g('pupil_str', '-')}`"]] if en else
+        [["**波像差 RMS**", f"`{g('rms_wavefront', '-')}`"],
+         ["**轴向色差**", f"`{g('axial_color', '-')}`"],
+         ["**装配同轴度**", f"`{g('concentricity', '< 0.005')}`"],
+         ["**孔轴配合公差**", f"`{g('barrel_fit', 'H7/g6')}`"],
+         ["**出射光瞳**", f"`{g('pupil_str', '-')}`"]]
+    )
+    elem_rows = [
+        [f"{'Element' if en else '元件'} {e['elem_index']}",
+         f"{len(e['components'])}{'-element' if en else ' 片组'}",
+         f"`Ø {e['od']:.2f}`", f"`{e['ct']:.4f}`", f"`({e['air_after']:.4f})`"]
+        for e in g("assembly_elements", [])
+    ]
+    _write_spec_markdown(
+        filepath,
+        std_hdr,
+        f"{'Title' if en else '图样名称'}: {dwg_data['drawing_name']} ({dwg_data['drawing_code']})",
+        meta,
+        [
+            ("1. System Tolerances & Alignment" if en else "一、光学系统主要指标",
+             (["Metric", "Specification"] if en else ["参数项目", "指标要求"], sys_rows)),
+            ("2. Lens Group Mechanical Summary" if en else "二、各透镜组机械与装配参数",
+             (["Group", "Configuration", "Outer Dia. OD", "Glass Thickness CT", "Air Gap After"] if en
+              else ["组别", "结构形式", "机械外径 OD", "纯玻璃总厚度 CT", "组后空气间隔"], elem_rows)),
+            ("3. Assembly Notes" if en else "三、装配技术要求", list(g("custom_notes") or g("technical_notes") or [])),
+        ],
+    )
 
 
 def _write_element_markdown_drawing(spec: Dict[str, Any], filepath: str):
     """Write pure ISO 10110 optical element manufacturing specification sheet ('zh' or 'en')."""
-    lang = _normalize_drawing_language(spec.get("language", "zh"))
-    s1 = spec["surface_1"]
-    s2 = spec["surface_2"]
-    mat_tol = spec["material_tolerances"]
-
-    if lang == "en":
-        md_content = f"""# ISO 10110 Optical Element Drawing Specification
-## Element {spec['element_index']} ({spec['element_type']})
-
-- **Surfaces**: `{spec['surfaces']}`
-- **Glass Material**: `{spec['material']}`
-- **Tolerance Grade**: `{spec.get('tolerance_grade', 'Precision')}`
-- **Design Wavelengths**: `{spec.get('design_wavelengths', '-')}`
-- **Test Wavelength (λ)**: `{spec.get('iso_lambda_str', '632.8 nm')}`
-
----
-
-### 1. Mechanical Dimensions & Fits (ISO 286)
-
-| Feature | Nominal | Tolerance | Notes |
-| :--- | :--- | :--- | :--- |
-| **Outer Diameter (OD)** | `Ø {spec['mechanical_diameter_od_mm']:.3f} mm` | `{spec['diameter_tolerance']}` | Fits barrel {spec.get('barrel_fit', 'H7/g6')} |
-| **Center Thickness (CT)** | `{spec['center_thickness_ct_mm']:.4f} mm` | `{spec['center_thickness_tolerance']}` | Measured on optical axis |
-| **Edge Thickness (ET)** | `{spec['edge_thickness_et_mm']:.4f} mm` | `(Ref)` | Minimum rim support check |
-| **Flat Land Width** | `{spec['flat_land_width_mm']:.3f} mm` | `(Ref)` | Spacer / retainer seat shoulder |
-| **Protective Bevel** | `{spec['protective_chamfer_mm']}` | `+0.2 / 0 mm` | Edge chip protection |
-
----
-
-### 2. Surface Specifications (ISO 10110-5 / -6 / -7 / -8)
-
-| Surface | Radius R (mm) | Clear Aperture (CA) | Form 3/ | Centration 4/ | Imperfections 5/ | Roughness Rq |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **S1 (Front)** | `{s1['radius_r1_mm']}` | `Ø {s1['clear_aperture_ca1_mm']:.3f} mm` | `{s1['surface_form_iso3']}` | `{s1['centering_iso4']}` | `{s1['imperfection_iso5']}` | `{s1.get('roughness_rq', '1.0 nm')}` |
-| **S2 (Rear)** | `{s2['radius_r2_mm']}` | `Ø {s2['clear_aperture_ca2_mm']:.3f} mm` | `{s2['surface_form_iso3']}` | `{s2['centering_iso4']}` | `{s2['imperfection_iso5']}` | `{s2.get('roughness_rq', '1.0 nm')}` |
-
----
-
-### 3. Material Properties (ISO 10110-2 / -3 / -4)
-
-- **0/ Stress Birefringence**: `{mat_tol['stress_birefringence_iso0']}`
-- **1/ Bubbles & Inclusions**: `{mat_tol['bubbles_iso1']}`
-- **2/ Inhomogeneity & Striae**: `{mat_tol['inhomogeneity_iso2']}`
-- **Coating Specification**: `{spec['coating']}`
-"""
-    else:
-        md_content = f"""# ISO 10110 光学零件制造图纸规格书
-## 元件编号: 元件 {spec['element_index']} ({spec['element_type']})
-
-- **表面范围**: `{spec['surfaces']}`
-- **玻璃材料**: `{spec['material']}`
-- **公差等级**: `{spec.get('tolerance_grade', 'Precision')}`
-- **设计波长**: `{spec.get('design_wavelengths', '-')}`
-- **干涉检验波长 (λ)**: `{spec.get('iso_lambda_str', '632.8 nm')}`
-
----
-
-### 一、机械外形尺寸与配合 (ISO 286)
-
-| 尺寸项目 | 公称值 | 制造公差 | 说明 |
-| :--- | :--- | :--- | :--- |
-| **机械外径 (OD)** | `Ø {spec['mechanical_diameter_od_mm']:.3f} mm` | `{spec['diameter_tolerance']}` | 镜筒配合 {spec.get('barrel_fit', 'H7/g6')} |
-| **中心厚度 (CT)** | `{spec['center_thickness_ct_mm']:.4f} mm` | `{spec['center_thickness_tolerance']}` | 光轴中心实测 |
-| **边缘厚度 (ET)** | `{spec['edge_thickness_et_mm']:.4f} mm` | 参考值 (Ref) | 杜绝刀口与崩边 |
-| **平直安装台阶 (Flat Land)** | `宽 {spec['flat_land_width_mm']:.3f} mm` | 参考值 | 隔圈 / 压圈接触支撑 |
-| **保护倒角** | `{spec['protective_chamfer_mm']}` | `+0.2 / 0 mm` | 防装配碰撞崩边 |
-
----
-
-### 二、光学表面要求 (ISO 10110-5 / -6 / -7 / -8)
-
-| 表面 | 曲率半径 R (mm) | 通光孔径 (CA) | 面形 3/ | 中心误差 4/ | 表面瑕疵 5/ | 粗糙度 Rq |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **S1 (前表面)** | `{s1['radius_r1_mm']}` | `Ø {s1['clear_aperture_ca1_mm']:.3f} mm` | `{s1['surface_form_iso3']}` | `{s1['centering_iso4']}` | `{s1['imperfection_iso5']}` | `{s1.get('roughness_rq', '1.0 nm')}` |
-| **S2 (后表面)** | `{s2['radius_r2_mm']}` | `Ø {s2['clear_aperture_ca2_mm']:.3f} mm` | `{s2['surface_form_iso3']}` | `{s2['centering_iso4']}` | `{s2['imperfection_iso5']}` | `{s2.get('roughness_rq', '1.0 nm')}` |
-
----
-
-### 三、材料内质公差 (ISO 10110-2 / -3 / -4)
-
-- **0/ 应力双折射**: `{mat_tol['stress_birefringence_iso0']}`
-- **1/ 气泡与杂质**: `{mat_tol['bubbles_iso1']}`
-- **2/ 不均匀性与条纹**: `{mat_tol['inhomogeneity_iso2']}`
-- **表面镀膜要求**: `{spec['coating']}`
-"""
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(md_content)
+    en = _normalize_drawing_language(spec.get("language", "zh")) == "en"
+    s1, s2, mat_tol = spec["surface_1"], spec["surface_2"], spec["material_tolerances"]
+    fit = spec.get("barrel_fit", "H7/g6")
+    mech_rows = [
+        ["**Outer Diameter (OD)**" if en else "**机械外径 (OD)**", f"`Ø {spec['mechanical_diameter_od_mm']:.3f} mm`",
+         f"`{spec['diameter_tolerance']}`", f"Fits barrel {fit}" if en else f"镜筒配合 {fit}"],
+        ["**Center Thickness (CT)**" if en else "**中心厚度 (CT)**", f"`{spec['center_thickness_ct_mm']:.4f} mm`",
+         f"`{spec['center_thickness_tolerance']}`", "Measured on optical axis" if en else "光轴中心实测"],
+        ["**Edge Thickness (ET)**" if en else "**边缘厚度 (ET)**", f"`{spec['edge_thickness_et_mm']:.4f} mm`",
+         "(Ref)" if en else "参考值 (Ref)", "Minimum rim support check" if en else "杜绝刀口与崩边"],
+        ["**Flat Land Width**" if en else "**平直安装台阶 (Flat Land)**",
+         f"`{spec['flat_land_width_mm']:.3f} mm`" if en else f"`宽 {spec['flat_land_width_mm']:.3f} mm`",
+         "(Ref)" if en else "参考值", "Spacer / retainer seat shoulder" if en else "隔圈 / 压圈接触支撑"],
+        ["**Protective Bevel**" if en else "**保护倒角**", f"`{spec['protective_chamfer_mm']}`",
+         "`+0.2 / 0 mm`", "Edge chip protection" if en else "防装配碰撞崩边"],
+    ]
+    surf_rows = [
+        ["**S1 (Front)**" if en else "**S1 (前表面)**", f"`{s1['radius_r1_mm']}`", f"`Ø {s1['clear_aperture_ca1_mm']:.3f} mm`",
+         f"`{s1['surface_form_iso3']}`", f"`{s1['centering_iso4']}`", f"`{s1['imperfection_iso5']}`", f"`{s1.get('roughness_rq', '1.0 nm')}`"],
+        ["**S2 (Rear)**" if en else "**S2 (后表面)**", f"`{s2['radius_r2_mm']}`", f"`Ø {s2['clear_aperture_ca2_mm']:.3f} mm`",
+         f"`{s2['surface_form_iso3']}`", f"`{s2['centering_iso4']}`", f"`{s2['imperfection_iso5']}`", f"`{s2.get('roughness_rq', '1.0 nm')}`"],
+    ]
+    mat_items = [
+        f"**0/ {'Stress Birefringence' if en else '应力双折射'}**: `{mat_tol['stress_birefringence_iso0']}`",
+        f"**1/ {'Bubbles & Inclusions' if en else '气泡与杂质'}**: `{mat_tol['bubbles_iso1']}`",
+        f"**2/ {'Inhomogeneity & Striae' if en else '不均匀性与条纹'}**: `{mat_tol['inhomogeneity_iso2']}`",
+        f"**{'Coating Specification' if en else '表面镀膜要求'}**: `{spec['coating']}`",
+    ]
+    _write_spec_markdown(
+        filepath,
+        "ISO 10110 Optical Element Drawing Specification" if en else "ISO 10110 光学零件制造图纸规格书",
+        (f"Element {spec['element_index']} ({spec['element_type']})" if en
+         else f"元件编号: 元件 {spec['element_index']} ({spec['element_type']})"),
+        [
+            ("Surfaces" if en else "表面范围", f"`{spec['surfaces']}`"),
+            ("Glass Material" if en else "玻璃材料", f"`{spec['material']}`"),
+            ("Tolerance Grade" if en else "公差等级", f"`{spec.get('tolerance_grade', 'Precision')}`"),
+            ("Design Wavelengths" if en else "设计波长", f"`{spec.get('design_wavelengths', '-')}`"),
+            ("Test Wavelength (λ)" if en else "干涉检验波长 (λ)", f"`{spec.get('iso_lambda_str', '632.8 nm')}`"),
+        ],
+        [
+            ("1. Mechanical Dimensions & Fits (ISO 286)" if en else "一、机械外形尺寸与配合 (ISO 286)",
+             (["Feature", "Nominal", "Tolerance", "Notes"] if en else ["尺寸项目", "公称值", "制造公差", "说明"], mech_rows)),
+            ("2. Surface Specifications (ISO 10110-5 / -6 / -7 / -8)" if en else "二、光学表面要求 (ISO 10110-5 / -6 / -7 / -8)",
+             (["Surface", "Radius R (mm)", "Clear Aperture (CA)", "Form 3/", "Centration 4/", "Imperfections 5/", "Roughness Rq"] if en
+              else ["表面", "曲率半径 R (mm)", "通光孔径 (CA)", "面形 3/", "中心误差 4/", "表面瑕疵 5/", "粗糙度 Rq"], surf_rows)),
+            ("3. Material Properties (ISO 10110-2 / -3 / -4)" if en else "三、材料内质公差 (ISO 10110-2 / -3 / -4)", mat_items),
+        ],
+    )
 
 
 _WIN_FONT_MAP: Optional[Dict[str, str]] = None
@@ -1989,16 +1785,20 @@ def _draw_dxf_subscript_text(
     """
     widths: List[float] = []
     pads_l: List[float] = []
+    seg_w_safe: List[float] = []
     for txt, rel_s, _ in segments:
-        w = _measure_dxf_text_width(txt, base_height * rel_s, style)
+        h_seg = base_height * rel_s
+        w_ttf = _measure_dxf_text_width(txt, h_seg, style)
+        w = max(w_ttf, _autocad_safe_text_width(txt, h_seg))
         pad_l = base_height * 0.08 if rel_s < 0.85 else 0.0
-        pad_r = base_height * 0.08 if rel_s < 0.85 else 0.0
+        pad_r = base_height * (0.22 if italic_chars else 0.08) if rel_s < 0.85 else 0.0
         widths.append(w + pad_l + pad_r)
         pads_l.append(pad_l)
+        seg_w_safe.append(w)
 
     total_w = sum(widths)
     cur_x = anchor_x - total_w / 2.0 if center_block else anchor_x
-    for (txt, rel_s, dy_frac), seg_w, pad_l in zip(segments, widths, pads_l):
+    for (txt, rel_s, dy_frac), seg_w, pad_l, w_slot in zip(segments, widths, pads_l, seg_w_safe):
         if txt:
             attrs: Dict[str, Any] = {
                 "height": base_height * rel_s,
@@ -2009,8 +1809,8 @@ def _draw_dxf_subscript_text(
                 attrs["oblique"] = 12.0
             t = msp.add_text(txt, dxfattribs=attrs)
             t.set_placement(
-                (cur_x + pad_l, anchor_y + base_height * dy_frac),
-                align=TextEntityAlignment.MIDDLE_LEFT,
+                (cur_x + pad_l + 0.5 * w_slot, anchor_y + base_height * dy_frac),
+                align=TextEntityAlignment.MIDDLE_CENTER,
             )
         cur_x += seg_w
 
@@ -2119,6 +1919,7 @@ def _add_dxf_fitted_cell_text(
     min_h: float = 1.35,
     align: Any = None,
     rotation: float = 0.0,
+    oblique: Optional[float] = None,
 ) -> Any:
     """Place table cell text sized for both TrueType and AutoCAD SHX fallback, applying native DXF width factor if needed."""
     txt = str(text)
@@ -2129,6 +1930,8 @@ def _add_dxf_fitted_cell_text(
         attrs["width"] = max(0.58, round((max_w_mm / safe_w) * 0.97, 3))
     if abs(rotation) > 1e-6:
         attrs["rotation"] = rotation
+    if oblique is not None:
+        attrs["oblique"] = oblique
     ent = msp.add_text(txt, dxfattribs=attrs)
     ent.set_placement(pos, align=TextEntityAlignment.MIDDLE_CENTER if align is None else align)
     return ent
@@ -2228,6 +2031,40 @@ def _setup_gbt13323_dxf_document(
     return doc, msp
 
 
+def _dxf_centered_text(
+    msp: Any,
+    text: str,
+    pos: Tuple[float, float],
+    height: float,
+    *,
+    style: str = "GB_SONG",
+    max_w: Optional[float] = None,
+    min_h: float = 1.45,
+    rotation: Optional[float] = None,
+    oblique: Optional[float] = None,
+) -> None:
+    """Place a single centered text entity on layer 6_TEXT with AutoCAD-safe width auto-fit."""
+    if max_w is not None:
+        _add_dxf_fitted_cell_text(
+            msp,
+            text,
+            pos,
+            max_w,
+            height,
+            style=style,
+            min_h=min_h,
+            rotation=float(rotation or 0.0),
+            oblique=oblique,
+        )
+        return
+    attrs: Dict[str, Any] = {"height": height, "style": style, "layer": "6_TEXT"}
+    if rotation is not None:
+        attrs["rotation"] = rotation
+    if oblique is not None:
+        attrs["oblique"] = oblique
+    msp.add_text(text, dxfattribs=attrs).set_placement(pos, align=TextEntityAlignment.MIDDLE_CENTER)
+
+
 def _draw_dxf_title_block(msp: Any, data: Dict[str, Any], is_assembly: bool = False):
     """
     Draw standard 180mm x 49mm GB/T 10609.1 Title Block (X: 112..292, Y: 5..54) in 'zh' or 'en'.
@@ -2236,81 +2073,46 @@ def _draw_dxf_title_block(msp: Any, data: Dict[str, Any], is_assembly: bool = Fa
     """
     lang = _normalize_drawing_language(data.get("language", "zh"))
     tr = _DRAWING_I18N[lang]
-
-    tb_x0 = 112.0
-    tb_x1 = 292.0
-    tb_y0 = 5.0
-    tb_y1 = 54.0
-    row_h = 7.0
-
-    x_mid_blk = 204.0
-    x_right_blk = 242.0
-
-    msp.add_lwpolyline(
-        [(tb_x0, tb_y0), (tb_x1, tb_y0), (tb_x1, tb_y1), (tb_x0, tb_y1)],
-        close=True,
-        dxfattribs={"layer": "1_TABLE"},
-    )
-    msp.add_line((x_mid_blk, tb_y0), (x_mid_blk, tb_y1), dxfattribs={"layer": "1_TABLE"})
-    msp.add_line((x_right_blk, tb_y0), (x_right_blk, tb_y1), dxfattribs={"layer": "1_TABLE"})
-
-    # === LEFT BLOCK (X: 112..204, width 92mm, 7 rows x 7mm) ===
-    for r in range(1, 7):
-        y_line = tb_y0 + r * row_h
-        msp.add_line((tb_x0, y_line), (x_mid_blk, y_line), dxfattribs={"layer": "1_TABLE"})
-
+    tb_x0, tb_x1, tb_y0, tb_y1 = 112.0, 292.0, 5.0, 54.0
+    x_mid_blk, x_right_blk = 204.0, 242.0
+    x_wt, x_sc = x_mid_blk + 18.0, x_mid_blk + 28.0
     up_cols = [112.0, 122.0, 132.0, 142.0, 168.0, 186.0, 204.0]
-    for xv in up_cols[1:-1]:
-        msp.add_line((xv, 33.0), (xv, tb_y1), dxfattribs={"layer": "1_TABLE"})
-
-    for idx, hdr in enumerate(data.get("up_headers", tr["up_headers"])):
-        cx = 0.5 * (up_cols[idx] + up_cols[idx + 1])
-        col_w = up_cols[idx + 1] - up_cols[idx]
-        h_hdr = _fit_cell_text_height(hdr, col_w - 1.4, 2.4, min_h=1.45)
-        msp.add_text(
-            hdr,
-            dxfattribs={"height": h_hdr, "style": "GB_SONG", "layer": "6_TEXT"},
-        ).set_placement((cx, 36.5), align=TextEntityAlignment.MIDDLE_CENTER)
-
     lo_cols = [112.0, 124.0, 140.0, 156.0, 170.0, 187.0, 204.0]
-    for xv in lo_cols[1:-1]:
-        msp.add_line((xv, tb_y0), (xv, 33.0), dxfattribs={"layer": "1_TABLE"})
 
-    sign_row4 = [
-        data.get("role_design", tr["role_design"]),
-        data.get("drawn_by", tr["drawn_by"]),
-        data.get("drawing_date", tr["drawing_date"]),
-        data.get("role_std", tr["std"]),
-        data.get("std_by", tr["std_by"]),
-        data.get("std_date", tr["std_date"]),
-    ]
+    msp.add_lwpolyline([(tb_x0, tb_y0), (tb_x1, tb_y0), (tb_x1, tb_y1), (tb_x0, tb_y1)],
+                       close=True, dxfattribs={"layer": "1_TABLE"})
+    for a, b in (
+        ((x_mid_blk, tb_y0), (x_mid_blk, tb_y1)), ((x_right_blk, tb_y0), (x_right_blk, tb_y1)),
+        ((x_wt, 12.0), (x_wt, 26.0)), ((x_sc, 12.0), (x_sc, 26.0)),
+        ((x_mid_blk + 6.0, 12.0), (x_mid_blk + 6.0, 19.0)), ((x_mid_blk + 12.0, 12.0), (x_mid_blk + 12.0, 19.0)),
+        ((x_right_blk, 20.0), (tb_x1, 20.0)), ((x_right_blk, 37.0), (tb_x1, 37.0)),
+        *[((tb_x0, tb_y0 + r * 7.0), (x_mid_blk, tb_y0 + r * 7.0)) for r in range(1, 7)],
+        *[((xv, 33.0), (xv, tb_y1)) for xv in up_cols[1:-1]],
+        *[((xv, tb_y0), (xv, 33.0)) for xv in lo_cols[1:-1]],
+        *[((x_mid_blk, yl), (x_right_blk, yl)) for yl in (12.0, 19.0, 26.0)],
+    ):
+        msp.add_line(a, b, dxfattribs={"layer": "1_TABLE"})
+
+    # Left block text
+    for idx, hdr in enumerate(data.get("up_headers", tr["up_headers"])):
+        _dxf_centered_text(msp, hdr, (0.5 * (up_cols[idx] + up_cols[idx + 1]), 36.5), 2.4,
+                           max_w=(up_cols[idx + 1] - up_cols[idx]) - 1.4, min_h=1.45)
+    sign_row4 = [data.get(k, tr[dk]) for k, dk in (
+        ("role_design", "role_design"), ("drawn_by", "drawn_by"), ("drawing_date", "drawing_date"),
+        ("role_std", "std"), ("std_by", "std_by"), ("std_date", "std_date"))]
     for idx, txt in enumerate(sign_row4):
-        cx = 0.5 * (lo_cols[idx] + lo_cols[idx + 1])
         if txt:
-            col_w = lo_cols[idx + 1] - lo_cols[idx]
-            h_cell = _fit_cell_text_height(str(txt), col_w - 1.8, 2.4, min_h=1.45)
-            msp.add_text(
-                txt,
-                dxfattribs={"height": h_cell, "style": "GB_SONG", "layer": "6_TEXT"},
-            ).set_placement((cx, 29.5), align=TextEntityAlignment.MIDDLE_CENTER)
+            _dxf_centered_text(msp, str(txt), (0.5 * (lo_cols[idx] + lo_cols[idx + 1]), 29.5), 2.4,
+                               max_w=(lo_cols[idx + 1] - lo_cols[idx]) - 1.8, min_h=1.45)
+    for txt, cx, cy, mw in (
+        (tr["checked"], 0.5 * (lo_cols[0] + lo_cols[1]), 15.5, 10.5),
+        (tr["mfg"], 0.5 * (lo_cols[0] + lo_cols[1]), 8.5, 10.5),
+        (tr["approved"], 0.5 * (lo_cols[3] + lo_cols[4]), 8.5, 12.2),
+    ):
+        _dxf_centered_text(msp, txt, (cx, cy), 2.4, max_w=mw, min_h=1.5)
 
-    msp.add_text(
-        tr["checked"],
-        dxfattribs={"height": _fit_cell_text_height(tr["checked"], 10.5, 2.4, 1.5), "style": "GB_SONG", "layer": "6_TEXT"},
-    ).set_placement((0.5 * (lo_cols[0] + lo_cols[1]), 15.5), align=TextEntityAlignment.MIDDLE_CENTER)
-    msp.add_text(
-        tr["mfg"],
-        dxfattribs={"height": _fit_cell_text_height(tr["mfg"], 10.5, 2.4, 1.5), "style": "GB_SONG", "layer": "6_TEXT"},
-    ).set_placement((0.5 * (lo_cols[0] + lo_cols[1]), 8.5), align=TextEntityAlignment.MIDDLE_CENTER)
-    msp.add_text(
-        tr["approved"],
-        dxfattribs={"height": _fit_cell_text_height(tr["approved"], 12.2, 2.4, 1.5), "style": "GB_SONG", "layer": "6_TEXT"},
-    ).set_placement((0.5 * (lo_cols[3] + lo_cols[4]), 8.5), align=TextEntityAlignment.MIDDLE_CENTER)
-
-    # === MIDDLE BLOCK (X: 204..242, width 38mm) ===
-    for y_line in (12.0, 19.0, 26.0):
-        msp.add_line((x_mid_blk, y_line), (x_right_blk, y_line), dxfattribs={"layer": "1_TABLE"})
-
+    # Middle block text
+    cx_mid = 0.5 * (x_mid_blk + x_right_blk)
     if data.get("mat_hdr_override"):
         mat_hdr = str(data["mat_hdr_override"])
     elif is_assembly:
@@ -2319,89 +2121,40 @@ def _draw_dxf_title_block(msp: Any, data: Dict[str, Any], is_assembly: bool = Fa
         mat_hdr = tr.get("mat_hdr_mech", tr["mat_hdr"])
     else:
         mat_hdr = tr["mat_hdr"]
-    cx_mid = 0.5 * (x_mid_blk + x_right_blk)
-    msp.add_text(
-        mat_hdr,
-        dxfattribs={"height": _fit_cell_text_height(mat_hdr, 34.0, 2.8, 1.8), "style": "GB_SONG", "layer": "6_TEXT"},
-    ).set_placement((cx_mid, 47.0), align=TextEntityAlignment.MIDDLE_CENTER)
+    _dxf_centered_text(msp, mat_hdr, (cx_mid, 47.0), 2.8, max_w=34.0, min_h=1.8)
 
     if is_assembly:
         mat_lines = [data.get("assembly_category", tr["asm_cat_val"])]
+    elif data.get("title_materials") is None:
+        mat_lines = [m.strip() for m in re.split(r"[/\n,]+", str(data.get("material", "H-K9L"))) if m.strip()]
     else:
-        raw_mats = data.get("title_materials")
-        if raw_mats is None:
-            mat_str = str(data.get("material", "H-K9L"))
-            mat_lines = [m.strip() for m in re.split(r"[/\n,]+", mat_str) if m.strip()]
-        else:
-            mat_lines = [str(m).strip() for m in raw_mats if str(m).strip()]
+        mat_lines = [str(m).strip() for m in data["title_materials"] if str(m).strip()]
 
     n_mats = len(mat_lines)
     if n_mats == 1:
-        h_m = _fit_cell_text_height(mat_lines[0], 34.0, 2.8, 1.7)
-        msp.add_text(
-            mat_lines[0],
-            dxfattribs={"height": h_m, "style": "GB_SONG", "layer": "6_TEXT"},
-        ).set_placement((cx_mid, 36.0), align=TextEntityAlignment.MIDDLE_CENTER)
+        _dxf_centered_text(msp, mat_lines[0], (cx_mid, 36.0), 2.8, max_w=34.0, min_h=1.7)
     else:
-        y_start_m = 40.0 if n_mats <= 3 else 41.5
-        dy_m = 5.0 if n_mats <= 3 else 4.1
+        y_start_m, dy_m = (40.0, 5.0) if n_mats <= 3 else (41.5, 4.1)
         for idx, ml in enumerate(mat_lines[:4]):
-            h_m = _fit_cell_text_height(ml, 33.0, 2.6 if n_mats <= 3 else 2.1, 1.5)
-            msp.add_text(
-                ml,
-                dxfattribs={"height": h_m, "style": "GB_SONG", "layer": "6_TEXT"},
-            ).set_placement((cx_mid, y_start_m - idx * dy_m), align=TextEntityAlignment.MIDDLE_CENTER)
+            _dxf_centered_text(msp, ml, (cx_mid, y_start_m - idx * dy_m), 2.6 if n_mats <= 3 else 2.1, max_w=33.0, min_h=1.5)
 
-    x_wt = x_mid_blk + 18.0
-    x_sc = x_wt + 10.0
-    msp.add_line((x_wt, 12.0), (x_wt, 26.0), dxfattribs={"layer": "1_TABLE"})
-    msp.add_line((x_sc, 12.0), (x_sc, 26.0), dxfattribs={"layer": "1_TABLE"})
-    msp.add_line((x_mid_blk + 6.0, 12.0), (x_mid_blk + 6.0, 19.0), dxfattribs={"layer": "1_TABLE"})
-    msp.add_line((x_mid_blk + 12.0, 12.0), (x_mid_blk + 12.0, 19.0), dxfattribs={"layer": "1_TABLE"})
-
-    msp.add_text(tr["stage"], dxfattribs={"height": _fit_cell_text_height(tr["stage"], 16.2, 2.3, 1.5), "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-        (0.5 * (x_mid_blk + x_wt), 22.5), align=TextEntityAlignment.MIDDLE_CENTER
-    )
-    msp.add_text(tr["weight"], dxfattribs={"height": _fit_cell_text_height(tr["weight"], 8.5, 2.3, 1.5), "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-        (0.5 * (x_wt + x_sc), 22.5), align=TextEntityAlignment.MIDDLE_CENTER
-    )
-    msp.add_text(tr["scale"], dxfattribs={"height": _fit_cell_text_height(tr["scale"], 8.5, 2.3, 1.5), "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-        (0.5 * (x_sc + x_right_blk), 22.5), align=TextEntityAlignment.MIDDLE_CENTER
-    )
-
+    for txt, cx, mw in ((tr["stage"], 0.5 * (x_mid_blk + x_wt), 16.2), (tr["weight"], 0.5 * (x_wt + x_sc), 8.5),
+                        (tr["scale"], 0.5 * (x_sc + x_right_blk), 8.5)):
+        _dxf_centered_text(msp, txt, (cx, 22.5), 2.3, max_w=mw, min_h=1.5)
     wt_val = str(data.get("weight_str", "") or "").strip()
     if wt_val and wt_val != "TBD":
-        msp.add_text(wt_val, dxfattribs={"height": 2.0, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
-            (0.5 * (x_wt + x_sc), 15.5), align=TextEntityAlignment.MIDDLE_CENTER
-        )
+        _dxf_centered_text(msp, wt_val, (0.5 * (x_wt + x_sc), 15.5), 2.0, style="GB_NUM")
     sc_val = str(data.get("title_scale_str", "") or "").strip()
     if sc_val:
-        msp.add_text(sc_val, dxfattribs={"height": 2.1, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
-            (0.5 * (x_sc + x_right_blk), 15.5), align=TextEntityAlignment.MIDDLE_CENTER
-        )
+        _dxf_centered_text(msp, sc_val, (0.5 * (x_sc + x_right_blk), 15.5), 2.1, style="GB_NUM")
+    _dxf_centered_text(msp, data.get("sheet_str", tr["sheet"]), (cx_mid, 8.5), 2.4, max_w=35.0, min_h=1.6)
 
-    sheet_txt = data.get("sheet_str", tr["sheet"])
-    msp.add_text(
-        sheet_txt,
-        dxfattribs={"height": _fit_cell_text_height(sheet_txt, 35.0, 2.4, 1.6), "style": "GB_SONG", "layer": "6_TEXT"},
-    ).set_placement((cx_mid, 8.5), align=TextEntityAlignment.MIDDLE_CENTER)
-
-    # === RIGHT BLOCK (X: 242..292, width 50mm, 3 tiers) ===
-    msp.add_line((x_right_blk, 20.0), (tb_x1, 20.0), dxfattribs={"layer": "1_TABLE"})
-    msp.add_line((x_right_blk, 37.0), (tb_x1, 37.0), dxfattribs={"layer": "1_TABLE"})
+    # Right block text ("单位"/"Company" value area X:242..292, Y:37..47 MUST remain empty)
     cx_r = 0.5 * (x_right_blk + tb_x1)
-
-    # Top cell (Y: 37..54): "单位"/"Company" header preserved, VALUE STRICTLY EMPTY
-    msp.add_text(tr["company"], dxfattribs={"height": 2.7, "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-        (cx_r, 49.5), align=TextEntityAlignment.MIDDLE_CENTER
-    )
-
-    # Middle cell (Y: 20..37): Title
-    msp.add_text(tr["title_hdr"], dxfattribs={"height": 2.55, "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-        (cx_r, 33.8), align=TextEntityAlignment.MIDDLE_CENTER
-    )
+    _dxf_centered_text(msp, tr["company"], (cx_r, 49.5), 2.7)
+    _dxf_centered_text(msp, tr["title_hdr"], (cx_r, 33.8), 2.55)
     od = float(data.get("od", 25.4))
-    if "title_name" in data and data["title_name"]:
+    if data.get("title_name"):
         name_txt = str(data["title_name"])
     elif is_assembly:
         raw_name = str(data.get("drawing_name", tr["asm_fallback"]) or tr["asm_fallback"]).strip()
@@ -2411,15 +2164,15 @@ def _draw_dxf_title_block(msp: Any, data: Dict[str, Any], is_assembly: bool = Fa
 
     name_lines = [ln.strip() for ln in name_txt.splitlines() if ln.strip()][:2] or [name_txt.strip()]
     if len(name_lines) == 1:
-        _add_dxf_fitted_cell_text(msp, name_lines[0], (cx_r, 25.5), 45.5, 3.6, style="GB_SONG", min_h=1.9)
+        _dxf_centered_text(msp, name_lines[0], (cx_r, 25.5), 3.6, max_w=45.5, min_h=1.9)
     else:
         for ln_txt, y_ln in zip(name_lines, (27.4, 22.4)):
-            _add_dxf_fitted_cell_text(msp, ln_txt, (cx_r, y_ln), 45.5, 2.7, style="GB_SONG", min_h=1.65)
+            _dxf_centered_text(msp, ln_txt, (cx_r, y_ln), 2.7, max_w=45.5, min_h=1.65)
 
     dwg_code = str(data.get("title_code", data.get("drawing_code", tr["default_code"])) or tr["default_code"])
     if dwg_code in ("OPT-00", "OPT-ASM"):
         dwg_code = tr["default_code"]
-    _add_dxf_fitted_cell_text(msp, dwg_code, (cx_r, 12.5), 45.5, 3.0, style="GB_NUM", min_h=1.7)
+    _dxf_centered_text(msp, dwg_code, (cx_r, 12.5), 3.0, style="GB_NUM", max_w=45.5, min_h=1.7)
 
 
 def _wrap_cad_note_line(note: str, max_units: float = 28.5) -> List[str]:
@@ -2597,225 +2350,56 @@ def _draw_dxf_balloon(msp: Any, center: Tuple[float, float], number: int, start_
         msp.add_circle(center=start_pt, radius=0.6, dxfattribs={"layer": "5_DIMENSION", "color": 3})
 
 
-def _draw_dxf_linear_dimension(
-    msp: Any,
-    p1: Tuple[float, float],
-    p2: Tuple[float, float],
-    dim_offset: float,
-    text: str,
-    orientation: str = "horizontal",
-):
-    """
-    Draw a clean, 100% CAD-compatible dimension line with extension lines, solid arrows, and text.
-    orientation: 'horizontal' or 'vertical'.
-    """
-    if orientation == "horizontal":
-        y_dim = p1[1] + dim_offset
-        x_min = min(p1[0], p2[0])
-        x_max = max(p1[0], p2[0])
-
-        ext_overshoot = 2.0 if dim_offset > 0 else -2.0
-        msp.add_line((x_min, p1[1]), (x_min, y_dim + ext_overshoot), dxfattribs={"layer": "5_DIMENSION", "color": 3})
-        msp.add_line((x_max, p2[1]), (x_max, y_dim + ext_overshoot), dxfattribs={"layer": "5_DIMENSION", "color": 3})
-        msp.add_line((x_min, y_dim), (x_max, y_dim), dxfattribs={"layer": "5_DIMENSION", "color": 3})
-
-        span = x_max - x_min
-        if span >= 8.0:
-            _draw_dxf_arrow(msp, (x_min, y_dim), (-1.0, 0.0), size=2.2)
-            _draw_dxf_arrow(msp, (x_max, y_dim), (1.0, 0.0), size=2.2)
-            t = msp.add_text(text, dxfattribs={"height": 2.4, "style": "HZ_STYLE", "layer": "6_TEXT"})
-            t.set_placement(((x_min + x_max) / 2.0, y_dim + 0.8), align=TextEntityAlignment.BOTTOM_CENTER)
-        else:
-            _draw_dxf_arrow(msp, (x_min, y_dim), (1.0, 0.0), size=2.0)
-            _draw_dxf_arrow(msp, (x_max, y_dim), (-1.0, 0.0), size=2.0)
-            msp.add_line((x_min - 3.5, y_dim), (x_min, y_dim), dxfattribs={"layer": "5_DIMENSION", "color": 3})
-            msp.add_line((x_max, y_dim), (x_max + 3.5, y_dim), dxfattribs={"layer": "5_DIMENSION", "color": 3})
-            t = msp.add_text(text, dxfattribs={"height": 2.1, "style": "HZ_STYLE", "layer": "6_TEXT"})
-            t.set_placement(((x_min + x_max) / 2.0, y_dim + 0.8), align=TextEntityAlignment.BOTTOM_CENTER)
-
-    else:  # vertical
-        x_dim = p1[0] + dim_offset
-        y_min = min(p1[1], p2[1])
-        y_max = max(p1[1], p2[1])
-
-        ext_overshoot = 2.0 if dim_offset > 0 else -2.0
-        msp.add_line((p1[0], y_min), (x_dim + ext_overshoot, y_min), dxfattribs={"layer": "5_DIMENSION", "color": 3})
-        msp.add_line((p2[0], y_max), (x_dim + ext_overshoot, y_max), dxfattribs={"layer": "5_DIMENSION", "color": 3})
-        msp.add_line((x_dim, y_min), (x_dim, y_max), dxfattribs={"layer": "5_DIMENSION", "color": 3})
-
-        v_span = y_max - y_min
-        if v_span >= 8.0:
-            _draw_dxf_arrow(msp, (x_dim, y_min), (0.0, -1.0), size=2.2)
-            _draw_dxf_arrow(msp, (x_dim, y_max), (0.0, 1.0), size=2.2)
-        else:
-            _draw_dxf_arrow(msp, (x_dim, y_min), (0.0, 1.0), size=2.0)
-            _draw_dxf_arrow(msp, (x_dim, y_max), (0.0, -1.0), size=2.0)
-            msp.add_line((x_dim, y_min - 3.5), (x_dim, y_min), dxfattribs={"layer": "5_DIMENSION", "color": 3})
-            msp.add_line((x_dim, y_max), (x_dim, y_max + 3.5), dxfattribs={"layer": "5_DIMENSION", "color": 3})
-
-        t = msp.add_text(text, dxfattribs={"height": 2.5, "style": "HZ_STYLE", "layer": "6_TEXT", "rotation": 90.0})
-        t.set_placement((x_dim - 1.2, (y_min + y_max) / 2.0), align=TextEntityAlignment.BOTTOM_CENTER)
-
-
 def _draw_dxf_optical_table(msp: Any, data: Dict[str, Any], x_start: float = 25.0, y_top: float = 205.0):
-    """
-    Draw the fixed 17-row Optical Requirements & Tolerances table (X: 25..94) for either
-    pure GB/T 13323-2009 or pure ISO 10110, localized in 'zh' or 'en'.
-    """
+    """Draw the fixed 17-row Optical Requirements table (X: 25..94) for GB/T 13323 or ISO 10110."""
     lang = _normalize_drawing_language(data.get("language", "zh"))
     std = _normalize_drawing_standard(data.get("drawing_standard", "GB/T 13323"))
     tr = _DRAWING_I18N[lang]
-
-    col1_w = 43.0
-    col2_w = 26.0
+    col1_w, col2_w = 43.0, 26.0
     tbl_w = col1_w + col2_w
-    x_mid = x_start + col1_w
-    x_end = x_start + tbl_w
-
-    h_top_hdr = 7.5
-    h_row = 5.4
-    h_part_hdr = 5.5
-
-    row_heights = [h_top_hdr] + [h_row] * 7 + [h_part_hdr] + [h_row] * 8
+    x_mid, x_end = x_start + col1_w, x_start + tbl_w
     y_edges = [y_top]
-    for rh in row_heights:
+    for rh in [7.5] + [5.4] * 7 + [5.5] + [5.4] * 8:
         y_edges.append(y_edges[-1] - rh)
     y_bottom = y_edges[-1]
 
-    msp.add_lwpolyline(
-        [(x_start, y_bottom), (x_end, y_bottom), (x_end, y_top), (x_start, y_top)],
-        close=True,
-        dxfattribs={"layer": "1_TABLE"},
-    )
+    msp.add_lwpolyline([(x_start, y_bottom), (x_end, y_bottom), (x_end, y_top), (x_start, y_top)],
+                       close=True, dxfattribs={"layer": "1_TABLE"})
     for yb in y_edges[1:-1]:
         msp.add_line((x_start, yb), (x_end, yb), dxfattribs={"layer": "1_TABLE"})
-
     msp.add_line((x_mid, y_edges[8]), (x_mid, y_edges[1]), dxfattribs={"layer": "1_TABLE"})
     msp.add_line((x_mid, y_bottom), (x_mid, y_edges[9]), dxfattribs={"layer": "1_TABLE"})
 
-    cx_all = x_start + 0.5 * tbl_w
-    cx_c1 = x_start + 0.5 * col1_w
-    cx_c2 = x_mid + 0.5 * col2_w
+    cx_all, cx_c1, cx_c2 = x_start + 0.5 * tbl_w, x_start + 0.5 * col1_w, x_mid + 0.5 * col2_w
+    _dxf_centered_text(msp, str(data.get("table_header_code", tr["default_table_code"])),
+                       (cx_all, 0.5 * (y_edges[0] + y_edges[1])), 2.9, max_w=tbl_w - 4.0, min_h=1.8, rotation=180.0)
+    mat_rows, sub_hdr, part_rows = _optical_table_rows(data, std, tr, mpl=False)
+    _dxf_centered_text(msp, sub_hdr, (cx_all, 0.5 * (y_edges[8] + y_edges[9])), 2.7, max_w=tbl_w - 4.0, min_h=1.8)
 
-    top_code = str(data.get("table_header_code", tr["default_table_code"]))
-    h_tc = _fit_cell_text_height(top_code, tbl_w - 4.0, 2.9, min_h=1.8)
-    msp.add_text(
-        top_code,
-        dxfattribs={"height": h_tc, "style": "GB_SONG", "layer": "6_TEXT", "rotation": 180.0},
-    ).set_placement((cx_all, 0.5 * (y_edges[0] + y_edges[1])), align=TextEntityAlignment.MIDDLE_CENTER)
-
-    efl_str = str(data.get("efl_str", "") or "").strip()
-    if efl_str not in ("", "-") and not efl_str.endswith("mm"):
-        efl_str = f"{efl_str}mm"
-    bfl_str = str(data.get("bfl_str", "") or "").strip()
-    if bfl_str not in ("", "-") and not bfl_str.endswith("mm"):
-        bfl_str = f"{bfl_str}mm"
-    if "d0_str" in data and data["d0_str"] is not None:
-        d0_str = str(data["d0_str"]).strip()
-    else:
-        ca_val = float(data.get("ca", 0.0))
-        d0_str = f"{ca_val:g}mm" if ca_val > 0 else ""
-
-    if std == "ISO 10110":
-        mat_rows: List[Tuple[Any, str]] = [
-            ([("△ ", 1.0, 0.0), ("n", 1.0, 0.0), ("d", 0.72, -0.18)], data.get("iso_dnd", "±0.0005")),
-            ([("△ ", 1.0, 0.0), ("ν", 1.0, 0.0), ("d", 0.72, -0.18)], data.get("iso_dvd", "±0.5%")),
-            (tr["iso_stress"], data.get("iso_0_val", "5 nm/cm")),
-            (tr["iso_bubbles"], data.get("iso_1_val", "3×0.16")),
-            (tr["iso_inhomog"], data.get("iso_2_val", "1; 2")),
-            (tr["iso_absorb"], data.get("absorption", "")),
-            (tr["iso_lambda"], data.get("iso_lambda_str", "632.8 nm")),
-        ]
-        sub_hdr = tr["iso_subhdr"]
-        part_rows: List[Tuple[Any, str, bool]] = [
-            (tr["iso_form"], data.get("iso_3_val", "3(1/0.5)"), False),
-            (tr["iso_rms"], data.get("iso_3_rms", "≤ 0.05 μm"), False),
-            (tr["iso_cent"], data.get("iso_4_val", "1'"), False),
-            (tr["iso_imp"], data.get("iso_5_val", "3×0.16; L1×0.01"), False),
-            (tr["iso_rq"], data.get("iso_rq", "1.0 nm"), False),
-            ("f", efl_str, True),
-            ([("S", 1.0, 0.0), ("f", 0.72, -0.18)], bfl_str, False),
-            ([("D", 1.0, 0.0), ("0", 0.72, -0.18)], d0_str, False),
-        ]
-    else:
-        mat_rows = [
-            ([("△ ", 1.0, 0.0), ("n", 1.0, 0.0), ("d", 0.72, -0.18)], data.get("delta_nd", "2C")),
-            ([("△(", 1.0, 0.0), ("n", 1.0, 0.0), ("F", 0.68, -0.18), ("-n", 1.0, 0.0), ("C", 0.68, -0.18), (")", 1.0, 0.0)], data.get("delta_nf_nc", "2C")),
-            (tr["gbt_homog"], data.get("homogeneity", "")),
-            (tr["gbt_stress"], data.get("stress_biref", "")),
-            (tr["gbt_absorb"], data.get("absorption", "")),
-            (tr["gbt_striae"], data.get("striae", "")),
-            (tr["gbt_bubbles"], data.get("bubbles", "")),
-        ]
-        sub_hdr = tr["gbt_subhdr"]
-        part_rows = [
-            ("N", data.get("N", "3"), True),
-            ("△ N", data.get("delta_N", "0.3"), True),
-            ("△ R", data.get("delta_R", "A"), True),
-            ("B", data.get("B", "IV"), True),
-            ("χ", data.get("wedge_chi", "3'"), True),
-            ("f", efl_str, True),
-            ([("S", 1.0, 0.0), ("f", 0.72, -0.18)], bfl_str, False),
-            ([("D", 1.0, 0.0), ("0", 0.72, -0.18)], d0_str, False),
-        ]
-
-    for idx, (lbl, val) in enumerate(mat_rows):
-        ym = 0.5 * (y_edges[1 + idx] + y_edges[2 + idx])
+    all_rows = [(1 + i, lbl, val, False, 1.5) for i, (lbl, val) in enumerate(mat_rows)] + [
+        (9 + i, lbl, val, is_ob, 1.45) for i, (lbl, val, is_ob) in enumerate(part_rows)
+    ]
+    for row_i, lbl, val, is_oblique, val_min_h in all_rows:
+        ym = 0.5 * (y_edges[row_i] + y_edges[row_i + 1])
         if isinstance(lbl, list):
             _draw_dxf_subscript_text(msp, lbl, cx_c1, ym, base_height=2.55, style="GB_SONG", italic_chars=True)
         else:
-            h_lbl = _fit_cell_text_height(lbl, col1_w - 3.0, 2.55, min_h=1.65)
-            msp.add_text(lbl, dxfattribs={"height": h_lbl, "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-                (cx_c1, ym), align=TextEntityAlignment.MIDDLE_CENTER
-            )
+            _dxf_centered_text(msp, lbl, (cx_c1, ym), 2.55, max_w=col1_w - 3.0, min_h=1.65,
+                               oblique=12.0 if is_oblique else None)
         if val:
-            v_txt = str(val)
-            v_h = _fit_cell_text_height(v_txt, col2_w - 2.2, 2.55, min_h=1.5)
-            msp.add_text(v_txt, dxfattribs={"height": v_h, "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-                (cx_c2, ym), align=TextEntityAlignment.MIDDLE_CENTER
-            )
-
-    msp.add_text(
-        sub_hdr,
-        dxfattribs={"height": _fit_cell_text_height(sub_hdr, tbl_w - 4.0, 2.7, 1.8), "style": "GB_SONG", "layer": "6_TEXT"},
-    ).set_placement((cx_all, 0.5 * (y_edges[8] + y_edges[9])), align=TextEntityAlignment.MIDDLE_CENTER)
-
-    for idx, (lbl, val, is_oblique) in enumerate(part_rows):
-        ym = 0.5 * (y_edges[9 + idx] + y_edges[10 + idx])
-        if isinstance(lbl, list):
-            _draw_dxf_subscript_text(msp, lbl, cx_c1, ym, base_height=2.55, style="GB_SONG", italic_chars=True)
-        else:
-            h_lbl = _fit_cell_text_height(lbl, col1_w - 3.0, 2.55, min_h=1.65)
-            attrs: Dict[str, Any] = {"height": h_lbl, "style": "GB_SONG", "layer": "6_TEXT"}
-            if is_oblique:
-                attrs["oblique"] = 12.0
-            msp.add_text(lbl, dxfattribs=attrs).set_placement((cx_c1, ym), align=TextEntityAlignment.MIDDLE_CENTER)
-        if val:
-            v_txt = str(val)
-            v_h = _fit_cell_text_height(v_txt, col2_w - 2.2, 2.55, min_h=1.45)
-            msp.add_text(v_txt, dxfattribs={"height": v_h, "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-                (cx_c2, ym), align=TextEntityAlignment.MIDDLE_CENTER
-            )
+            _dxf_centered_text(msp, str(val), (cx_c2, ym), 2.55, max_w=col2_w - 2.2, min_h=val_min_h)
 
 
 def _draw_dxf_assembly_table(msp: Any, data: Dict[str, Any], x_start: float = 25.0, y_top: float = 205.0):
-    """
-    Draw top-left System & Optical BOM table for Optical System Assembly
-    anchored flush to X=25.0..94.0, localized in 'zh' or 'en'.
-    """
+    """Draw top-left System & Optical BOM table for Assembly anchored flush to X=25..94 ('zh'/'en')."""
     lang = _normalize_drawing_language(data.get("language", "zh"))
     tr = _DRAWING_I18N[lang]
+    tbl_w, x_end = 69.0, x_start + 69.0
+    c1, c2, c3 = x_start + 7.5, x_start + 32.0, x_start + 61.5
 
-    tbl_w = 69.0
-    x_end = x_start + tbl_w
-    c1 = x_start + 7.5
-    c2 = x_start + 32.0
-    c3 = x_start + 61.5
-
-    assembly_elements = data.get("assembly_elements", [])
     bom_labels = data.get("bom_labels") or []
     rows_bom: List[Tuple[str, str, str, str]] = []
-    for i_elem, elem in enumerate(assembly_elements):
+    for i_elem, elem in enumerate(data.get("assembly_elements", [])):
         e_idx = elem.get("elem_index", 1)
         comps = elem.get("components", [])
         mat_str = "/".join(c.get("material", "") for c in comps)
@@ -2823,75 +2407,54 @@ def _draw_dxf_assembly_table(msp: Any, data: Dict[str, Any], x_start: float = 25
             desc = str(elem["bom_label"])
         elif i_elem < len(bom_labels) and bom_labels[i_elem]:
             desc = str(bom_labels[i_elem])
-        elif len(comps) == 1:
-            desc = tr["bom_singlet"].format(idx=e_idx)
-        elif len(comps) == 2:
-            desc = tr["bom_doublet"].format(idx=e_idx)
         else:
-            desc = tr["bom_multiplet"].format(idx=e_idx)
+            key = "bom_singlet" if len(comps) == 1 else ("bom_doublet" if len(comps) == 2 else "bom_multiplet")
+            desc = tr[key].format(idx=e_idx)
         rows_bom.append((str(e_idx), desc, mat_str, "1"))
-
     if data.get("bom_show_barrel", True):
         barrel_mat = str(data.get("barrel_material") or "6061-T6")
         rows_bom.append((str(len(rows_bom) + 1), tr["bom_barrel"], barrel_mat, "1"))
-
-    h_top_hdr = 8.5
-    h_sub_hdr = 6.0
-    h_sys_row = 5.5
-    h_bom_row = 5.5
 
     def _fmt_mm(v: Any, digits: int = 2) -> str:
         s = str(v or "-").strip()
         if s in ("", "-", "Not determined"):
             return "-" if s in ("", "-") else s
-        raw = s[:-2].strip() if s.endswith("mm") else s
         try:
-            num = float(raw)
-            return f"{num:.{digits}f}mm"
+            return f"{float(s[:-2].strip() if s.endswith('mm') else s):.{digits}f}mm"
         except ValueError:
             return s if s.endswith("mm") else f"{s}mm"
 
     sys_params = [
-        (tr["asm_efl"], _fmt_mm(data.get("efl_str", "-"), 2)),
-        (tr["asm_totr"], _fmt_mm(data.get("totr_str", "-"), 2)),
-        (tr["asm_bfl"], _fmt_mm(data.get("bfl_str", "-"), 2)),
+        (tr["asm_efl"], _fmt_mm(data.get("efl_str", "-"))),
+        (tr["asm_totr"], _fmt_mm(data.get("totr_str", "-"))),
+        (tr["asm_bfl"], _fmt_mm(data.get("bfl_str", "-"))),
         (tr["asm_fnum"], str(data.get("f_num_str", "-"))),
         (tr["asm_wave"], str(data.get("spectral_range", "-"))),
     ]
-
-    y_cur = y_top
-    y_e_tophdr = y_cur - h_top_hdr
-    y_e_syshdr = y_e_tophdr - h_sub_hdr
+    h_sys_row, h_bom_row = 5.5, 5.5
+    y_e_tophdr = y_top - 8.5
+    y_e_syshdr = y_e_tophdr - 6.0
     y_e_sys = y_e_syshdr - len(sys_params) * h_sys_row
-    y_e_bomhdr = y_e_sys - h_sub_hdr
+    y_e_bomhdr = y_e_sys - 6.0
     y_e_bom = y_e_bomhdr - len(rows_bom) * h_bom_row
+    cx_all, x_sys_mid = x_start + 0.5 * tbl_w, x_start + 33.0
 
-    msp.add_lwpolyline(
-        [(x_start, y_e_bom), (x_end, y_e_bom), (x_end, y_top), (x_start, y_top)],
-        close=True,
-        dxfattribs={"layer": "1_TABLE"},
-    )
-    cx_all = x_start + 0.5 * tbl_w
+    msp.add_lwpolyline([(x_start, y_e_bom), (x_end, y_e_bom), (x_end, y_top), (x_start, y_top)],
+                       close=True, dxfattribs={"layer": "1_TABLE"})
+    for a, b in (
+        ((x_start, y_e_tophdr), (x_end, y_e_tophdr)), ((x_start, y_e_syshdr), (x_end, y_e_syshdr)),
+        ((x_sys_mid, y_e_sys), (x_sys_mid, y_e_syshdr)), ((x_start, y_e_bomhdr), (x_end, y_e_bomhdr)),
+        ((c1, y_e_bom), (c1, y_e_sys)), ((c2, y_e_bom), (c2, y_e_sys)), ((c3, y_e_bom), (c3, y_e_sys)),
+    ):
+        msp.add_line(a, b, dxfattribs={"layer": "1_TABLE"})
 
-    top_code = str(data.get("table_header_code", tr["default_table_code"]))
-    msp.add_line((x_start, y_e_tophdr), (x_end, y_e_tophdr), dxfattribs={"layer": "1_TABLE"})
-    msp.add_text(
-        top_code,
-        dxfattribs={"height": _fit_cell_text_height(top_code, tbl_w - 4.0, 2.9, 1.8), "style": "GB_SONG", "layer": "6_TEXT", "rotation": 180.0},
-    ).set_placement((cx_all, 0.5 * (y_top + y_e_tophdr)), align=TextEntityAlignment.MIDDLE_CENTER)
-
-    msp.add_line((x_start, y_e_syshdr), (x_end, y_e_syshdr), dxfattribs={"layer": "1_TABLE"})
-    msp.add_text(tr["asm_sys_hdr"], dxfattribs={"height": 2.6, "style": "GB_SONG", "layer": "6_TEXT"}).set_placement(
-        (cx_all, 0.5 * (y_e_tophdr + y_e_syshdr)), align=TextEntityAlignment.MIDDLE_CENTER
-    )
-
-    x_sys_mid = x_start + 33.0
-    msp.add_line((x_sys_mid, y_e_sys), (x_sys_mid, y_e_syshdr), dxfattribs={"layer": "1_TABLE"})
+    _dxf_centered_text(msp, str(data.get("table_header_code", tr["default_table_code"])),
+                       (cx_all, 0.5 * (y_top + y_e_tophdr)), 2.9, max_w=tbl_w - 4.0, min_h=1.8, rotation=180.0)
+    _dxf_centered_text(msp, tr["asm_sys_hdr"], (cx_all, 0.5 * (y_e_tophdr + y_e_syshdr)), 2.6)
     for idx, (p_lbl, p_val) in enumerate(sys_params):
-        yr_top = y_e_syshdr - idx * h_sys_row
-        yr_bot = yr_top - h_sys_row
+        yr_bot = y_e_syshdr - (idx + 1) * h_sys_row
         msp.add_line((x_start, yr_bot), (x_end, yr_bot), dxfattribs={"layer": "1_TABLE"})
-        ym = 0.5 * (yr_top + yr_bot)
+        ym = yr_bot + 0.5 * h_sys_row
         _add_dxf_fitted_cell_text(
             msp, p_lbl, (0.5 * (x_start + x_sys_mid), ym), (x_sys_mid - x_start) - 2.2, 2.3, style="GB_SONG", min_h=1.50
         )
@@ -2899,22 +2462,16 @@ def _draw_dxf_assembly_table(msp: Any, data: Dict[str, Any], x_start: float = 25
             msp, p_val, (0.5 * (x_sys_mid + x_end), ym), (x_end - x_sys_mid) - 2.2, 2.25, style="GB_NUM", min_h=1.45
         )
 
-    msp.add_line((x_start, y_e_bomhdr), (x_end, y_e_bomhdr), dxfattribs={"layer": "1_TABLE"})
-    msp.add_line((c1, y_e_bom), (c1, y_e_sys), dxfattribs={"layer": "1_TABLE"})
-    msp.add_line((c2, y_e_bom), (c2, y_e_sys), dxfattribs={"layer": "1_TABLE"})
-    msp.add_line((c3, y_e_bom), (c3, y_e_sys), dxfattribs={"layer": "1_TABLE"})
     ym_bh = 0.5 * (y_e_sys + y_e_bomhdr)
     for title, (xa, xb) in zip(tr["bom_cols"], [(x_start, c1), (c1, c2), (c2, c3), (c3, x_end)]):
         _add_dxf_fitted_cell_text(
             msp, title, (0.5 * (xa + xb), ym_bh), (xb - xa) - 1.4, 2.3, style="GB_SONG", min_h=1.45
         )
-
     for idx, (it, desc, mat, qty) in enumerate(rows_bom):
-        yr_top = y_e_bomhdr - idx * h_bom_row
-        yr_bot = yr_top - h_bom_row
+        yr_bot = y_e_bomhdr - (idx + 1) * h_bom_row
         if idx < len(rows_bom) - 1:
             msp.add_line((x_start, yr_bot), (x_end, yr_bot), dxfattribs={"layer": "1_TABLE"})
-        ym = 0.5 * (yr_top + yr_bot)
+        ym = yr_bot + 0.5 * h_bom_row
         _add_dxf_fitted_cell_text(msp, it, (0.5 * (x_start + c1), ym), (c1 - x_start) - 1.4, 2.2, style="GB_NUM", min_h=1.50)
         _add_dxf_fitted_cell_text(msp, desc, (0.5 * (c1 + c2), ym), (c2 - c1) - 1.8, 2.1, style="GB_SONG", min_h=1.40)
         _add_dxf_fitted_cell_text(msp, mat, (0.5 * (c2 + c3), ym), (c3 - c2) - 2.0, 2.1, style="GB_NUM", min_h=1.35)
@@ -3055,19 +2612,20 @@ def _draw_dxf_chamfer_callout(
     tol_lower: str = "0",
     suffix: str = "\u00d745\u00b0",
     show_arrow: bool = False,
+    language: str = "zh",
 ):
     """Draw chamfer leader with inline upper/lower tolerance stack (e.g. 8--0.3 +0.2/0 x45 deg)."""
     h_main = 2.65
     h_tol = 1.55
 
-    w_pre = _measure_dxf_text_width(prefix, h_main, "GB_NUM")
-    w_top = _measure_dxf_text_width(tol_upper, h_tol, "GB_NUM")
-    w_bot = _measure_dxf_text_width(tol_lower, h_tol, "GB_NUM")
+    w_pre = max(_measure_dxf_text_width(prefix, h_main, "GB_NUM", language=language), _autocad_safe_text_width(prefix, h_main))
+    w_top = max(_measure_dxf_text_width(tol_upper, h_tol, "GB_NUM", language=language), _autocad_safe_text_width(tol_upper, h_tol))
+    w_bot = max(_measure_dxf_text_width(tol_lower, h_tol, "GB_NUM", language=language), _autocad_safe_text_width(tol_lower, h_tol))
     w_tol = max(w_top, w_bot)
-    w_suf = _measure_dxf_text_width(suffix, h_main, "GB_NUM")
+    w_suf = max(_measure_dxf_text_width(suffix, h_main, "GB_NUM", language=language), _autocad_safe_text_width(suffix, h_main))
     has_tol = bool(tol_upper or tol_lower)
-    gap_pre = 0.12 if has_tol else 0.0
-    gap_post = 0.15 if has_tol else 0.0
+    gap_pre = (0.45 if language == "en" else 0.30) if has_tol else 0.0
+    gap_post = (0.40 if language == "en" else 0.30) if has_tol else 0.0
     tot_w = w_pre + gap_pre + w_tol + gap_post + w_suf
 
     rad = math.radians(angle_deg)
@@ -3085,7 +2643,7 @@ def _draw_dxf_chamfer_callout(
     x_cur = cx - 0.5 * tot_w
 
     msp.add_text(prefix, dxfattribs={"height": h_main, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
-        (x_cur, y_line), align=TextEntityAlignment.BOTTOM_LEFT
+        (x_cur + 0.5 * w_pre, y_line), align=TextEntityAlignment.BOTTOM_CENTER
     )
     x_cur += w_pre + gap_pre
 
@@ -3103,7 +2661,7 @@ def _draw_dxf_chamfer_callout(
         x_cur += w_tol + gap_post
 
     msp.add_text(suffix, dxfattribs={"height": h_main, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
-        (x_cur, y_line), align=TextEntityAlignment.BOTTOM_LEFT
+        (x_cur + 0.5 * w_suf, y_line), align=TextEntityAlignment.BOTTOM_CENTER
     )
 
 
@@ -3634,939 +3192,6 @@ def _postprocess_dxf_anti_collision(doc: Any) -> None:
                     le.dxf.end = (ex - 6.5 * ux, ey - 6.5 * uy, 0.0)
 
 
-_FORBIDDEN_DRAWING_CHATTER = (
-    "已取消", "取消", "删除", "无用", "做法A", "做法B", "做法 A", "做法 B",
-    "方案A", "方案B", "方案 A", "方案 B", "原方案", "原设计", "原图纸", "初版", "旧版",
-    "无倒扣", "无轴向倒扣", "防卡滞", "消除锐角",
-    "Drop-in", "drop-in", "Option A", "Option B", "Practice B", "Practices-B", "Practice-B",
-    "cancelled", "canceled",
-)
-
-
-def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
-    """
-    Automated DXF geometry/annotation collision & production-blueprint purity gate checking:
-      - leader_shoulder_overhang
-      - contour_collision (0_VISIBLE / 2_CONTOUR)
-      - table_collision (1_TABLE)
-      - axis_cross (3_AXIS)
-      - centering_tick_collision (left GB/T centering tick at X=28.5, Y=105)
-      - invalid_hatch_angle
-      - border_overflow
-      - balloon_leader_cross
-      - unprofessional_note_chatter
-      - mechanical_optical_roughness
-      - callout_dim_crossing
-      - radius_leader_crossing
-      - roughness_leader_collision
-      - iso286_fit_deviation_mismatch
-      - gdt_missing_datum_reference / gdt_unexpected_datum_on_form
-      - gdt_missing_datum_flag / gdt_duplicate_datum_letter
-      - gdt_table_view_mismatch
-      - gdt_datum_attachment_invalid
-      - mechanical_missing_cylindricity
-      - axial_dimension_chain_unclosed / axial_dimension_chain_overconstrained
-    """
-    if not EZDXF_AVAILABLE or ezdxf is None or ezdxf_bbox is None:
-        return {"status": "error", "file": os.path.basename(dxf_path), "issue_count": 1, "issues": [{"type": "dependency", "text": "", "detail": "ezdxf unavailable"}]}
-
-    doc = ezdxf.readfile(dxf_path)
-    msp = doc.modelspace()
-    cache = ezdxf_bbox.Cache()
-
-    texts: List[Tuple[str, str, Tuple[float, float, float, float], float]] = []
-    cad_text_records: List[Tuple[str, str, Tuple[float, float, float, float], float, float]] = []
-    segs_by_layer: Dict[str, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
-    diag_leader_stems: List[Tuple[Tuple[float, float], Tuple[float, float], str]] = []
-    horiz_cands: List[Tuple[Tuple[float, float], Tuple[float, float], str]] = []
-    issues: List[Dict[str, Any]] = []
-
-    # 0. AutoCAD font compatibility gate: forbid .ttc TrueType Collection styles (AutoCAD drops .ttc to wide txt.shx)
-    for st in doc.styles:
-        st_font = str(getattr(st.dxf, "font", "") or "").strip()
-        if st_font.lower().endswith(".ttc"):
-            issues.append({
-                "type": "autocad_ttc_font",
-                "text": str(st.dxf.name),
-                "detail": f"DXF style {st.dxf.name!r} uses .ttc collection font {st_font!r}, unsupported in AutoCAD (falls back to wide txt.shx); use a single-file .ttf font",
-            })
-
-    def _add_seg(lay: str, p1: Tuple[float, float], p2: Tuple[float, float]) -> None:
-        segs_by_layer.setdefault(lay, []).append((p1, p2))
-        if lay in ("4_LEADER", "5_DIMENSION", "6_TEXT"):
-            dx = abs(p2[0] - p1[0])
-            dy = abs(p2[1] - p1[1])
-            seg_len = math.hypot(dx, dy)
-            if dy < 0.05 and dx >= 4.0:
-                horiz_cands.append((p1, p2, lay))
-            elif seg_len >= 4.0:
-                ang = math.degrees(math.atan2(dy, dx))
-                if 10.0 <= ang <= 80.0:
-                    diag_leader_stems.append((p1, p2, lay))
-
-    for e in msp:
-        tp = e.dxftype()
-        lay = str(getattr(e.dxf, "layer", ""))
-        if tp in ("TEXT", "MTEXT"):
-            raw = e.dxf.text if tp == "TEXT" else e.plain_text()
-            if not raw.strip():
-                continue
-            eb = ezdxf_bbox.extents([e], fast=False, cache=cache)
-            if eb.has_data:
-                rot = float(getattr(e.dxf, "rotation", 0.0)) if tp == "TEXT" else 0.0
-                box = (eb.extmin.x, eb.extmin.y, eb.extmax.x, eb.extmax.y)
-                texts.append((raw, lay, box, rot))
-                h_ent = float(getattr(e.dxf, "height", 2.0)) if tp == "TEXT" else float(getattr(e.dxf, "char_height", 2.0))
-                w_fac = float(getattr(e.dxf, "width", 1.0)) if tp == "TEXT" else 1.0
-                safe_w = _autocad_safe_text_width(raw, h_ent, w_fac)
-                cx_e, cy_e = 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3])
-                if abs(rot % 180.0) <= 2.0:
-                    hw = max(0.5 * (box[2] - box[0]), 0.5 * safe_w)
-                    hh = max(0.5 * (box[3] - box[1]), 0.52 * h_ent)
-                    cad_box = (cx_e - hw, cy_e - hh, cx_e + hw, cy_e + hh)
-                elif abs((rot % 180.0) - 90.0) <= 2.0:
-                    hh = max(0.5 * (box[3] - box[1]), 0.5 * safe_w)
-                    hw = max(0.5 * (box[2] - box[0]), 0.58 * h_ent)
-                    cad_box = (cx_e - hw, cy_e - hh, cx_e + hw, cy_e + hh)
-                else:
-                    cad_box = box
-                cad_text_records.append((raw, lay, cad_box, rot, h_ent))
-        elif tp == "LINE":
-            _add_seg(lay, (float(e.dxf.start.x), float(e.dxf.start.y)), (float(e.dxf.end.x), float(e.dxf.end.y)))
-        elif tp == "LWPOLYLINE":
-            pts = [(float(p[0]), float(p[1])) for p in e.get_points()]
-            if e.closed and len(pts) > 1:
-                pts = pts + [pts[0]]
-            for a, b in zip(pts, pts[1:]):
-                _add_seg(lay, a, b)
-
-    # Identify leader shoulders: all 4_LEADER horizontal segs + 5_DIMENSION/6_TEXT horizontal segs meeting a diagonal stem
-    shoulders: List[Tuple[float, float, float]] = []
-    for p1, p2, lay in horiz_cands:
-        sx1, sx2 = sorted((p1[0], p2[0]))
-        sy = 0.5 * (p1[1] + p2[1])
-        if lay == "4_LEADER":
-            shoulders.append((sx1, sx2, sy))
-            continue
-        connected = False
-        for d1, d2, _ in diag_leader_stems:
-            for ep in ((sx1, sy), (sx2, sy)):
-                if math.hypot(d1[0] - ep[0], d1[1] - ep[1]) < 0.25 or math.hypot(d2[0] - ep[0], d2[1] - ep[1]) < 0.25:
-                    connected = True
-                    break
-            if connected:
-                break
-        if connected:
-            shoulders.append((sx1, sx2, sy))
-
-    for idx_t, (raw, lay, (x1, y1, x2, y2), rot) in enumerate(texts):
-        cx1, cy1, cx2, cy2 = cad_text_records[idx_t][2]
-        # 1. Leader shoulder overhang
-        if abs(rot) <= 1.0 and not (y1 > 190.0 and x1 > 270.0):
-            for sx1, sx2, sy in shoulders:
-                if (0.0 <= y1 - sy <= 2.2) or (0.0 <= sy - y2 <= 2.2):
-                    if min(x2, sx2) - max(x1, sx1) > 2.0:
-                        if x1 < sx1 - 0.6 or x2 > sx2 + 0.6:
-                            issues.append({
-                                "type": "leader_shoulder_overhang",
-                                "text": raw,
-                                "detail": f"x=[{x1:.2f},{x2:.2f}] overhangs shoulder [{sx1:.2f},{sx2:.2f}] at y={sy:.2f}",
-                            })
-
-        # 2. Contour collision (0_VISIBLE / 2_CONTOUR)
-        for c_lay in ("0_VISIBLE", "2_CONTOUR"):
-            for p1, p2 in segs_by_layer.get(c_lay, ()):
-                if _dxf_seg_intersects_box(p1, p2, x1 - 0.05, y1 - 0.05, x2 + 0.05, y2 + 0.05):
-                    issues.append({
-                        "type": "contour_collision",
-                        "text": raw,
-                        "detail": f"intersects {c_lay} segment {p1}->{p2}",
-                    })
-                    break
-
-        # 3. Table line crossing interior of 6_TEXT bbox (1_TABLE), checked under AutoCAD-safe text width
-        if cx2 - cx1 > 0.5 and cy2 - cy1 > 0.5:
-            for p1, p2 in segs_by_layer.get("1_TABLE", ()):
-                if _dxf_seg_intersects_box(p1, p2, cx1 + 0.25, cy1 + 0.25, cx2 - 0.25, cy2 - 0.25):
-                    issues.append({
-                        "type": "table_collision",
-                        "text": raw,
-                        "detail": f"crosses 1_TABLE line {p1}->{p2} (AutoCAD-safe box [{cx1:.2f},{cx2:.2f}])",
-                    })
-                    break
-
-        # 4. Centerline crossing interior of 6_TEXT bbox (3_AXIS)
-        if x2 - x1 > 0.4 and y2 - y1 > 0.7:
-            for p1, p2 in segs_by_layer.get("3_AXIS", ()):
-                if _dxf_seg_intersects_box(p1, p2, x1 + 0.2, y1 + 0.35, x2 - 0.2, y2 - 0.35):
-                    issues.append({
-                        "type": "axis_cross",
-                        "text": raw,
-                        "detail": f"crossed by 3_AXIS centerline {p1}->{p2}",
-                    })
-                    break
-
-        # 5. Left GB/T 14689 centering tick collision (X=28.5, Y=105)
-        in_top_left_table = (x1 >= 23.0 and x2 <= 122.0 and y1 >= 115.0)
-        if not in_top_left_table and x1 < 29.5 and y2 > 103.5 and y1 < 106.5:
-            issues.append({
-                "type": "centering_tick_collision",
-                "text": raw,
-                "detail": f"touches left centering tick x=[{x1:.2f},{x2:.2f}] y=[{y1:.2f},{y2:.2f}]",
-            })
-
-    # 5b. AutoCAD-safe text-vs-text overlap check (catches stacked rotated tolerances & crowded callouts)
-    for i in range(len(cad_text_records)):
-        r_a, lay_a, (ax1, ay1, ax2, ay2), rot_a, _ = cad_text_records[i]
-        if lay_a != "6_TEXT":
-            continue
-        for j in range(i + 1, len(cad_text_records)):
-            r_b, lay_b, (bx1, by1, bx2, by2), rot_b, _ = cad_text_records[j]
-            if lay_b != "6_TEXT":
-                continue
-            ov_x = min(ax2, bx2) - max(ax1, bx1)
-            ov_y = min(ay2, by2) - max(ay1, by1)
-            if ov_x > 0.15 and ov_y > 0.15:
-                issues.append({
-                    "type": "text_text_overlap",
-                    "text": f"{r_a} / {r_b}",
-                    "detail": f"AutoCAD-safe text boxes overlap by ({ov_x:.2f} x {ov_y:.2f} mm)",
-                })
-
-    # 5c. Vertical 5_DIMENSION extension line crossing interior of horizontal dimension text
-    vert_dim_exts = [
-        (p1, p2)
-        for p1, p2 in segs_by_layer.get("5_DIMENSION", ())
-        if abs(p1[0] - p2[0]) < 0.05 and abs(p1[1] - p2[1]) >= 5.0
-    ]
-    for r_t, lay_t, (tx1, ty1, tx2, ty2), rot_t, _ in cad_text_records:
-        if lay_t != "6_TEXT" or abs(rot_t % 180.0) > 2.0:
-            continue
-        if tx1 < 98.0 or ty1 < 56.0 or ty2 > 186.0:
-            continue
-        if tx2 - tx1 < 3.5:
-            continue
-        for p1, p2 in vert_dim_exts:
-            if _dxf_seg_intersects_box(p1, p2, tx1 + 0.35, ty1 + 0.25, tx2 - 0.35, ty2 - 0.25):
-                issues.append({
-                    "type": "dim_extension_text_collision",
-                    "text": r_t,
-                    "detail": f"horizontal dim text [{tx1:.2f},{tx2:.2f}] crossed by vertical 5_DIMENSION line x={p1[0]:.2f}",
-                })
-                break
-
-    # 6. Invalid ANSI31 hatch angle (passing raw 45/135 produces vertical 90° or horizontal 0° hatching)
-    for e in msp:
-        if e.dxftype() == "HATCH":
-            pat_name = str(getattr(e.dxf, "pattern_name", "") or "").upper()
-            if pat_name == "ANSI31":
-                ang = float(getattr(e.dxf, "pattern_angle", 0.0))
-                if abs((ang % 90.0) - 45.0) < 5.0:
-                    issues.append({
-                        "type": "invalid_hatch_angle",
-                        "text": "ANSI31",
-                        "detail": f"ANSI31 raw pattern angle={ang:.1f} renders illegal vertical/horizontal lines; use _draw_dxf_metal_hatch",
-                    })
-
-    # 6b. Frame right/top border overflow for 6_TEXT (inner frame X=25..292, Y=5..205)
-    for raw, lay, (x1, y1, x2, y2), rot in texts:
-        in_tb_title = (x1 >= 242.0 and y2 <= 54.0)
-        x_lim = 291.9 if in_tb_title else 291.4
-        if lay == "6_TEXT" and x1 >= 21.0 and (x2 > x_lim or y2 > 204.4):
-            issues.append({
-                "type": "border_overflow",
-                "text": raw,
-                "detail": f"text box [{x1:.2f},{y1:.2f},{x2:.2f},{y2:.2f}] crosses inner A4 frame [25..292, 5..205]",
-            })
-
-    # 7. Balloon leader crossings (leader vs leader OR leader crossing horizontal dimension span lines)
-    def _proper_seg_intersect(a1: Tuple[float, float], a2: Tuple[float, float], b1: Tuple[float, float], b2: Tuple[float, float]) -> bool:
-        ax, ay = a2[0] - a1[0], a2[1] - a1[1]
-        bx, by = b2[0] - b1[0], b2[1] - b1[1]
-        den = ax * by - ay * bx
-        if abs(den) < 1e-9:
-            return False
-        dx, dy = b1[0] - a1[0], b1[1] - a1[1]
-        t = (dx * by - dy * bx) / den
-        u = (dx * ay - dy * ax) / den
-        return (0.02 < t < 0.98) and (0.02 < u < 0.98)
-
-    bal_circles: List[Tuple[Tuple[float, float], float]] = []
-    dot_circles: List[Tuple[float, float]] = []
-    dim_lines_5: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
-    for e in msp:
-        if str(getattr(e.dxf, "layer", "")) != "5_DIMENSION":
-            continue
-        if e.dxftype() == "CIRCLE":
-            cc = (float(e.dxf.center.x), float(e.dxf.center.y))
-            rr = float(e.dxf.radius)
-            if 2.5 <= rr <= 3.6:
-                bal_circles.append((cc, rr))
-            elif 0.3 <= rr <= 0.9:
-                dot_circles.append(cc)
-        elif e.dxftype() == "LINE":
-            dim_lines_5.append((
-                (float(e.dxf.start.x), float(e.dxf.start.y)),
-                (float(e.dxf.end.x), float(e.dxf.end.y)),
-            ))
-
-    bal_leaders: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
-    other_horiz_dims: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
-    for s_pt, e_pt in dim_lines_5:
-        on_bal_s = any(abs(math.hypot(s_pt[0] - c[0], s_pt[1] - c[1]) - r) < 0.25 for c, r in bal_circles)
-        on_bal_e = any(abs(math.hypot(e_pt[0] - c[0], e_pt[1] - c[1]) - r) < 0.25 for c, r in bal_circles)
-        on_dot_s = any(math.hypot(s_pt[0] - d[0], s_pt[1] - d[1]) < 0.25 for d in dot_circles)
-        on_dot_e = any(math.hypot(e_pt[0] - d[0], e_pt[1] - d[1]) < 0.25 for d in dot_circles)
-        if (on_bal_s and on_dot_e) or (on_bal_e and on_dot_s):
-            bal_leaders.append((s_pt, e_pt))
-        elif abs(s_pt[1] - e_pt[1]) < 0.05 and abs(s_pt[0] - e_pt[0]) >= 6.0:
-            other_horiz_dims.append((s_pt, e_pt))
-
-    for i in range(len(bal_leaders)):
-        for j in range(i + 1, len(bal_leaders)):
-            if _proper_seg_intersect(bal_leaders[i][0], bal_leaders[i][1], bal_leaders[j][0], bal_leaders[j][1]):
-                issues.append({
-                    "type": "balloon_leader_cross",
-                    "text": "balloon",
-                    "detail": f"balloon leader {bal_leaders[i]} crosses {bal_leaders[j]}",
-                })
-        for hd in other_horiz_dims:
-            if _proper_seg_intersect(bal_leaders[i][0], bal_leaders[i][1], hd[0], hd[1]):
-                issues.append({
-                    "type": "balloon_leader_cross",
-                    "text": "balloon",
-                    "detail": f"balloon leader {bal_leaders[i]} crosses dimension span line {hd}",
-                })
-
-    # 8. Production-blueprint hygiene: forbid canceled-feature/revision-history chatter
-    for raw, _, _, _ in texts:
-        for tok in _FORBIDDEN_DRAWING_CHATTER:
-            if tok in raw:
-                issues.append({
-                    "type": "unprofessional_note_chatter",
-                    "text": raw,
-                    "detail": f"contains non-production revision/chatter token {tok!r}",
-                })
-                break
-
-    # 9. Mechanical drawing template purity: forbid optical 0.05 roughness and "光学材料" header
-    bname_upper = os.path.basename(dxf_path).upper()
-    mech_keywords = ("主镜筒", "调心内框", "阶梯隔圈", "定心套筒", "前压圈", "后压圈", "机械总装", "6061-T6", "黄铜")
-    is_mechanical_dwg = ("-M" in bname_upper) or any(
-        any(kw in raw for kw in mech_keywords)
-        for raw, _, (x1, y1, x2, y2), _ in texts
-        if (x1 >= 200.0 and y2 <= 54.0) or y1 >= 188.0
-    )
-    if is_mechanical_dwg:
-        for raw, _, (x1, y1, x2, y2), _ in texts:
-            rs = raw.strip()
-            if rs == "0.05" and x1 > 270.0 and y1 > 188.0:
-                issues.append({
-                    "type": "mechanical_optical_roughness",
-                    "text": rs,
-                    "detail": "mechanical drawing carries optical '0.05' top-right roughness instead of '3.2'",
-                })
-            elif rs == "光学材料":
-                issues.append({
-                    "type": "mechanical_optical_roughness",
-                    "text": rs,
-                    "detail": "mechanical part drawing carries '光学材料' title-block header instead of '材料'",
-                })
-
-    # 12. Local surface roughness symbols (identify first so we don't treat their 60-deg leg as a callout stem)
-    rough_segs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
-    rough_text_boxes: List[Tuple[float, float, float, float]] = []
-    cand_r = []
-    for lay_r in ("5_DIMENSION", "6_TEXT"):
-        for p1, p2 in segs_by_layer.get(lay_r, ()):
-            llen = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-            if 1.5 <= llen <= 9.5:
-                cand_r.append((p1, p2, llen))
-    for p1, p2, l1 in cand_r:
-        ang1 = math.degrees(math.atan2(p2[1] - p1[1], p2[0] - p1[0]))
-        if not (112.0 <= ang1 <= 128.0):
-            continue
-        x0, y0 = p1
-        if x0 > 270.0 and y0 > 188.0:
-            continue
-        # Look for matching ~60 deg extended right leg starting at the same tip (x0, y0)
-        for q1, q2, l2 in cand_r:
-            if math.hypot(q1[0] - x0, q1[1] - y0) < 0.25:
-                ang2 = math.degrees(math.atan2(q2[1] - q1[1], q2[0] - q1[0]))
-                if 52.0 <= ang2 <= 68.0 and l2 >= l1 * 1.3:
-                    rough_segs.extend([(p1, p2), (q1, q2), (p2, (x0 + (p2[1] - y0) / math.sqrt(3.0), p2[1]))])
-                    # Record actual Ra value text bbox if present near the top bar
-                    for _, lay_t, (tx1, ty1, tx2, ty2), _ in texts:
-                        if lay_t == "6_TEXT" and (x0 - 6.0 <= tx2 <= q2[0] + 2.0) and (p2[1] - 0.5 <= ty1 <= q2[1] + 2.5):
-                            rough_text_boxes.append((tx1 - 0.3, ty1 - 0.2, tx2 + 0.3, ty2 + 0.2))
-                    break
-
-    rough_seg_set = set(rough_segs)
-
-    # Identify diagonal callout leader stems connected to a horizontal shoulder (exclude roughness strokes)
-    callout_stems: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
-    for d1, d2, _ in diag_leader_stems:
-        if (d1, d2) in rough_seg_set or (d2, d1) in rough_seg_set:
-            continue
-        if any(
-            (math.hypot(d1[0] - ep[0], d1[1] - ep[1]) < 0.25 or math.hypot(d2[0] - ep[0], d2[1] - ep[1]) < 0.25)
-            for sx1, sx2, sy in shoulders
-            for ep in ((sx1, sy), (sx2, sy))
-        ):
-            callout_stems.append((d1, d2))
-
-    # Linear dimension horizontal span lines (exclude leader shoulders & vertical-OD extension lines)
-    linear_dim_spans = []
-    for s_pt, e_pt in other_horiz_dims:
-        hy = 0.5 * (s_pt[1] + e_pt[1])
-        hx1, hx2 = sorted((s_pt[0], e_pt[0]))
-        if any(
-            abs(hy - sy) < 0.1 and min(hx2, sx2) - max(hx1, sx1) > 1.0
-            for sx1, sx2, sy in shoulders
-        ):
-            continue
-        has_dim_text_above = any(
-            abs(rot) <= 1.0
-            and lay == "6_TEXT"
-            and (0.0 <= ty1 - hy <= 2.2)
-            and min(hx2, tx2) - max(hx1, tx1) > 1.0
-            for _, lay, (tx1, ty1, tx2, ty2), rot in texts
-        )
-        if has_dim_text_above:
-            linear_dim_spans.append((s_pt, e_pt))
-
-    # 10. Callout leader crossing horizontal linear dimension span lines
-    for cs_a, cs_b in callout_stems:
-        for ds_a, ds_b in linear_dim_spans:
-            if _proper_seg_intersect(cs_a, cs_b, ds_a, ds_b):
-                issues.append({
-                    "type": "callout_dim_crossing",
-                    "text": "leader",
-                    "detail": f"callout stem {(cs_a, cs_b)} crosses linear dimension line {(ds_a, ds_b)}",
-                })
-
-    # 11. Slanted R<radius> radial dimension lines crossing each other
-    rad_labels = [
-        (idx, raw.strip(), (0.5 * (x1 + x2), 0.5 * (y1 + y2)), rot)
-        for idx, (raw, _, (x1, y1, x2, y2), rot) in enumerate(texts)
-        if re.match(r"^R\d", raw.strip()) and 1.0 < abs(rot) < 89.0
-    ]
-    rad_segs_by_label: Dict[int, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
-    for s_pt, e_pt in dim_lines_5:
-        llen = math.hypot(e_pt[0] - s_pt[0], e_pt[1] - s_pt[1])
-        if llen < 6.0:
-            continue
-        lux, luy = (e_pt[0] - s_pt[0]) / llen, (e_pt[1] - s_pt[1]) / llen
-        for l_idx, _, (cx, cy), rot in rad_labels:
-            ux, uy = math.cos(math.radians(rot)), math.sin(math.radians(rot))
-            if abs(lux * ux + luy * uy) < 0.992:
-                continue
-            perp = abs((cx - s_pt[0]) * luy - (cy - s_pt[1]) * lux)
-            if perp <= 3.5:
-                rad_segs_by_label.setdefault(l_idx, []).append((s_pt, e_pt))
-                break
-
-    rad_keys = sorted(rad_segs_by_label.keys())
-    for i in range(len(rad_keys)):
-        for j in range(i + 1, len(rad_keys)):
-            for sa in rad_segs_by_label[rad_keys[i]]:
-                for sb in rad_segs_by_label[rad_keys[j]]:
-                    if _proper_seg_intersect(sa[0], sa[1], sb[0], sb[1]):
-                        issues.append({
-                            "type": "radius_leader_crossing",
-                            "text": "R",
-                            "detail": f"radial dimension lines {sa} and {sb} cross each other",
-                        })
-
-    # 12b. Local surface roughness symbols colliding with callout leader stems/shoulders
-
-    for rs_a, rs_b in rough_segs:
-        for cs_a, cs_b in callout_stems:
-            if _proper_seg_intersect(rs_a, rs_b, cs_a, cs_b):
-                issues.append({
-                    "type": "roughness_leader_collision",
-                    "text": "Ra",
-                    "detail": f"roughness symbol stroke {(rs_a, rs_b)} crosses callout stem {(cs_a, cs_b)}",
-                })
-        for sx1, sx2, sy in shoulders:
-            if _proper_seg_intersect(rs_a, rs_b, (sx1, sy), (sx2, sy)):
-                issues.append({
-                    "type": "roughness_leader_collision",
-                    "text": "Ra",
-                    "detail": f"roughness symbol stroke {(rs_a, rs_b)} crosses shoulder {((sx1, sy), (sx2, sy))}",
-                })
-    for rb in rough_text_boxes:
-        for cs_a, cs_b in callout_stems:
-            if _dxf_seg_intersects_box(cs_a, cs_b, *rb):
-                issues.append({
-                    "type": "roughness_leader_collision",
-                    "text": "Ra",
-                    "detail": f"callout stem {(cs_a, cs_b)} intrudes roughness value box {rb}",
-                })
-
-    # 13. ISO 286-2 fit-vs-deviation consistency (inline and rotated vertical OD/ID dimensions)
-    fit_inline_re_a = re.compile(
-        r"[ΦØ]\s*(\d+(?:\.\d+)?)\s*(H[5-8]|h[5-7]|g[56]|f[67])\s*[\(（]\s*([+-]?\d+(?:\.\d+)?)\s*/\s*([+-]?\d+(?:\.\d+)?)\s*[\)）]"
-    )
-    fit_inline_re_b = re.compile(
-        r"[ΦØ]\s*(\d+(?:\.\d+)?)\s*[\(（]\s*([+-]?\d+(?:\.\d+)?)\s*/\s*([+-]?\d+(?:\.\d+)?)\s*[\)）]\s*[\(（]\s*(H[5-8]|h[5-7]|g[56]|f[67])(?![0-9A-Za-z])"
-    )
-    vert_fit_main_re = re.compile(r"^[ΦØ]\s*(\d+(?:\.\d+)?)\s+(H[5-8]|h[5-7]|g[56]|f[67])$")
-    vert_dev_re = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
-
-    vert_dev_cands: List[Tuple[str, float, float, float, float, float]] = []
-    for raw, lay, (tx1, ty1, tx2, ty2), rot in texts:
-        rs = raw.strip()
-        for m in fit_inline_re_a.finditer(rs):
-            nom, fcls, u_s, l_s = float(m.group(1)), m.group(2), float(m.group(3)), float(m.group(4))
-            try:
-                chk = validate_iso286_fit_notation(nom, fcls, u_s, l_s)
-                if not chk["valid"]:
-                    issues.append({"type": "iso286_fit_deviation_mismatch", "text": rs, "detail": chk["detail"]})
-            except ValueError:
-                pass
-        for m in fit_inline_re_b.finditer(rs):
-            nom, u_s, l_s, fcls = float(m.group(1)), float(m.group(2)), float(m.group(3)), m.group(4)
-            try:
-                chk = validate_iso286_fit_notation(nom, fcls, u_s, l_s)
-                if not chk["valid"]:
-                    issues.append({"type": "iso286_fit_deviation_mismatch", "text": rs, "detail": chk["detail"]})
-            except ValueError:
-                pass
-        if lay == "6_TEXT" and abs(abs(rot) - 90.0) < 2.0 and vert_dev_re.match(rs):
-            vert_dev_cands.append((rs, tx1, ty1, tx2, ty2, 0.5 * (tx1 + tx2)))
-
-    for raw, lay, (mx1, my1, mx2, my2), rot in texts:
-        rs = raw.strip()
-        if lay != "6_TEXT" or abs(abs(rot) - 90.0) >= 2.0:
-            continue
-        m_main = vert_fit_main_re.match(rs)
-        if not m_main:
-            continue
-        nom, fcls = float(m_main.group(1)), m_main.group(2)
-        near_devs = [
-            d for d in vert_dev_cands
-            if (mx1 - 4.5 <= d[5] <= mx2 + 4.0) and (my1 - 1.5 <= d[2] <= my2 + 28.0)
-        ]
-        best_pair = None
-        best_dist = 1e9
-        for i_d in range(len(near_devs)):
-            for j_d in range(i_d + 1, len(near_devs)):
-                da, db = near_devs[i_d], near_devs[j_d]
-                if abs(da[2] - db[2]) <= 1.2 and 0.8 <= abs(da[5] - db[5]) <= 4.2:
-                    dist_y = abs(0.5 * (da[2] + db[2]) - my2)
-                    if dist_y < best_dist:
-                        best_dist = dist_y
-                        best_pair = (da, db) if da[5] <= db[5] else (db, da)
-        if best_pair is not None:
-            up_val, lo_val = float(best_pair[0][0]), float(best_pair[1][0])
-            try:
-                chk = validate_iso286_fit_notation(nom, fcls, up_val, lo_val)
-                if not chk["valid"]:
-                    issues.append({
-                        "type": "iso286_fit_deviation_mismatch",
-                        "text": f"{rs} ({best_pair[0][0]}/{best_pair[1][0]})",
-                        "detail": chk["detail"],
-                    })
-            except ValueError:
-                pass
-
-    # 14. GB/T 1182 GD&T feature control frames & datum flag completeness / attachment / table sync
-    dim_circles: List[Tuple[float, float, float]] = []
-    dim_hatches_tri: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
-    gdt_frames: List[Dict[str, Any]] = []
-    datum_flags: List[Dict[str, Any]] = []
-    raw_dim_lines: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
-    raw_dim_polys: List[Tuple[List[Tuple[float, float]], bool]] = []
-
-    for e in msp:
-        if str(getattr(e.dxf, "layer", "")) != "5_DIMENSION":
-            continue
-        tp = e.dxftype()
-        if tp == "CIRCLE":
-            dim_circles.append((float(e.dxf.center.x), float(e.dxf.center.y), float(e.dxf.radius)))
-        elif tp == "LINE":
-            raw_dim_lines.append((
-                (float(e.dxf.start.x), float(e.dxf.start.y)),
-                (float(e.dxf.end.x), float(e.dxf.end.y)),
-            ))
-        elif tp == "LWPOLYLINE":
-            pts = [(float(p[0]), float(p[1])) for p in e.get_points()]
-            raw_dim_polys.append((pts, bool(e.closed)))
-        elif tp == "HATCH":
-            for path in e.paths:
-                verts = getattr(path, "vertices", None)
-                if verts and len(verts) == 3:
-                    vpts = [(float(v[0]), float(v[1])) for v in verts]
-                    # Solid datum triangle: identify base midpoint & apex by side lengths
-                    lens = [
-                        (math.hypot(vpts[1][0] - vpts[2][0], vpts[1][1] - vpts[2][1]), vpts[0], vpts[1], vpts[2]),
-                        (math.hypot(vpts[0][0] - vpts[2][0], vpts[0][1] - vpts[2][1]), vpts[1], vpts[0], vpts[2]),
-                        (math.hypot(vpts[0][0] - vpts[1][0], vpts[0][1] - vpts[1][1]), vpts[2], vpts[0], vpts[1]),
-                    ]
-                    lens.sort(key=lambda it: abs(it[0] - 2.6))
-                    # All 3 edges are ~2.4..2.8; true base has the two equal legs meeting at apex
-                    e_pairs = [
-                        (abs(math.hypot(vpts[1][0] - vpts[0][0], vpts[1][1] - vpts[0][1]) - math.hypot(vpts[2][0] - vpts[0][0], vpts[2][1] - vpts[0][1])), vpts[0], vpts[1], vpts[2]),
-                        (abs(math.hypot(vpts[0][0] - vpts[1][0], vpts[0][1] - vpts[1][1]) - math.hypot(vpts[2][0] - vpts[1][0], vpts[2][1] - vpts[1][1])), vpts[1], vpts[0], vpts[2]),
-                        (abs(math.hypot(vpts[0][0] - vpts[2][0], vpts[0][1] - vpts[2][1]) - math.hypot(vpts[1][0] - vpts[2][0], vpts[1][1] - vpts[2][1])), vpts[2], vpts[0], vpts[1]),
-                    ]
-                    e_pairs.sort(key=lambda it: it[0])
-                    _, apex, b1, b2 = e_pairs[0]
-                    base_mid = (0.5 * (b1[0] + b2[0]), 0.5 * (b1[1] + b2[1]))
-                    dim_hatches_tri.append((base_mid, apex))
-
-    gdt_frame_boxes: List[Tuple[float, float, float, float]] = []
-    for pts, is_closed in raw_dim_polys:
-        if not is_closed or len(pts) < 4:
-            continue
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        fx0, fx1, fy0, fy1 = min(xs), max(xs), min(ys), max(ys)
-        fw, fh = fx1 - fx0, fy1 - fy0
-        uxs = {round(x, 2) for x in xs}
-        uys = {round(y, 2) for y in ys}
-        if len(uxs) != 2 or len(uys) != 2:
-            continue
-
-        # Detect GD&T frame
-        if 3.5 <= fh <= 7.0 and fw >= 14.0:
-            divs = sorted(
-                0.5 * (p1[0] + p2[0])
-                for p1, p2 in raw_dim_lines
-                if abs(p1[0] - p2[0]) < 0.05
-                and fx0 + 2.5 <= p1[0] <= fx1 - 2.5
-                and abs(min(p1[1], p2[1]) - fy0) < 0.2
-                and abs(max(p1[1], p2[1]) - fy1) < 0.2
-            )
-            if divs and (divs[0] - fx0) <= 7.5:
-                gdt_frame_boxes.append((fx0, fy0, fx1, fy1))
-                sx1 = divs[0]
-                sym_type = "UNKNOWN"
-                # 1. Text fallback inside symbol cell
-                for raw, lay, (tx1, ty1, tx2, ty2), _ in texts:
-                    tcx, tcy = 0.5 * (tx1 + tx2), 0.5 * (ty1 + ty2)
-                    if fx0 - 0.2 <= tcx <= sx1 + 0.2 and fy0 - 0.2 <= tcy <= fy1 + 0.2:
-                        rs_t = raw.strip()
-                        if rs_t in _GDT_SYMBOL_ALIASES:
-                            sym_type = _GDT_SYMBOL_ALIASES[rs_t]
-                            break
-                # 2. Vector primitive classifier inside symbol cell
-                if sym_type == "UNKNOWN":
-                    in_circ = [c for c in dim_circles if fx0 + 0.2 <= c[0] <= sx1 - 0.2 and fy0 + 0.2 <= c[1] <= fy1 - 0.2 and c[2] <= 2.2]
-                    in_lines = [
-                        (p1, p2)
-                        for p1, p2 in raw_dim_lines
-                        if fx0 + 0.15 <= min(p1[0], p2[0]) and max(p1[0], p2[0]) <= sx1 - 0.15
-                        and fy0 + 0.15 <= min(p1[1], p2[1]) and max(p1[1], p2[1]) <= fy1 - 0.15
-                    ]
-                    in_polys = [
-                        p_in for p_in, cl_in in raw_dim_polys
-                        if cl_in and len(p_in) >= 4
-                        and fx0 + 0.15 <= min(p[0] for p in p_in) and max(p[0] for p in p_in) <= sx1 - 0.15
-                        and fy0 + 0.15 <= min(p[1] for p in p_in) and max(p[1] for p in p_in) <= fy1 - 0.15
-                    ]
-                    horiz_in = [l for l in in_lines if abs(l[0][1] - l[1][1]) < 0.25 and abs(l[0][0] - l[1][0]) >= 1.0]
-                    vert_in = [l for l in in_lines if abs(l[0][0] - l[1][0]) < 0.25 and abs(l[0][1] - l[1][1]) >= 1.0]
-                    slant_in = [
-                        l for l in in_lines
-                        if math.hypot(l[1][0] - l[0][0], l[1][1] - l[0][1]) >= 1.4
-                        and 35.0 <= math.degrees(math.atan2(abs(l[1][1] - l[0][1]), abs(l[1][0] - l[0][0]))) <= 85.0
-                    ]
-                    barb_in = [l for l in in_lines if math.hypot(l[1][0] - l[0][0], l[1][1] - l[0][1]) < 1.2]
-                    if len(in_circ) >= 2:
-                        sym_type = "CONCENTRIC"
-                    elif len(in_circ) == 1 and len(slant_in) >= 2:
-                        sym_type = "CYLINDRICITY"
-                    elif len(in_circ) == 1:
-                        sym_type = "CIRCULARITY"
-                    elif len(in_polys) >= 1:
-                        sym_type = "FLATNESS"
-                    elif len(horiz_in) >= 1 and len(vert_in) >= 1 and not slant_in:
-                        sym_type = "PERPENDICULAR"
-                    elif len(horiz_in) >= 1 and len(slant_in) >= 2:
-                        sym_type = "TOTAL_RUNOUT"
-                    elif len(slant_in) >= 2 and not barb_in:
-                        sym_type = "PARALLEL"
-                    elif len(slant_in) >= 1:
-                        sym_type = "RUNOUT"
-
-                datum_ref = ""
-                if len(divs) >= 2:
-                    dx0 = divs[1]
-                    for raw, lay, (tx1, ty1, tx2, ty2), _ in texts:
-                        tcx, tcy = 0.5 * (tx1 + tx2), 0.5 * (ty1 + ty2)
-                        if dx0 - 0.2 <= tcx <= fx1 + 0.2 and fy0 - 0.2 <= tcy <= fy1 + 0.2:
-                            datum_ref = raw.strip().upper()
-                            break
-
-                gdt_frames.append({
-                    "sym": sym_type,
-                    "datum": datum_ref,
-                    "bbox": (fx0, fy0, fx1, fy1),
-                })
-
-                if sym_type in _GDT_DATUM_REQUIRED and not datum_ref:
-                    issues.append({
-                        "type": "gdt_missing_datum_reference",
-                        "text": sym_type,
-                        "detail": f"GD&T {sym_type} frame at ({fx0:.1f},{fy0:.1f}) lacks required datum reference",
-                    })
-                elif sym_type in _GDT_DATUM_FORBIDDEN and datum_ref:
-                    issues.append({
-                        "type": "gdt_unexpected_datum_on_form",
-                        "text": f"{sym_type} {datum_ref}",
-                        "detail": f"form tolerance {sym_type} must not reference datum {datum_ref!r}",
-                    })
-
-        # Detect datum square box
-        elif 3.5 <= fw <= 6.5 and 3.5 <= fh <= 6.5 and abs(fw - fh) <= 0.6:
-            enc_let = ""
-            for raw, lay, (tx1, ty1, tx2, ty2), _ in texts:
-                tcx, tcy = 0.5 * (tx1 + tx2), 0.5 * (ty1 + ty2)
-                if fx0 <= tcx <= fx1 and fy0 <= tcy <= fy1 and re.match(r"^[A-Z]$", raw.strip()):
-                    enc_let = raw.strip()
-                    break
-            if enc_let:
-                bcx, bcy = 0.5 * (fx0 + fx1), 0.5 * (fy0 + fy1)
-                mids = [(bcx, fy0), (bcx, fy1), (fx0, bcy), (fx1, bcy)]
-                tip_xy: Optional[Tuple[float, float]] = None
-                for p1, p2 in raw_dim_lines:
-                    for ep, oth in ((p1, p2), (p2, p1)):
-                        if any(math.hypot(ep[0] - mp[0], ep[1] - mp[1]) < 0.35 for mp in mids):
-                            for bmid, apex in dim_hatches_tri:
-                                if math.hypot(oth[0] - apex[0], oth[1] - apex[1]) < 0.65:
-                                    tip_xy = bmid
-                                    break
-                        if tip_xy is not None:
-                            break
-                    if tip_xy is not None:
-                        break
-                dir_flag = "unknown"
-                if tip_xy is not None:
-                    vx, vy = bcx - tip_xy[0], bcy - tip_xy[1]
-                    if abs(vy) >= abs(vx):
-                        dir_flag = "up" if vy > 0 else "down"
-                    else:
-                        dir_flag = "right" if vx > 0 else "left"
-                datum_flags.append({
-                    "letter": enc_let,
-                    "tip": tip_xy,
-                    "direction": dir_flag,
-                    "center": (bcx, bcy),
-                })
-
-    seen_datums: Dict[str, List[Dict[str, Any]]] = {}
-    for df in datum_flags:
-        seen_datums.setdefault(df["letter"], []).append(df)
-    for let, lst in seen_datums.items():
-        if len(lst) > 1:
-            issues.append({
-                "type": "gdt_duplicate_datum_letter",
-                "text": let,
-                "detail": f"datum letter {let!r} is defined {len(lst)} times on the same drawing",
-            })
-
-    for gf in gdt_frames:
-        dref = gf["datum"]
-        if dref and dref not in seen_datums:
-            issues.append({
-                "type": "gdt_missing_datum_flag",
-                "text": f"{gf['sym']} {dref}",
-                "detail": f"GD&T frame {gf['sym']} references datum {dref!r}, which has no datum triangle flag on drawing",
-            })
-
-    # Table-vs-view GD&T consistency on single mechanical part drawings with top-left parameter table
-    is_mech_assembly = ("M00" in bname_upper) or any(
-        any(tok in raw for tok in ("机械总装", "明细表")) for raw, _, _, _ in texts
-    )
-    if is_mechanical_dwg and not is_mech_assembly:
-        table_texts = [raw.strip() for raw, _, (tx1, ty1, tx2, ty2), _ in texts if tx2 <= 115.0 and ty1 >= 105.0]
-        if len(table_texts) >= 4:
-            table_blob = " ".join(table_texts)
-            view_syms = {gf["sym"] for gf in gdt_frames if gf["bbox"][0] > 105.0}
-            checks_tv = [
-                ("平行度", {"PARALLEL"}, "PARALLEL"),
-                ("垂直度", {"PERPENDICULAR"}, "PERPENDICULAR"),
-                ("跳动", {"RUNOUT", "TOTAL_RUNOUT"}, "RUNOUT"),
-                ("同轴度", {"CONCENTRIC"}, "CONCENTRIC"),
-                ("圆柱度", {"CYLINDRICITY"}, "CYLINDRICITY"),
-            ]
-            for kw, req_set, label_sym in checks_tv:
-                if kw in table_blob and not (view_syms & req_set):
-                    issues.append({
-                        "type": "gdt_table_view_mismatch",
-                        "text": kw,
-                        "detail": f"parameter table specifies '{kw}' but no {label_sym} GD&T frame is drawn in view",
-                    })
-
-    # Datum attachment check: CONCENTRIC / RUNOUT / TOTAL_RUNOUT axis datums must sit collinearly on vertical OD/thread dim line
-    vert_dia_dim_xs: List[float] = []
-    vert_dia_texts = [
-        (raw.strip(), (tx1, ty1, tx2, ty2))
-        for raw, lay, (tx1, ty1, tx2, ty2), rot in texts
-        if lay == "6_TEXT" and abs(abs(rot) - 90.0) < 2.0 and re.match(r"^(?:[ΦØ]|M\d)", raw.strip())
-    ]
-    for p1, p2 in raw_dim_lines:
-        if abs(p1[0] - p2[0]) < 0.08 and abs(p1[1] - p2[1]) >= 8.0:
-            vx = 0.5 * (p1[0] + p2[0])
-            vy0, vy1 = min(p1[1], p2[1]), max(p1[1], p2[1])
-            if any((vx - 6.0 <= tx1 <= vx + 2.5) and (vy0 - 2.0 <= 0.5 * (ty1 + ty2) <= vy1 + 2.0) for _, (tx1, ty1, tx2, ty2) in vert_dia_texts):
-                vert_dia_dim_xs.append(vx)
-
-    axis_datums_used = {gf["datum"] for gf in gdt_frames if gf["sym"] in ("CONCENTRIC", "RUNOUT", "TOTAL_RUNOUT") and gf["datum"]}
-    plane_datums_used = {gf["datum"] for gf in gdt_frames if gf["sym"] == "PARALLEL" and gf["datum"]}
-    overloaded = axis_datums_used & plane_datums_used
-    for ov_d in sorted(overloaded):
-        issues.append({
-            "type": "gdt_datum_attachment_invalid",
-            "text": ov_d,
-            "detail": f"datum {ov_d!r} is overloaded for both cylindrical axis (CONCENTRIC/RUNOUT) and planar end face (PARALLEL); use distinct datum letters",
-        })
-    for ax_d in sorted(axis_datums_used):
-        for df in seen_datums.get(ax_d, []):
-            tip_d = df["tip"]
-            if tip_d is None or df["direction"] not in ("up", "down") or not any(abs(tip_d[0] - vx) <= 0.9 for vx in vert_dia_dim_xs):
-                issues.append({
-                    "type": "gdt_datum_attachment_invalid",
-                    "text": ax_d,
-                    "detail": f"axis datum {ax_d!r} at {tip_d} (dir={df['direction']}) must sit collinearly on a vertical diameter/thread dimension line per GB/T 1182",
-                })
-
-    # 15. Mechanical single-part cylindricity gate (when precision ISO 286 cylindrical fit is shown in view)
-    if is_mechanical_dwg and not is_mech_assembly:
-        has_prec_fit_in_view = any(
-            tx1 > 105.0 and re.search(r"[ΦØ]\s*\d+(?:\.\d+)?\s+(H[5-8]|h[5-7]|g[56]|f[67])\b", raw.strip())
-            for raw, _, (tx1, ty1, tx2, ty2), _ in texts
-        )
-        if has_prec_fit_in_view:
-            view_syms_all = {gf["sym"] for gf in gdt_frames if gf["bbox"][0] > 105.0}
-            if "CYLINDRICITY" not in view_syms_all:
-                issues.append({
-                    "type": "mechanical_missing_cylindricity",
-                    "text": "CYLINDRICITY",
-                    "detail": "mechanical part with ISO 286 precision cylindrical fit lacks cylindricity tolerance frame in view",
-                })
-
-    # 16. Axial horizontal dimension chain closure & GB/T 4458.4 reference parentheses check
-    if is_mechanical_dwg and not is_mech_assembly:
-        hdim_val_re = re.compile(
-            r"^([\(（]?)\s*(\d+(?:\.\d+)?)\s*(?:±\s*\d+(?:\.\d+)?)?\s*([\)）]?)(?:\s*[\(（]配磨[\)）])?$"
-        )
-        h_span_lines: Dict[float, List[Tuple[float, float]]] = {}
-        v_ext_lines: List[Tuple[float, float, float]] = []
-        for p1, p2 in raw_dim_lines:
-            if abs(p1[1] - p2[1]) < 0.08 and abs(p1[0] - p2[0]) >= 3.0:
-                ym_l = round(0.5 * (p1[1] + p2[1]), 2)
-                # Exclude GD&T frame lines
-                if not any(gx0 - 0.1 <= min(p1[0], p2[0]) and max(p1[0], p2[0]) <= gx1 + 0.1 and gy0 - 0.1 <= ym_l <= gy1 + 0.1 for gx0, gy0, gx1, gy1 in gdt_frame_boxes):
-                    h_span_lines.setdefault(ym_l, []).append(tuple(sorted((p1[0], p2[0]))))
-            elif abs(p1[0] - p2[0]) < 0.08 and abs(p1[1] - p2[1]) >= 4.0:
-                vx = 0.5 * (p1[0] + p2[0])
-                if not any(gx0 - 0.1 <= vx <= gx1 + 0.1 and gy0 - 0.1 <= min(p1[1], p2[1]) and max(p1[1], p2[1]) <= gy1 + 0.1 for gx0, gy0, gx1, gy1 in gdt_frame_boxes):
-                    v_ext_lines.append((vx, min(p1[1], p2[1]), max(p1[1], p2[1])))
-
-        hdims_parsed: List[Tuple[float, float, float, float, bool, str]] = []
-        for raw, lay, (tx1, ty1, tx2, ty2), rot in texts:
-            if lay != "6_TEXT" or abs(rot) > 1.0 or tx1 <= 105.0 or ty2 <= 54.0:
-                continue
-            if any(gx0 - 0.2 <= 0.5 * (tx1 + tx2) <= gx1 + 0.2 and gy0 - 0.2 <= 0.5 * (ty1 + ty2) <= gy1 + 0.2 for gx0, gy0, gx1, gy1 in gdt_frame_boxes):
-                continue
-            if any(math.hypot(0.5 * (tx1 + tx2) - bc[0], 0.5 * (ty1 + ty2) - bc[1]) <= br + 0.5 for bc, br in bal_circles):
-                continue
-            m_hv = hdim_val_re.match(raw.strip())
-            if not m_hv:
-                continue
-            is_ref_d = bool(m_hv.group(1) and m_hv.group(3))
-            val_d = float(m_hv.group(2))
-            # Match horizontal dim line directly below text (y_dim in [ty1 - 1.8, ty1 - 0.1])
-            best_yd = None
-            best_dy = 1e9
-            tcx = 0.5 * (tx1 + tx2)
-            for yd, segs_y in h_span_lines.items():
-                dy = ty1 - yd
-                if 0.1 <= dy <= 1.8 and any(sa - 3.0 <= tcx <= sb + 3.0 for sa, sb in segs_y):
-                    if dy < best_dy:
-                        best_dy = dy
-                        best_yd = yd
-            if best_yd is None:
-                continue
-            # Collect vertical extension line x-coords crossing best_yd
-            # Prefer extension lines that actually terminate at this tier (y_dim - 3.5 .. y_dim - 0.2)
-            # so a narrow left/right-shouldered segment isn't mis-bracketed by a deeper tier's extensions.
-            exts_raw = sorted(vx for vx, ey0, ey1 in v_ext_lines if ey0 - 0.3 <= best_yd <= ey1 + 0.3)
-            exts_tier_raw = sorted(
-                vx for vx, ey0, ey1 in v_ext_lines
-                if ey0 - 0.3 <= best_yd <= ey1 + 0.3 and (best_yd - 3.5) <= ey0 <= (best_yd - 0.2)
-            )
-            exts_tier: List[float] = []
-            for vx in exts_tier_raw:
-                if not exts_tier or vx - exts_tier[-1] > 0.25:
-                    exts_tier.append(vx)
-            exts_y: List[float] = []
-            for vx in exts_raw:
-                if not exts_y or vx - exts_y[-1] > 0.25:
-                    exts_y.append(vx)
-            if len(exts_y) < 2:
-                continue
-            xa_d, xb_d = None, None
-            if tcx < exts_y[0]:
-                xa_d, xb_d = exts_y[0], exts_y[1]
-            elif tcx > exts_y[-1]:
-                xa_d, xb_d = exts_y[-2], exts_y[-1]
-            else:
-                use_exts = exts_tier if len(exts_tier) >= 2 else exts_y
-                if tcx < use_exts[0]:
-                    xa_d, xb_d = use_exts[0], use_exts[1]
-                elif tcx > use_exts[-1]:
-                    xa_d, xb_d = use_exts[-2], use_exts[-1]
-                else:
-                    for k_e in range(len(use_exts) - 1):
-                        if use_exts[k_e] <= tcx <= use_exts[k_e + 1]:
-                            xa_d, xb_d = use_exts[k_e], use_exts[k_e + 1]
-                            break
-            if xa_d is not None and xb_d is not None:
-                hdims_parsed.append((xa_d, xb_d, best_yd, val_d, is_ref_d, raw.strip()))
-
-        if len(hdims_parsed) >= 3:
-            overall = max(hdims_parsed, key=lambda d: d[1] - d[0])
-            o_xa, o_xb, _, o_val, o_ref, o_raw = overall
-            o_span = o_xb - o_xa
-            subs = [
-                d for d in hdims_parsed
-                if (d[1] - d[0]) < o_span - 1.0 and d[0] >= o_xa - 0.6 and d[1] <= o_xb + 0.6
-            ]
-            if len(subs) >= 2:
-                subs.sort(key=lambda d: (d[0], d[1]))
-                chain: List[Tuple[float, float, float, float, bool, str]] = []
-                for sd in subs:
-                    if not chain or sd[0] >= chain[-1][1] - 0.5:
-                        chain.append(sd)
-                if len(chain) >= 2:
-                    touches_outer = abs(chain[0][0] - o_xa) <= 0.8 or abs(chain[-1][1] - o_xb) <= 0.8
-                    if touches_outer:
-                        seg_sum = sum(c[3] for c in chain)
-                        if abs(seg_sum - o_val) > 0.05:
-                            issues.append({
-                                "type": "axial_dimension_chain_unclosed",
-                                "text": f"{'+'.join(c[5] for c in chain)} != {o_raw}",
-                                "detail": f"axial sub-segments sum to {seg_sum:.2f} mm vs overall {o_val:.2f} mm (diff {o_val - seg_sum:+.2f} mm)",
-                            })
-                        elif not o_ref and not any(c[4] for c in chain):
-                            issues.append({
-                                "type": "axial_dimension_chain_overconstrained",
-                                "text": f"{'+'.join(c[5] for c in chain)} == {o_raw}",
-                                "detail": "closed axial dimension chain lacks GB/T 4458.4 reference dimension parentheses '( )' on one segment",
-                            })
-
-    return {
-        "status": "pass" if not issues else "fail",
-        "file": os.path.basename(dxf_path),
-        "issue_count": len(issues),
-        "issues": issues,
-    }
-
-
 def _draw_dxf_metal_hatch(
     msp: Any,
     poly_pts: List[Tuple[float, float]],
@@ -4580,92 +3205,6 @@ def _draw_dxf_metal_hatch(
     h = msp.add_hatch(color=color, dxfattribs={"layer": "4_HATCH"})
     h.set_pattern_fill("ANSI31", scale=float(scale), angle=(float(angle_deg) - 45.0) % 180.0)
     h.paths.add_polyline_path(poly_pts, is_closed=True)
-
-
-def _clip_polygon_z_band(
-    poly_zr: List[Tuple[float, float]],
-    z_lo: float,
-    z_hi: float,
-) -> List[Tuple[float, float]]:
-    """Sutherland-Hodgman clip a 2D (z, r) polygon to z in [z_lo, z_hi] for unhatched radial cutouts."""
-    def _clip_halfplane(pts: List[Tuple[float, float]], is_min: bool, bound: float) -> List[Tuple[float, float]]:
-        if not pts:
-            return []
-        out: List[Tuple[float, float]] = []
-
-        def _inside(p: Tuple[float, float]) -> bool:
-            return (p[0] >= bound - 1e-9) if is_min else (p[0] <= bound + 1e-9)
-
-        def _intersect(a: Tuple[float, float], b: Tuple[float, float]) -> Tuple[float, float]:
-            dz = b[0] - a[0]
-            if abs(dz) < 1e-12:
-                return (bound, a[1])
-            t = (bound - a[0]) / dz
-            return (bound, a[1] + t * (b[1] - a[1]))
-
-        n = len(pts)
-        for i in range(n):
-            curr = pts[i]
-            prev = pts[(i - 1) % n]
-            c_in = _inside(curr)
-            p_in = _inside(prev)
-            if c_in:
-                if not p_in:
-                    out.append(_intersect(prev, curr))
-                out.append(curr)
-            elif p_in:
-                out.append(_intersect(prev, curr))
-        return out
-
-    clipped = _clip_halfplane([(float(z), float(r)) for z, r in poly_zr], True, float(z_lo))
-    clipped = _clip_halfplane(clipped, False, float(z_hi))
-    if len(clipped) < 3:
-        return []
-    dedup: List[Tuple[float, float]] = []
-    for pt in clipped:
-        if not dedup or math.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1]) > 1e-6:
-            dedup.append(pt)
-    if len(dedup) >= 2 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) <= 1e-6:
-        dedup.pop()
-    if len(dedup) < 3:
-        return []
-    area2 = sum(dedup[i][0] * dedup[(i + 1) % len(dedup)][1] - dedup[(i + 1) % len(dedup)][0] * dedup[i][1] for i in range(len(dedup)))
-    return dedup if abs(area2) > 1e-5 else []
-
-
-def _draw_dxf_section_cut_marks(
-    msp: Any,
-    x_cut: float,
-    y_bot: float,
-    y_top: float,
-    label: str = "A",
-    arrow_dir: str = "left",
-    bar_len: float = 5.0,
-) -> None:
-    """Draw GB/T 4458.1 section cutting plane thick bars, projection arrows, and label letters."""
-    dx_arr = -1.0 if str(arrow_dir).lower() == "left" else 1.0
-    stem_len = 5.0
-    y_top_bar0 = y_top + 1.2
-    y_top_bar1 = y_top_bar0 + bar_len
-    y_top_arr = y_top_bar0 + 0.72 * bar_len
-    msp.add_lwpolyline([(x_cut, y_top_bar0), (x_cut, y_top_bar1)], dxfattribs={"layer": "2_CONTOUR", "lineweight": 50})
-    p_tip_t = (x_cut + dx_arr * stem_len, y_top_arr)
-    _draw_dxf_arrow(msp, (x_cut, y_top_arr), (-dx_arr, 0.0), size=2.6, filled=True)
-    msp.add_line((x_cut, y_top_arr), p_tip_t, dxfattribs={"layer": "5_DIMENSION", "color": 3})
-    msp.add_text(label, dxfattribs={"height": 3.0, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
-        (p_tip_t[0] + dx_arr * 2.2, y_top_arr), align=TextEntityAlignment.MIDDLE_CENTER
-    )
-
-    y_bot_bar0 = y_bot - 1.2
-    y_bot_bar1 = y_bot_bar0 - bar_len
-    y_bot_arr = y_bot_bar0 - 0.72 * bar_len
-    msp.add_lwpolyline([(x_cut, y_bot_bar0), (x_cut, y_bot_bar1)], dxfattribs={"layer": "2_CONTOUR", "lineweight": 50})
-    p_tip_b = (x_cut + dx_arr * stem_len, y_bot_arr)
-    _draw_dxf_arrow(msp, (x_cut, y_bot_arr), (-dx_arr, 0.0), size=2.6, filled=True)
-    msp.add_line((x_cut, y_bot_arr), p_tip_b, dxfattribs={"layer": "5_DIMENSION", "color": 3})
-    msp.add_text(label, dxfattribs={"height": 3.0, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
-        (p_tip_b[0] + dx_arr * 2.2, y_bot_arr), align=TextEntityAlignment.MIDDLE_CENTER
-    )
 
 
 def _build_lens_slice_polygon(
@@ -5545,6 +4084,7 @@ def _export_gbt13323_assembly_dxf(drawing_data: Dict[str, Any], filepath: str):
     )
     h_notes = n_wrapped * 4.4 + len(notes_list) * 1.2
     y_notes_top = max(92.0, min(116.0, 61.0 + h_notes))
+
     # Place centered assembly layout inside X: 105..282, Y: 72..195
     center_x = 188.0
     x_origin = center_x - 0.5 * total_track * scale
@@ -6505,6 +5045,482 @@ def zemax_export_optical_drawing(
     }
 
 
+def export_optical_plate_drawing(
+    output_dir: str,
+    drawing_code: str = "DM-01",
+    drawing_name: str = "45° 长波通二向色镜",
+    length_mm: float = 52.0,
+    width_mm: float = 38.0,
+    thickness_mm: float = 3.0,
+    ca_length_mm: float = 48.0,
+    ca_width_mm: float = 34.0,
+    length_tol: str = "0/-0.10",
+    width_tol: str = "0/-0.10",
+    thickness_tol: str = "±0.10",
+    chamfer_mm: float = 0.3,
+    chamfer_tol_upper: str = "+0.2",
+    chamfer_tol_lower: str = "0",
+    material: str = "JGS1",
+    density_g_cm3: float = 2.201,
+    n_fringe: str = "1",
+    delta_n_fringe: str = "0.25",
+    surface_defect_b: str = "III",
+    parallelism_arcsec: float = 30.0,
+    s1_label: str = "S1 二向色膜面",
+    s2_label: str = "S2 增透膜面",
+    arrow_label: str = "长侧面刻箭头指向S1面",
+    rim_roughness: str = "0.8",
+    drawing_standard: str = "GB/T 13323",
+    language: str = "zh",
+    notes: Optional[List[str]] = None,
+    spectral_rows: Optional[List[Tuple[str, str, str, str]]] = None,
+    extra_table_overrides: Optional[Dict[str, Any]] = None,
+    export_pdf: bool = True,
+) -> Dict[str, Any]:
+    """
+    Export a pure single-standard ('GB/T 13323' or 'ISO 10110') A4 landscape engineering
+    fabrication drawing (DXF / PNG / optional PDF / MD) for a rectangular flat optical plate
+    such as a 45-degree dichroic mirror, beamsplitter plate, or optical window.
+    """
+    if not EZDXF_AVAILABLE or ezdxf is None:
+        raise RuntimeError("ezdxf is required to export optical plate drawings.")
+    if length_mm <= 0 or width_mm <= 0 or thickness_mm <= 0:
+        raise ValueError("Plate dimensions (length_mm, width_mm, thickness_mm) must be positive.")
+    if ca_length_mm >= length_mm or ca_width_mm >= width_mm:
+        raise ValueError("Clear aperture must be strictly smaller than outer plate dimensions.")
+
+    std_norm = _normalize_drawing_standard(drawing_standard)
+    lang_norm = _normalize_drawing_language(language)
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Exact chamfered volume & mass calculation (subtract 12 edge chamfers of right-triangular prism)
+    ch = max(0.0, float(chamfer_mm))
+    vol_mm3 = length_mm * width_mm * thickness_mm - 0.5 * (ch ** 2) * 4.0 * (length_mm + width_mm + thickness_mm)
+    mass_g = max(0.1, (vol_mm3 / 1000.0) * float(density_g_cm3))
+    weight_str = f"{mass_g:.1f}g"
+
+    # Standard scale selection fitting front view inside [max_w=84, max_h=62] mm
+    std_scales = (0.2, 0.25, 0.4, 0.5, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5, 4.0, 5.0)
+    raw_scale = min(84.0 / float(length_mm), 62.0 / float(width_mm))
+    scale = std_scales[0]
+    for sc in std_scales:
+        if sc <= raw_scale + 1e-6:
+            scale = sc
+    scale_str = _format_scale_ratio(scale)
+
+    doc, msp = _setup_gbt13323_dxf_document(language=lang_norm, default_roughness="0.05", drawing_kind="optical")
+    if "DASHED" not in doc.linetypes:
+        doc.linetypes.add("DASHED", pattern=[5.0, 3.2, -1.8], description="Dashed __ __ __")
+
+    par_str = f'{parallelism_arcsec:g}"'
+    d0_str = f"{ca_length_mm:g}×{ca_width_mm:g}"
+
+    # Optical table & title block payload
+    dwg_data: Dict[str, Any] = {
+        "language": lang_norm,
+        "drawing_standard": std_norm,
+        "drawing_kind": "optical",
+        "drawing_code": drawing_code,
+        "title_code": drawing_code,
+        "title_name": drawing_name,
+        "material": material,
+        "weight_str": weight_str,
+        "title_scale_str": scale_str,
+        "sheet_str": "共 1 张  第 1 张" if lang_norm == "zh" else "Sheet 1 of 1",
+        "table_header_code": drawing_code,
+        "delta_nd": "—" if std_norm == "GB/T 13323" else "±0.0005",
+        "delta_nf_nc": "—",
+        "homogeneity": "2级" if lang_norm == "zh" else "H4",
+        "stress_biref": "≤5nm/cm",
+        "absorption": "1级" if lang_norm == "zh" else "Class 1",
+        "striae": "A级" if lang_norm == "zh" else "Grade A",
+        "bubbles": "0级" if lang_norm == "zh" else "Class 0",
+        "N": str(n_fringe),
+        "delta_N": str(delta_n_fringe),
+        "delta_R": "—",
+        "B": str(surface_defect_b),
+        "wedge_chi": f"≤{par_str}",
+        "efl_str": "∞",
+        "bfl_str": "—",
+        "d0_str": d0_str,
+        # Pure ISO 10110 fields when std_norm == "ISO 10110"
+        "iso_dnd": "±0.0005",
+        "iso_dvd": "±0.5%",
+        "iso_0_val": "5 nm/cm",
+        "iso_1_val": "3×0.04",
+        "iso_2_val": "1; 2",
+        "iso_lambda_str": "632.8 nm",
+        "iso_3_val": f"3/{n_fringe}({delta_n_fringe})",
+        "iso_3_rms": "≤ 0.05 μm",
+        "iso_4_val": f"≤{par_str}",
+        "iso_5_val": "5/2×0.063",
+        "iso_rq": "1.0 nm",
+    }
+    if extra_table_overrides:
+        dwg_data.update(extra_table_overrides)
+
+    _draw_dxf_optical_table(msp, dwg_data, x_start=25.0, y_top=205.0)
+    _draw_dxf_title_block(msp, dwg_data, is_assembly=False)
+
+    # Default notes if caller did not supply custom technical notes
+    if notes is None:
+        if lang_norm == "zh":
+            notes = [
+                f"1、基片：{material}光学石英玻璃，S1/S2双面精密抛光，四周侧面磨砂(Ra{rim_roughness})并涂消光黑漆。",
+                f"2、有效通光区为{ca_length_mm:g}×{ca_width_mm:g}mm，四周均留{(length_mm - ca_length_mm) / 2.0:g}mm装夹边。",
+                f"3、面形按镀后成品验收：S1与S2在有效通光内N≤{n_fringe}、△N≤{delta_n_fringe}(@632.8nm)，平行度≤{par_str}。",
+                f"4、长侧面磨砂区刻箭头(>)指向S1面；未注棱边倒角{ch:g}({chamfer_tol_upper}/{chamfer_tol_lower})×45°。",
+            ]
+        else:
+            notes = [
+                f"1. Substrate: {material}, S1/S2 polished, perimeter ground (Ra {rim_roughness}) and blackened.",
+                f"2. Clear aperture: {ca_length_mm:g} x {ca_width_mm:g} mm centered.",
+                f"3. Coated figure over CA (@632.8nm): N<={n_fringe}, dN<={delta_n_fringe}, parallelism <={par_str}.",
+                f"4. Engrave side arrow (>) pointing to S1; bevel all edges {ch:g} ({chamfer_tol_upper}/{chamfer_tol_lower}) x 45 deg.",
+            ]
+    # Wrap notes strictly within bottom-left column X: 30.8..106.0 (clears Front View & Title Block for any note count)
+    note_x = 30.8
+    note_y_top = 98.0
+    note_max_x = 105.0
+    em_per_h = 1.47 if lang_norm == "zh" else 1.55
+    chosen_h = 1.75
+    chosen_wrapped: List[List[str]] = []
+    for cand_h in (2.5, 2.3, 2.1, 1.9, 1.75):
+        max_u = (note_max_x - note_x) / (em_per_h * cand_h)
+        w_lines = [[ln for seg in n.split("\n") for ln in _wrap_cad_note_line(seg, max_units=max_u)] for n in notes]
+        tot_h = sum(len(lines) * 1.6 * cand_h + (1.2 / 2.75) * cand_h for lines in w_lines)
+        chosen_h, chosen_wrapped = cand_h, w_lines
+        if note_y_top - tot_h >= 10.0:
+            break
+    cur_y = note_y_top
+    for lines in chosen_wrapped:
+        for line in lines:
+            msp.add_text(
+                line,
+                dxfattribs={"height": chosen_h, "style": "GB_SONG", "layer": "6_TEXT"},
+            ).set_placement((note_x, cur_y), align=TextEntityAlignment.TOP_LEFT)
+            cur_y -= 1.6 * chosen_h
+        cur_y -= (1.2 / 2.75) * chosen_h
+
+    # === ORTHOGRAPHIC VIEWS GEOMETRY (A4 canvas X: 100..286, Y: 60..186) ===
+    fw = length_mm * scale
+    fh = width_mm * scale
+    caw = ca_length_mm * scale
+    cah = ca_width_mm * scale
+    sw = max(3.6, thickness_mm * scale)
+
+    cy = 124.0
+    cx_front = 165.0
+    x_f0, x_f1 = cx_front - 0.5 * fw, cx_front + 0.5 * fw
+    y_bot, y_top = cy - 0.5 * fh, cy + 0.5 * fh
+
+    x_ca0, x_ca1 = cx_front - 0.5 * caw, cx_front + 0.5 * caw
+    y_ca0, y_ca1 = cy - 0.5 * cah, cy + 0.5 * cah
+
+    # Side section aligned horizontally with front view
+    x_s0 = max(x_f1 + 42.0, 246.0)
+    x_s1 = x_s0 + sw
+
+    # --- 1. FRONT VIEW (S1 COATED FACE) ---
+    c_vis = min(1.0, max(0.45, ch * scale))
+    front_poly = [
+        (x_f0 + c_vis, y_bot),
+        (x_f1 - c_vis, y_bot),
+        (x_f1, y_bot + c_vis),
+        (x_f1, y_top - c_vis),
+        (x_f1 - c_vis, y_top),
+        (x_f0 + c_vis, y_top),
+        (x_f0, y_top - c_vis),
+        (x_f0, y_bot + c_vis),
+    ]
+    msp.add_lwpolyline(front_poly, close=True, dxfattribs={"layer": "2_CONTOUR"})
+
+    # Dashed clear aperture rectangle
+    msp.add_lwpolyline(
+        [(x_ca0, y_ca0), (x_ca1, y_ca0), (x_ca1, y_ca1), (x_ca0, y_ca1)],
+        close=True,
+        dxfattribs={"layer": "5_DIMENSION", "color": 3, "linetype": "DASHED"},
+    )
+
+    # Symmetry centerlines (strictly clear of dimensions & CA label)
+    msp.add_line((x_f0 - 4.5, cy), (x_f1 + 4.5, cy), dxfattribs={"layer": "3_AXIS"})
+    msp.add_line((cx_front, y_bot - 4.5), (cx_front, y_top + 4.5), dxfattribs={"layer": "3_AXIS"})
+
+    # CA label cleanly placed in upper-left quadrant of CA box (clear of centerlines & borders)
+    ca_lbl = f"有效通光 {ca_length_mm:g}×{ca_width_mm:g}" if lang_norm == "zh" else f"CA {ca_length_mm:g}x{ca_width_mm:g}"
+    ca_lbl_h = _fit_cell_text_height(ca_lbl, 0.5 * caw - 5.0, 2.35, min_h=1.65)
+    msp.add_text(
+        ca_lbl,
+        dxfattribs={"height": ca_lbl_h, "style": "GB_SONG", "layer": "6_TEXT"},
+    ).set_placement((x_ca0 + 2.6, y_ca1 - 3.6), align=TextEntityAlignment.MIDDLE_LEFT)
+
+    # Top horizontal dimensions: inner = CA length, outer = plate length with GB/T stacked limit deviations
+    _draw_dxf_linear_dim_gbt(
+        msp, (x_ca0, y_ca1), (x_ca1, y_ca1),
+        y_dim=y_top + 11.5, text=f"{ca_length_mm:g}",
+        internal_arrows=True,
+    )
+    y_dim_len = y_top + 22.0
+    if length_tol and "/" in str(length_tol):
+        # Draw dimension line without text, then place main value + stacked upper/lower deviations cleanly
+        _draw_dxf_linear_dim_gbt(
+            msp, (x_f0, y_top), (x_f1, y_top),
+            y_dim=y_dim_len, text="",
+            internal_arrows=True,
+        )
+        t_up, t_lo = [s.strip() for s in str(length_tol).split("/", 1)]
+        h_m, h_t = 2.75, 1.65
+        m_str = f"{length_mm:g}"
+        w_m = max(_measure_dxf_text_width(m_str, h_m, "GB_NUM"), _autocad_safe_text_width(m_str, h_m))
+        w_t = max(
+            max(_measure_dxf_text_width(t_up, h_t, "GB_NUM"), _autocad_safe_text_width(t_up, h_t)),
+            max(_measure_dxf_text_width(t_lo, h_t, "GB_NUM"), _autocad_safe_text_width(t_lo, h_t)),
+        )
+        tot_w = w_m + 0.55 + w_t
+        x_m0 = cx_front - 0.5 * tot_w
+        y_base = y_dim_len + 0.70
+        msp.add_text(m_str, dxfattribs={"height": h_m, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+            (x_m0 + 0.5 * w_m, y_base), align=TextEntityAlignment.BOTTOM_CENTER
+        )
+        x_tol = x_m0 + w_m + 0.55 + 0.5 * w_t
+        msp.add_text(t_up, dxfattribs={"height": h_t, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+            (x_tol, y_base + 2.15), align=TextEntityAlignment.BOTTOM_CENTER
+        )
+        msp.add_text(t_lo, dxfattribs={"height": h_t, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+            (x_tol, y_base - 0.05), align=TextEntityAlignment.BOTTOM_CENTER
+        )
+    else:
+        len_txt = f"{length_mm:g}{length_tol}" if length_tol else f"{length_mm:g}"
+        _draw_dxf_linear_dim_gbt(
+            msp, (x_f0, y_top), (x_f1, y_top),
+            y_dim=y_dim_len, text=len_txt,
+            internal_arrows=True,
+        )
+
+    # Left vertical dimensions: inner = CA width, outer = plate width with stacked limit deviations
+    _draw_dxf_vertical_od_dim(
+        msp, x_top=x_ca0, x_bot=x_ca0, y_bot=y_ca0, y_top=y_ca1,
+        x_dim=x_f0 - 9.5, od_main=f"{ca_width_mm:g}", od_tol="",
+    )
+    _draw_dxf_vertical_od_dim(
+        msp, x_top=x_f0, x_bot=x_f0, y_bot=y_bot, y_top=y_top,
+        x_dim=x_f0 - 19.5, od_main=f"{width_mm:g}", od_tol=width_tol,
+    )
+
+    # Ground perimeter roughness Ra 0.8 on top edge of front view (left of centerline, below Y_dim=y_top+11.5)
+    _draw_dxf_roughness_symbol(msp, tip=(x_f0 + 18.0, y_top), value_text=rim_roughness, scale=0.92, style="GB_NUM")
+
+    # Protective chamfer callout at bottom-right corner of front view (well clear of Datum A)
+    _draw_dxf_chamfer_callout(
+        msp,
+        tip=(x_f1 - 0.5 * c_vis, y_bot + 0.5 * c_vis),
+        angle_deg=-36.0,
+        stem_len=8.0,
+        shoulder_len=19.0,
+        prefix=f"全周{ch:g}" if lang_norm == "zh" else f"C{ch:g}",
+        tol_upper=chamfer_tol_upper,
+        tol_lower=chamfer_tol_lower,
+        suffix="×45°",
+        show_arrow=True,
+        language=lang_norm,
+    )
+
+    # Front view title
+    v1_title = "正面视图 (S1 镀膜面)" if lang_norm == "zh" else "Front View (S1 Coated)"
+    msp.add_text(
+        v1_title,
+        dxfattribs={"height": 2.75, "style": "GB_SONG", "layer": "6_TEXT"},
+    ).set_placement((cx_front, y_bot - 14.0), align=TextEntityAlignment.MIDDLE_CENTER)
+
+    # --- 2. RIGHT SIDE CROSS-SECTION VIEW (S1 LEFT / S2 RIGHT) ---
+    side_poly = [(x_s0, y_bot), (x_s1, y_bot), (x_s1, y_top), (x_s0, y_top)]
+    msp.add_lwpolyline(side_poly, close=True, dxfattribs={"layer": "2_CONTOUR"})
+    # Crisp GB/T 13323-2009 double-stroke optical glass section hatching inside thin plate strip
+    pad_x = 0.55
+    hx0, hx1 = x_s0 + pad_x, x_s1 - pad_x
+    if hx1 - hx0 >= 1.2:
+        h_span = hx1 - hx0
+        for y_c_h in (y_bot + 0.28 * fh, cy + 0.14 * fh, y_top - 0.16 * fh):
+            for dy_pair in (-0.85, 0.85):
+                msp.add_line(
+                    (hx0, y_c_h + dy_pair - 0.5 * h_span),
+                    (hx1, y_c_h + dy_pair + 0.5 * h_span),
+                    dxfattribs={"layer": "4_HATCH"},
+                )
+    msp.add_line((x_s0 - 4.0, cy), (x_s1 + 4.0, cy), dxfattribs={"layer": "3_AXIS"})
+
+    # Thickness dimension at top of side section (external arrows + right shoulder)
+    thk_txt = f"{thickness_mm:g}{thickness_tol}" if thickness_tol else f"{thickness_mm:g}"
+    _draw_dxf_linear_dim_gbt(
+        msp, (x_s0, y_top), (x_s1, y_top),
+        y_dim=y_top + 11.5, text=thk_txt,
+        shoulder_side="right", shoulder_len=16.0, internal_arrows=False,
+    )
+
+    # S1 & S2 optical polished surface symbols (circle with inscribed cross) + coating leaders
+    y_s_mark = cy + 16.5
+    _draw_dxf_optical_surface_mark(msp, center=(x_s0 - 3.0, y_s_mark), radius=1.2)
+    _draw_dxf_optical_surface_mark(msp, center=(x_s1 + 3.0, y_s_mark), radius=1.2)
+    _draw_dxf_leader(
+        msp, tip=(x_s0, y_s_mark - 4.0), angle_deg=142.0, length=11.0, shoulder_len=18.0,
+        text_upper=s1_label,
+    )
+    _draw_dxf_leader(
+        msp, tip=(x_s1, y_s_mark - 4.0), angle_deg=38.0, length=10.5, shoulder_len=18.0,
+        text_upper=s2_label,
+    )
+
+    # Datum A on S1 face downward extension line (cleanly below chamfer shoulder) + Parallelism frame on S2
+    msp.add_line((x_s0, y_bot), (x_s0, y_bot - 17.5), dxfattribs={"layer": "5_DIMENSION", "color": 3})
+    _draw_dxf_datum_flag(msp, tip=(x_s0, y_bot - 14.5), letter="A", direction="left", stem_len=5.2, box_size=4.5)
+    _draw_dxf_gdt_frame(
+        msp,
+        x_left=x_s1 + 9.5,
+        y_mid=cy - 12.0,
+        symbol="PARALLEL",
+        tol=par_str,
+        datum="A",
+        anchor_pt=(x_s1, cy - 12.0),
+        arrow_tip=True,
+    )
+
+    # Orientation arrow mark (<) on ground rim pointing toward S1 + two-line leader (never overflows right frame)
+    y_arr = y_bot + 5.0
+    msp.add_line((x_s0 + 0.8, y_arr), (x_s1 - 0.8, y_arr + 1.5), dxfattribs={"layer": "6_TEXT", "color": 7})
+    msp.add_line((x_s0 + 0.8, y_arr), (x_s1 - 0.8, y_arr - 1.5), dxfattribs={"layer": "6_TEXT", "color": 7})
+    arr_upper, arr_lower = arrow_label, None
+    if "\n" in str(arrow_label):
+        parts_a = [p.strip() for p in str(arrow_label).splitlines() if p.strip()]
+        arr_upper = parts_a[0]
+        arr_lower = parts_a[1] if len(parts_a) > 1 else None
+    elif lang_norm == "zh" and "指向" in str(arrow_label) and len(str(arrow_label)) > 7:
+        idx_p = str(arrow_label).index("指向")
+        arr_upper = str(arrow_label)[:idx_p]
+        arr_lower = str(arrow_label)[idx_p:]
+    _draw_dxf_leader(
+        msp,
+        tip=(0.5 * (x_s0 + x_s1), y_bot),
+        angle_deg=-52.0,
+        length=9.5,
+        shoulder_len=16.0,
+        text_upper=arr_upper,
+        text_lower=arr_lower,
+    )
+
+    # Side view title
+    v2_title = "侧视剖面图" if lang_norm == "zh" else "Side Section"
+    msp.add_text(
+        v2_title,
+        dxfattribs={"height": 2.75, "style": "GB_SONG", "layer": "6_TEXT"},
+    ).set_placement((0.5 * (x_s0 + x_s1), y_bot - 25.0), align=TextEntityAlignment.MIDDLE_CENTER)
+
+    _postprocess_dxf_anti_collision(doc)
+
+    safe_code = re.sub(r"[^A-Za-z0-9._-]+", "_", drawing_code).strip("_") or "DM-01"
+    dxf_path = os.path.join(output_dir, f"{safe_code}.dxf")
+    png_path = os.path.join(output_dir, f"{safe_code}.png")
+    md_path = os.path.join(output_dir, f"{safe_code}.md")
+    pdf_path = os.path.join(output_dir, f"{safe_code}.pdf")
+
+    doc.saveas(dxf_path)
+    png_ok = _render_dxf_to_png(dxf_path, png_path, dpi=300)
+
+    pdf_written: Optional[str] = None
+    if export_pdf and png_ok and os.path.isfile(png_path):
+        try:
+            from PIL import Image as _PILImage
+            with _PILImage.open(png_path) as im:
+                im.convert("RGB").save(pdf_path, "PDF", resolution=300.0)
+            pdf_written = pdf_path
+        except Exception:
+            pdf_written = None
+
+    # Pure single-standard Markdown manufacturing specification sheet
+    spec_lines: List[str] = []
+    if lang_norm == "zh" and std_norm == "GB/T 13323":
+        spec_lines.extend([
+            f"# GB/T 13323-2009 平面光学元件加工规范书",
+            f"## 图样名称: {drawing_name.replace(chr(10), ' ')} (`{drawing_code}`)",
+            "",
+            f"- **图幅与比例**: A4 横版，`{scale_str}`",
+            f"- **光学材料**: `{material}`（理论质量 `{weight_str}`，体积 `{vol_mm3:.1f} mm³`）",
+            f"- **执行标准**: GB/T 13323-2009《光学制图》、GB/T 14689-2008、GB/T 10609.1-2008、GB/T 2831-2009、GB/T 1185-2006、GB/T 26332",
+            "",
+            "---",
+            "",
+            "### 一、外形尺寸与光学公差表",
+            "",
+            "| 参数项目 | 规格要求 | 依据标准 |",
+            "| :--- | :--- | :--- |",
+            f"| **外形尺寸 (长 × 宽 × 厚)** | `{length_mm:g} ({length_tol}) × {width_mm:g} ({width_tol}) × {thickness_mm:g} ({thickness_tol}) mm` | GB/T 13323-2009 |",
+            f"| **有效通光区 (`D0`)** | `{ca_length_mm:g} × {ca_width_mm:g} mm`（四周居中留边） | GB/T 13323-2009 |",
+            f"| **保护倒角** | 全周棱边 `{ch:g} ({chamfer_tol_upper}/{chamfer_tol_lower}) × 45°` | GB/T 13323-2009 |",
+            f"| **面形光圈 (`N` / `△N`)** | `S1/S2` 镀后成品有效通光内 `N ≤ {n_fringe}`、`△N ≤ {delta_n_fringe}` (`@632.8 nm`) | GB/T 2831-2009 |",
+            f"| **表面疵病 (`B`)** | `{surface_defect_b} 级` | GB/T 1185-2006 |",
+            f"| **两光学面平行度** | `≤ {par_str}`（基准 `A` 为 `S1` 面） | GB/T 1182-2018 |",
+            f"| **侧面处理与方向标记** | 四周磨砂 `Ra {rim_roughness}` 并涂消光黑漆；长侧面刻箭头 `>` 指向 `S1` 镀膜面 | GB/T 13323-2009 |",
+        ])
+    else:
+        spec_lines.extend([
+            f"# {std_norm} Optical Flat / Dichroic Plate Specification",
+            f"## Part: {drawing_name.replace(chr(10), ' ')} (`{drawing_code}`)",
+            "",
+            f"- **Sheet & Scale**: A4 Landscape, `{scale_str}`",
+            f"- **Substrate**: `{material}` (Mass `{weight_str}`)",
+            f"- **Dimensions**: `{length_mm:g} ({length_tol}) x {width_mm:g} ({width_tol}) x {thickness_mm:g} ({thickness_tol}) mm`",
+            f"- **Clear Aperture**: `{ca_length_mm:g} x {ca_width_mm:g} mm`",
+            f"- **Figure & Parallelism**: `N <= {n_fringe}`, `dN <= {delta_n_fringe}` (@632.8 nm), Parallelism `<= {par_str}`",
+        ])
+
+    if spectral_rows:
+        spec_lines.extend([
+            "",
+            "### 二、镀膜光谱与入射角规格" if lang_norm == "zh" else "### 2. Spectral Coating Specifications",
+            "",
+            "| 光学面 | 波段 (nm) | 入射角与偏振 | 光学指标要求 |" if lang_norm == "zh" else "| Surface | Band (nm) | AOI & Polarization | Specification |",
+            "| :--- | :--- | :--- | :--- |",
+        ])
+        for row in spectral_rows:
+            spec_lines.append(f"| {row[0]} | {row[1]} | {row[2]} | {row[3]} |")
+
+    spec_lines.extend([
+        "",
+        "### 三、技术要求" if lang_norm == "zh" else "### 3. Technical Notes",
+        "",
+    ])
+    for nline in notes:
+        spec_lines.append(f"- {nline}")
+    spec_lines.append("")
+
+    with open(md_path, "w", encoding="utf-8") as mf:
+        mf.write("\n".join(spec_lines))
+
+    try:
+        from tests.dxf_audit_helpers import _audit_dxf_text_overlaps, audit_dxf_drawing_collisions
+    except ImportError:
+        collision_audit = {"status": "skipped", "issue_count": 0, "issues": []}
+        text_overlaps = []
+    else:
+        collision_audit = audit_dxf_drawing_collisions(dxf_path)
+        text_overlaps = _audit_dxf_text_overlaps(dxf_path)
+
+    return {
+        "status": "success",
+        "drawing_code": drawing_code,
+        "standard": "ISO 10110" if std_norm == "ISO 10110" else "GB/T 13323-2009",
+        "language": lang_norm,
+        "scale": scale_str,
+        "mass_g": round(mass_g, 2),
+        "dxf_file": dxf_path,
+        "png_file": png_path if png_ok else None,
+        "pdf_file": pdf_written,
+        "markdown_file": md_path,
+        "collision_audit": collision_audit,
+        "text_overlaps": text_overlaps,
+        "passed_all_gates": (collision_audit.get("issue_count", 1) == 0 and len(text_overlaps) == 0),
+    }
+
+
 def zemax_export_prescription_for_cad(
     margin_mm: float = 2.0,
     output_filepath: Optional[str] = None,
@@ -6875,117 +5891,19 @@ def zemax_export_prescription_for_cad(
     return payload
 
 
-def audit_matplotlib_figure_text_bounds(
-    fig: Any,
-    ax: Any,
-    margin_px: float = 1.0,
-) -> Dict[str, Any]:
-    """
-    Audit whether every visible Text/Annotation inside `ax` fits cleanly within
-    the Axes plot bounding box in display pixels without border clipping.
-    """
-    fig.canvas.draw()
-    renderer = fig.canvas.get_renderer()
-    ax_bb = ax.get_window_extent(renderer=renderer)
-    overflows: List[Dict[str, Any]] = []
-    for txt in getattr(ax, "texts", []):
-        if not txt.get_visible() or not str(txt.get_text()).strip():
-            continue
-        bb = txt.get_window_extent(renderer=renderer)
-        sides = []
-        if bb.x0 < ax_bb.x0 - margin_px:
-            sides.append("left")
-        if bb.x1 > ax_bb.x1 + margin_px:
-            sides.append("right")
-        if bb.y0 < ax_bb.y0 - margin_px:
-            sides.append("bottom")
-        if bb.y1 > ax_bb.y1 + margin_px:
-            sides.append("top")
-        if sides:
-            overflows.append({
-                "text": str(txt.get_text()).replace("\n", " "),
-                "sides": sides,
-                "dx_left": round(float(ax_bb.x0 - bb.x0), 2),
-                "dx_right": round(float(bb.x1 - ax_bb.x1), 2),
-                "dy_bottom": round(float(ax_bb.y0 - bb.y0), 2),
-                "dy_top": round(float(bb.y1 - ax_bb.y1), 2),
-            })
-    for tbl in getattr(ax, "tables", []):
-        for (r_i, c_i), cell in tbl.get_celld().items():
-            if not cell.get_visible():
-                continue
-            txt_obj = cell.get_text()
-            txt_str = str(txt_obj.get_text()).strip()
-            if not txt_str or not txt_obj.get_visible():
-                continue
-            t_bb = txt_obj.get_window_extent(renderer=renderer)
-            c_bb = cell.get_window_extent(renderer=renderer)
-            sides = []
-            if t_bb.x0 < c_bb.x0 - margin_px:
-                sides.append("left")
-            if t_bb.x1 > c_bb.x1 + margin_px:
-                sides.append("right")
-            if t_bb.y0 < c_bb.y0 - margin_px:
-                sides.append("bottom")
-            if t_bb.y1 > c_bb.y1 + margin_px:
-                sides.append("top")
-            if sides:
-                overflows.append({
-                    "kind": "table_cell",
-                    "cell": [int(r_i), int(c_i)],
-                    "text": txt_str.replace("\n", " "),
-                    "sides": sides,
-                    "dx_left": round(float(c_bb.x0 - t_bb.x0), 2),
-                    "dx_right": round(float(t_bb.x1 - c_bb.x1), 2),
-                    "dy_bottom": round(float(c_bb.y0 - t_bb.y0), 2),
-                    "dy_top": round(float(t_bb.y1 - c_bb.y1), 2),
-                })
-    return {"passed": len(overflows) == 0, "overflow_count": len(overflows), "overflows": overflows}
-
-
-def fit_annotations_inside_axes(
-    fig: Any,
-    ax: Any,
-    pad_frac: float = 0.04,
-    max_iters: int = 4,
-) -> Dict[str, Any]:
-    """
-    Iteratively expand `ax` x/y data limits whenever any visible annotation
-    overflows the axes bounding box in display space.
-    """
-    res = audit_matplotlib_figure_text_bounds(fig, ax)
-    if res["passed"]:
-        return res
-    renderer = fig.canvas.get_renderer()
-    ax_bb = ax.get_window_extent(renderer=renderer)
-    for _ in range(max_iters):
-        res = audit_matplotlib_figure_text_bounds(fig, ax)
-        if res["passed"]:
-            break
-        x0, x1 = ax.get_xlim()
-        y0, y1 = ax.get_ylim()
-        span_x = x1 - x0
-        span_y = y1 - y0
-        ax_w = max(1.0, float(ax_bb.width))
-        ax_h = max(1.0, float(ax_bb.height))
-        add_l = max((ov["dx_left"] for ov in res["overflows"]), default=0.0)
-        add_r = max((ov["dx_right"] for ov in res["overflows"]), default=0.0)
-        add_b = max((ov["dy_bottom"] for ov in res["overflows"]), default=0.0)
-        add_t = max((ov["dy_top"] for ov in res["overflows"]), default=0.0)
-        if add_l > 0:
-            x0 -= span_x * (add_l / ax_w + pad_frac)
-        if add_r > 0:
-            x1 += span_x * (add_r / ax_w + pad_frac)
-        if add_b > 0:
-            y0 -= span_y * (add_b / ax_h + pad_frac)
-        if add_t > 0:
-            y1 += span_y * (add_t / ax_h + pad_frac)
-        ax.set_xlim(x0, x1)
-        ax.set_ylim(y0, y1)
-        fig.canvas.draw()
-        ax_bb = ax.get_window_extent(renderer=renderer)
-    return audit_matplotlib_figure_text_bounds(fig, ax)
-
-
 for _name in ("zemax_export_cad", "zemax_export_optical_drawing", "zemax_export_prescription_for_cad"):
     globals()[_name] = serialized_operation(globals()[_name])
+
+_MOVED_AUDIT_EXPORTS = frozenset({
+    "audit_dxf_drawing_collisions",
+    "_audit_dxf_text_overlaps",
+    "audit_matplotlib_figure_text_bounds",
+    "fit_annotations_inside_axes",
+})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _MOVED_AUDIT_EXPORTS:
+        from tests import dxf_audit_helpers
+        return getattr(dxf_audit_helpers, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

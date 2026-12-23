@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Group, Panel, Separator } from 'react-resizable-panels';
 import { Activity, Box, Focus, Layers, Minus, PanelRightOpen, Plus, RefreshCw, SlidersHorizontal, Square, Table2 } from 'lucide-react';
@@ -10,21 +10,13 @@ import { homeCamera, zoomCamera, MIN_ZOOM, MAX_ZOOM } from '../workbench-camera.
 import { useLocale } from './i18n.js';
 import { computeOpticalTelemetry, lookupOpticalGlass } from './optical-metrics.js';
 import { fieldColor } from './echarts-options.js';
+import { fmtFixed, fmtOpticalValue } from './format-num.js';
 import InspectorCard from './InspectorCard.jsx';
 import LensTableTray from './LensTableTray.jsx';
 import OpticalScene3D from './OpticalScene3D.jsx';
-import AsciiSharksOverlay from './AsciiSharksOverlay.jsx';
-import { resolveSharkPhase } from './shark-lifecycle.js';
 
 const PILL_SPRING = { type: 'spring', stiffness: 520, damping: 38, mass: 0.7 };
-const fmtCompact = (v, digits = 1) => (v != null && Number.isFinite(v) ? Number(v).toFixed(digits) : null);
-const fmtHoverVal = (v) => {
-  if (v === 'Infinity') return '∞';
-  if (v === '-Infinity') return '−∞';
-  const n = Number(v);
-  if (!Number.isFinite(n)) return '—';
-  return n.toFixed(2);
-};
+const BACKGROUND_TOOLS = new Set(['zemax_design_workflow', 'trace', 'analysis', 'refresh', 'zemax_get_workbench_snapshot']);
 
 export default function LayoutStage({
   sync,
@@ -52,20 +44,16 @@ export default function LayoutStage({
   const isEn = locale === 'en';
   const surfaceLabel = (surface, lastVal) =>
     surface.index === 0 ? (isEn ? 'Obj' : '物') : surface.index === lastVal ? (isEn ? 'Ima' : '像') : `S${surface.index}`;
-  const { snapshot, error } = sync;
+  const { snapshot, error, authRequired } = sync;
+  const displayError = authRequired ? t('auth.required') : error;
   const model = snapshot?.model;
   const layout = snapshot?.display_layout || snapshot?.layout;
   const modelRev = sync.engine?.model_revision ?? null;
-  const has2dLayout = Boolean(snapshot && (layout?.contours?.surfaces?.length > 0 || (model?.surfaces?.length || 0) > 2));
   const agentRunning = Boolean(agentActivity?.running || agentActivity?.thinking);
-  // Sharks only patrol when an Agent turn or active optical engine computation is genuinely running right now;
-  // persisted workflow stages ('awaiting_agent' / 'researching') from idle projects must not trigger idle sharks.
-  const workflowThinking = false;
-  // Only heavy Agent/optimization modeling tasks wake up the ocean patrol; quick local trace/analysis/refresh must not flash ghosted Agent pills
-  const NON_SHARK_TOOLS = new Set(['zemax_design_workflow', 'trace', 'analysis', 'refresh', 'zemax_get_workbench_snapshot']);
   const activeOpticalPendingCount = (sync.engine?.tasks?.pending || []).filter(
-    (task) => task?.tool && !NON_SHARK_TOOLS.has(task.tool),
+    (task) => task?.tool && !BACKGROUND_TOOLS.has(task.tool),
   ).length;
+  const isStageBusy = agentRunning || activeOpticalPendingCount > 0;
   const loadingModelOnly = Boolean(sync.importing || sync.phase === 'connecting');
 
   const [dfm, setDfm] = useState(null);
@@ -97,53 +85,6 @@ export default function LayoutStage({
   }, [sync.engine?.service_instance_id, sync.engine?.model_id, sync.engine?.model_revision, loadDfm]);
 
   const telemetry = useMemo(() => computeOpticalTelemetry(model, dfm), [model, dfm]);
-
-  const [sharkOverride, setSharkOverride] = useState(null);
-  const clearedRef = useRef(true);
-  const [sharkPhase, setSharkPhase] = useState(() =>
-    resolveSharkPhase({
-      agentRunning,
-      agentThinking: agentRunning,
-      workflowThinking,
-      pendingTaskCount: activeOpticalPendingCount,
-      prevPhase: 'hidden',
-      cleared: true,
-      override: null,
-    }),
-  );
-
-  useEffect(() => {
-    const onPreview = (ev) => {
-      const next = ev?.detail?.phase ?? null;
-      if (next === 'swimming') clearedRef.current = false;
-      setSharkOverride(next);
-    };
-    window.addEventListener('optiforge-shark-preview', onPreview);
-    return () => window.removeEventListener('optiforge-shark-preview', onPreview);
-  }, []);
-
-  useEffect(() => {
-    setSharkPhase((prev) => {
-      const activeRun = agentRunning || workflowThinking || activeOpticalPendingCount > 0;
-      if (activeRun) {
-        clearedRef.current = false;
-      }
-      return resolveSharkPhase({
-        agentRunning,
-        agentThinking: agentRunning,
-        workflowThinking,
-        pendingTaskCount: activeOpticalPendingCount,
-        prevPhase: prev,
-        cleared: clearedRef.current,
-        override: sharkOverride,
-      });
-    });
-  }, [agentRunning, workflowThinking, activeOpticalPendingCount, sharkOverride]);
-
-  const handleSharksDeparted = useCallback(() => {
-    clearedRef.current = true;
-    setSharkPhase((prev) => (sharkOverride ? prev : 'hidden'));
-  }, [sharkOverride]);
 
   const last = model?.surfaces.at(-1)?.index;
   const physical = model?.surfaces.filter((s) => s.index > 0 && s.index < last) || [];
@@ -213,7 +154,7 @@ export default function LayoutStage({
       title: tag,
       material: matDisplay,
       glassNote: glass ? `nd ${glass.nd.toFixed(3)} / Vd ${glass.vd.toFixed(1)}` : null,
-      detail: `R ${fmtHoverVal(s.radius)} · T ${fmtHoverVal(s.thickness)} · SD ${fmtHoverVal(s.semi_diameter)}`,
+      detail: `R ${fmtOpticalValue(s.radius, { digits: 2 })} · T ${fmtOpticalValue(s.thickness, { digits: 2 })} · SD ${fmtOpticalValue(s.semi_diameter, { digits: 2 })}`,
       dfmStatus: dfmEl?.status || null,
       dfmLabel: dfmEl ? `ET ${dfmEl.et_ca_plus_1mm ?? '—'}` : null,
     };
@@ -226,17 +167,6 @@ export default function LayoutStage({
 
   const canvasBody = (
     <div className="relative h-full w-full canvas-dot-grid canvas-stage overflow-hidden">
-      {/* ASCII ocean backdrop: calm patrol ONLY while an Agent/optical task is actively running, gently fades out when done */}
-      <AsciiSharksOverlay
-        phase={sharkPhase}
-        theme={resolvedTheme}
-        opacity={resolvedTheme === 'dark' ? 0.44 : 0.32}
-        clearCentre={has2dLayout}
-        onDeparted={handleSharksDeparted}
-        className="absolute inset-0 z-10"
-        testId="layout-ascii-sharks"
-      />
-
       {/* Main full-bleed optical scene (2D Axial Section OR Interactive 3D Solid/Cutaway) */}
       {snapshot ? (
         activeMode === '3d' ? (
@@ -299,7 +229,7 @@ export default function LayoutStage({
             </div>
             <div className="space-y-1">
               <p className="text-[13px] font-medium text-[var(--st-text)]">
-                {loadingModelOnly ? t('layout.loading_model') : error || t('layout.no_model')}
+                {loadingModelOnly ? t('layout.loading_model') : displayError || t('layout.no_model')}
               </p>
               <p className="text-[11px] text-[var(--st-muted)] leading-relaxed">
                 {t('layout.empty_hint')}
@@ -320,7 +250,7 @@ export default function LayoutStage({
       )}
 
       {/* Unified Top-Left Floating HUD Stack (Row 1: Rays/Dim/Telemetry, Row 2: 3D Controls Portal -> Zero Overlap) */}
-      {(snapshot || sharkPhase !== 'hidden') && (
+      {(snapshot || isStageBusy || displayError) && (
         <div
           className="absolute top-3.5 left-4 z-20 flex flex-col items-start gap-1.5 pointer-events-none"
           style={{ maxWidth: inspectorOpen ? 'calc(100% - 296px)' : 'calc(100% - 32px)' }}
@@ -392,23 +322,23 @@ export default function LayoutStage({
                       className="hover:opacity-80 cursor-pointer"
                       title={isEn ? 'Estimated Paraxial EFL (click for Glass & Power breakdown)' : 'd 光目录近轴估算焦距（点击查看玻璃与光焦度分解）'}
                     >
-                      EFL <strong className="text-[var(--st-text)] font-semibold">{fmtCompact(telemetry.paraxialEfl, 1)}</strong>
-                      {telemetry.workingFNumber != null && ` · F/${fmtCompact(telemetry.workingFNumber, 1)}`}
+                      EFL <strong className="text-[var(--st-text)] font-semibold">{fmtFixed(telemetry.paraxialEfl, 1, null)}</strong>
+                      {telemetry.workingFNumber != null && ` · F/${fmtFixed(telemetry.workingFNumber, 1, null)}`}
                     </button>
                   )}
                   {telemetry.totalTrack != null && (
                     <span>
-                      TOTR <strong className="text-[var(--st-text)] font-semibold">{fmtCompact(telemetry.totalTrack, 1)}</strong>
+                      TOTR <strong className="text-[var(--st-text)] font-semibold">{fmtFixed(telemetry.totalTrack, 1, null)}</strong>
                     </span>
                   )}
                   {telemetry.bfl != null && (
                     <span>
-                      BFL <strong className="text-[var(--st-text)] font-semibold">{fmtCompact(telemetry.bfl, 1)}</strong>
+                      BFL <strong className="text-[var(--st-text)] font-semibold">{fmtFixed(telemetry.bfl, 1, null)}</strong>
                     </span>
                   )}
                   {telemetry.barrelAspectRatio != null && (
                     <span className={telemetry.barrelAspectRatio > 2.5 ? 'text-[#d97706]' : ''}>
-                      L/D <strong className="text-[var(--st-text)] font-semibold">{fmtCompact(telemetry.barrelAspectRatio, 2)}</strong>
+                      L/D <strong className="text-[var(--st-text)] font-semibold">{fmtFixed(telemetry.barrelAspectRatio, 2, null)}</strong>
                     </span>
                   )}
                   {dfmTone && (
@@ -426,25 +356,18 @@ export default function LayoutStage({
               )}
             </>
           )}
-          <AnimatePresence>
-            {sharkPhase === 'swimming' && (
-              <motion.div
-                key="shark-swimming"
-                initial={{ opacity: 0, x: -6 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -4 }}
-                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                data-testid="shark-status-pill"
-                className="pointer-events-none glass-surface rounded-xl px-2.5 py-1 flex items-center gap-2 text-[11px] font-mono-tech text-[var(--st-text)]"
-              >
-                <span className="status-dot dot-warn animate-pulse" />
-                <span>{t('shark.thinking_stage')}</span>
-              </motion.div>
-            )}
-          </AnimatePresence>
-          {error && (
+          {isStageBusy && (
+            <div
+              data-testid="stage-busy-pill"
+              className="pointer-events-none glass-surface rounded-xl px-2.5 py-1 flex items-center gap-2 text-[11px] font-mono-tech text-[var(--st-text)]"
+            >
+              <span className="status-dot dot-warn animate-pulse" />
+              <span>{t('layout.busy_status')}</span>
+            </div>
+          )}
+          {displayError && (
             <div className="glass-surface rounded-xl px-2.5 py-1 text-xs text-[#ef4444]" role="alert">
-              {error}
+              {displayError}
             </div>
           )}
         </div>

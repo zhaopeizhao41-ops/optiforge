@@ -19,6 +19,66 @@ from typing import Any, Optional
 _SESSION_OVERRIDE: ContextVar[Any] = ContextVar("optiforge_zos_session_override", default=None)
 
 
+def detect_zemax_installation(opticstudio_path: Optional[str] = None) -> dict[str, Any]:
+    """Side-effect-free probe checking whether Zemax OpticStudio + pythonnet are installed."""
+    import importlib.util
+
+    has_clr = importlib.util.find_spec("clr") is not None
+    zemax_root = None
+    try:
+        with winreg.OpenKey(
+            winreg.ConnectRegistry(None, winreg.HKEY_CURRENT_USER),
+            r"Software\Zemax",
+            0,
+            winreg.KEY_READ,
+        ) as a_key:
+            zemax_root = winreg.QueryValueEx(a_key, "ZemaxRoot")[0]
+    except Exception:
+        zemax_root = None
+
+    default_paths = [
+        r"C:\Program Files\Ansys Zemax OpticStudio 2024 R1.00",
+        r"C:\Program Files\Zemax OpticStudio",
+    ]
+    default_paths.extend(sorted(glob.glob(r"C:\Program Files\Ansys Zemax OpticStudio*"), reverse=True))
+    default_paths.extend(sorted(glob.glob(r"C:\Program Files\Zemax OpticStudio*"), reverse=True))
+
+    target_dir = opticstudio_path
+    if not target_dir:
+        for p in default_paths:
+            if os.path.exists(p):
+                target_dir = p
+                break
+    if not target_dir and zemax_root and os.path.exists(zemax_root):
+        target_dir = zemax_root
+
+    net_helper_path = None
+    if target_dir and os.path.exists(target_dir):
+        for cand in (
+            os.path.join(target_dir, "ZOSAPI_NetHelper.dll"),
+            os.path.join(target_dir, r"ZOS-API\Libraries\ZOSAPI_NetHelper.dll"),
+        ):
+            if os.path.exists(cand):
+                net_helper_path = cand
+                break
+
+    reason = None
+    if not has_clr:
+        reason = "pythonnet (clr) is not installed in the active Python environment"
+    elif not target_dir or not os.path.exists(target_dir):
+        reason = "Zemax OpticStudio installation directory was not found"
+    elif not net_helper_path:
+        reason = f"ZOSAPI_NetHelper.dll not found in {target_dir}"
+
+    return {
+        "available": bool(has_clr and net_helper_path),
+        "pythonnet": has_clr,
+        "install_dir": target_dir if (target_dir and os.path.exists(target_dir)) else None,
+        "net_helper": net_helper_path,
+        "reason": reason,
+    }
+
+
 @contextmanager
 def zos_session_override(session_like: Any):
     """Temporarily bind ``ZOSSession.get_instance()`` in the current execution context."""

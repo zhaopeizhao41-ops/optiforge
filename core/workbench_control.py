@@ -210,13 +210,16 @@ class WorkbenchControlClient:
         credentials = _credentials_from_file(file, url)
         return cls(url, credentials)
 
-    def _open(self, request, timeout):
+    def _open(self, request, timeout, *, on_403=None):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         try:
             with opener.open(request, timeout=timeout) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
+            status = getattr(error, "code", None)
             public = _http_error_projection(error)
+            if on_403 is not None and status == 403:
+                public = _public_error_for_code(on_403)
             raise WorkbenchControlError(public["code"], public["message"]) from None
         except (urllib.error.URLError, OSError, HTTPException, ValueError, RecursionError):
             raise WorkbenchControlError("WORKBENCH_UNAVAILABLE", "无法连接工作台服务") from None
@@ -225,11 +228,11 @@ class WorkbenchControlClient:
         request = urllib.request.Request(loopback_connect_url(self.url) + "/api/session", headers={
             "X-OptiForge-Token": self.token,
         })
-        session = self._open(request, 5)
+        session = self._open(request, 5, on_403="WORKBENCH_CREDENTIALS_MISMATCH")
         if (not isinstance(session, dict) or session.get("protocol_version") != PROTOCOL_VERSION
                 or session.get("service_instance_id") != self.instance):
             raise WorkbenchControlError("WORKBENCH_INSTANCE_MISMATCH", "工作台服务实例已改变，请重新读取")
-        if session.get("token") != self.token:
+        if session.get("token") is not None and session.get("token") != self.token:
             raise WorkbenchControlError("WORKBENCH_CREDENTIALS_MISMATCH", "工作台凭据与当前服务不匹配")
         return session
 

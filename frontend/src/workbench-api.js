@@ -3,8 +3,34 @@ import { validateAnalysisHistory, validateAnalysisHistoryEntry } from './workben
 import { decodeDesignTaskHistoryResponse, designTaskHistoryRequest, validateDesignTaskHistory } from './design-task-history.js';
 import { milestoneArtifactRequest, validateMilestoneArtifact } from './stage-geometry-artifact.js';
 import { qualityArtifactRequest, validateQualityArtifact } from './stage-quality-artifact.js';
+import { getDesktopSessionToken } from './studio/desktop-bridge.js';
 
 const VERSION = 2;
+const AUTH_REQUIRED_MESSAGE = '需要本地授权令牌才能连接工程服务，请通过桌面端或带启动令牌的链接打开';
+const bootstrapByWindow = new WeakMap();
+
+function consumeBootstrapToken() {
+  const win = globalThis.window;
+  if (!win || !win.location) return null;
+  const hash = String(win.location.hash || '');
+  if (hash) {
+    const raw = hash.startsWith('#') ? hash.slice(1) : hash;
+    const params = new URLSearchParams(raw);
+    const token = params.get('bootstrap');
+    if (token && token.trim()) {
+      const clean = token.trim();
+      bootstrapByWindow.set(win, clean);
+      params.delete('bootstrap');
+      const rest = params.toString();
+      const nextUrl = `${win.location.pathname || ''}${win.location.search || ''}${rest ? `#${rest}` : ''}`;
+      try {
+        win.history?.replaceState?.(null, '', nextUrl);
+      } catch { /* ignore history API restrictions */ }
+      return clean;
+    }
+  }
+  return bootstrapByWindow.get(win) || null;
+}
 const contextKeys = ['service_instance_id', 'state_version', 'model_id', 'active_project', 'model_project'];
 export const contextOf = (value) => Object.fromEntries(contextKeys.map((key) => [key, value[key]]));
 
@@ -46,45 +72,82 @@ function unwrapSignal(signalOrOpts) {
 export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) {
   let session;
   let handshakeGeneration = 0;
-  async function request(path, { signal, read = false, decode, ...options } = {}, retry = true) {
+  async function request(path, { signal, read = false, decode, skipSessionToken = false, ...options } = {}, retry = true) {
     let response;
     try {
+      const baseHeaders = !skipSessionToken && session ? { 'X-OptiForge-Token': session.token } : {};
       response = await fetcher(path, { ...options, signal, cache: 'no-store',
-        headers: { ...options.headers, ...(session ? { 'X-OptiForge-Token': session.token } : {}) } });
+        headers: { ...baseHeaders, ...options.headers } });
     } catch (error) {
       if (signal?.aborted) throw error;
       throw new Error(read ? '连接已断开，显示上次读取' : '结果未知，请刷新核对');
     }
     if (response.status === 403 && read && retry) {
       await handshake(signal);
-      return request(path, { signal, read, decode, ...options }, false);
+      return request(path, { signal, read, decode, skipSessionToken, ...options }, false);
     }
+    const isSessionAuthDenied = path === '/api/session' && response.status === 403;
     let result;
     try { result = decode && response.ok ? await decode(response) : await response.json(); }
     catch (error) {
       if (signal?.aborted || error?.name === 'AbortError') throw abortErrorOf(signal);
+      if (isSessionAuthDenied) {
+        throw Object.assign(new Error(AUTH_REQUIRED_MESSAGE), { status: 403, code: 'AUTH_REQUIRED' });
+      }
       throw Object.assign(new Error(read ? '无法读取工程服务响应' : '结果未知，请刷新核对'), { status: response.status });
     }
-    if (!response.ok) throw Object.assign(new Error(result.message || (read ? '工程服务暂不可用' : '结果未知，请刷新核对')),
-      { status: response.status, code: result.code });
+    if (!response.ok) {
+      const fallbackMsg = isSessionAuthDenied
+        ? AUTH_REQUIRED_MESSAGE
+        : (read ? '工程服务暂不可用' : '结果未知，请刷新核对');
+      throw Object.assign(new Error(result?.message || fallbackMsg),
+        { status: response.status, code: result?.code || (isSessionAuthDenied ? 'AUTH_REQUIRED' : undefined) });
+    }
     if (signal?.aborted) throw abortErrorOf(signal);
     return version(result);
   }
   async function handshake(signal) {
     const generation = ++handshakeGeneration;
-    const value = await request('/api/session', { signal, read: true }, false);
-    check(typeof value.token === 'string' && typeof value.service_instance_id === 'string');
-    if (generation === handshakeGeneration) session = value;
-    return value;
+    const desktopToken = await getDesktopSessionToken();
+    const sessionHeaders = {};
+    if (desktopToken) {
+      sessionHeaders['X-OptiForge-Token'] = desktopToken;
+    } else {
+      const bootstrapToken = consumeBootstrapToken();
+      if (bootstrapToken) {
+        sessionHeaders['X-OptiForge-Bootstrap'] = bootstrapToken;
+      }
+    }
+    const value = await request('/api/session', {
+      signal,
+      read: true,
+      skipSessionToken: true,
+      ...(Object.keys(sessionHeaders).length ? { headers: sessionHeaders } : {}),
+    }, false);
+    const effectiveToken = typeof value.token === 'string' && value.token ? value.token : desktopToken;
+    check(typeof effectiveToken === 'string' && effectiveToken.length > 0 && typeof value.service_instance_id === 'string');
+    const resolved = value.token === effectiveToken ? value : { ...value, token: effectiveToken };
+    if (generation === handshakeGeneration) session = resolved;
+    return resolved;
   }
   return {
     handshake,
     getSession() { return session; },
+    async getEngineStatus(signal) {
+      return request('/api/engine', { read: true, signal });
+    },
+    async switchEngine(engine, { preserveModel = true } = {}, signal) {
+      const value = await request('/api/engine/switch', {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engine, preserve_model: preserveModel }),
+      });
+      if (value.state) validateState(value.state);
+      return value;
+    },
     async detectAgents(signal) {
       return request('/api/agents/detect', { read: true, signal });
-    },
-    async getAgentRegistry(signal) {
-      return request('/api/agents/registry', { read: true, signal });
     },
     async saveCustomAgent(payload, signal) {
       return request('/api/agents/registry/agent', {
@@ -163,14 +226,6 @@ export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) 
         body: JSON.stringify({ agent_id: agentId }),
       });
     },
-    async resetAgentChat(agentId, signal) {
-      return request('/api/agents/chat/reset', {
-        method: 'POST',
-        signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agent_id: agentId }),
-      });
-    },
     async newAgentChatThread(agentId, signal) {
       return request('/api/agents/chat/new', {
         method: 'POST',
@@ -205,14 +260,6 @@ export function createWorkbenchApi(fetcher = globalThis.fetch.bind(globalThis)) 
           ...(customCommand ? { custom_command: customCommand } : {}),
           ...(modelId ? { model_id: modelId } : {}),
         }),
-      });
-    },
-    async installAgent(agentId, signal) {
-      return request('/api/agents/install', {
-        method: 'POST',
-        signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agent_id: agentId }),
       });
     },
     async authenticateAgent({ agentId, methodId }, signal) {

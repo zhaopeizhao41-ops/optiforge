@@ -42,6 +42,7 @@ import {
   normalizeTopologyNodes,
   summarizeStageStatusLocalized,
 } from './workflow-format.js';
+import { fmtMetric as fmtNum, fmtStrehl } from './format-num.js';
 
 const STAGE_LABELS_ZH = {
   draft: '需求草稿',
@@ -138,13 +139,6 @@ const QUICK_SUGGESTED_KEYS_EN = [
   ['Envelope / WD', 'e.g. TOTR ≤ 90 mm, WD ≥ 25 mm'],
 ];
 
-const fmtNum = (v) => {
-  if (v === null || v === undefined) return '—';
-  const n = Number(v);
-  if (!Number.isFinite(n)) return '—';
-  return Math.abs(n) < 0.0001 && n !== 0 ? n.toExponential(2) : n.toLocaleString(undefined, { maximumSignificantDigits: 4 });
-};
-const fmtStrehl = (v) => (v == null || !Number.isFinite(Number(v)) ? '—' : Number(v) < 0.001 ? '< 0.001' : Number(v).toFixed(3));
 const newId = () => crypto.randomUUID();
 
 const STAGE_NAMES_EN = [

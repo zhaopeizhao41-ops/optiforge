@@ -178,7 +178,7 @@ def _bench_even_asphere() -> Dict[str, Any]:
 
 
 def _bench_folded_90_relay() -> Dict[str, Any]:
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     eng = OptilandEngine()
     try:
@@ -217,7 +217,7 @@ def _bench_folded_90_relay() -> Dict[str, Any]:
 
 
 def _bench_grating_spectrometer() -> Dict[str, Any]:
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     ref_zmx = r"D:\optiland\tests\zemax_files\curved_reflective_grating.zmx"
     # Verify exact OpticStudio direction cosines on the reference curved reflective grating ZMX

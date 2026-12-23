@@ -21,7 +21,7 @@ import connect_agent  # noqa: E402
 import server  # noqa: E402
 import workbench_demo_service as demo_service  # noqa: E402
 from core.workbench_control import WorkbenchControlClient, WorkbenchControlError  # noqa: E402
-from core.workbench_service import write_service_file  # noqa: E402
+from tests._v2_test_server import write_test_service_file  # noqa: E402
 from core.workbench_view import ViewError, render  # noqa: E402
 from mcp.server.mcpserver import Image  # noqa: E402
 
@@ -45,7 +45,7 @@ class WorkbenchViewTests(unittest.TestCase):
         cls.client = WorkbenchControlClient(cls.url, {"token": cls.demo.server.token,
                                                       "service_instance_id": cls.instance, "protocol_version": 2})
         cls.credentials = Path(tempfile.mkdtemp(prefix="view-credentials-")) / "service.json"
-        write_service_file(cls.demo.server, cls.credentials)
+        write_test_service_file(cls.demo.server, cls.credentials)
 
     @classmethod
     def tearDownClass(cls):

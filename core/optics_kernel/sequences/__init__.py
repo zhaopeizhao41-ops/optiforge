@@ -1,0 +1,26 @@
+"""Multi-sequence tracing.
+
+Sub-sequences are alternative traversal orders over the same ``Surface``
+objects of an ``Optic`` (ghost paths, reverse traces, sub-component views).
+See ``SPEC_multi_sequence_20260731.md`` for the full design.
+
+Kramer Harrison, 2026
+"""
+
+from __future__ import annotations
+
+from core.optics_kernel.sequences.resolver import SequenceValidationError, resolve_sequence
+from core.optics_kernel.sequences.sequenced_optic import SequencedOptic
+from core.optics_kernel.sequences.sequenced_surface_group import SequencedSurfaceGroup
+from core.optics_kernel.sequences.steps import SequenceStep, parse_steps
+from core.optics_kernel.sequences.surface_view import SurfaceView
+
+__all__ = [
+    "SequenceStep",
+    "SequenceValidationError",
+    "SequencedOptic",
+    "SequencedSurfaceGroup",
+    "SurfaceView",
+    "parse_steps",
+    "resolve_sequence",
+]

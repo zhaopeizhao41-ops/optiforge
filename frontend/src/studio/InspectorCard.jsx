@@ -4,12 +4,12 @@ import { ChevronLeft, ChevronRight, MessageSquare, PanelRightClose, RefreshCw } 
 import { SurfacePicker } from '../SurfacePicker.jsx';
 import { useLocale } from './i18n.js';
 import { lookupOpticalGlass, parseSurfaceFromScope, powerScaleToInverseMeters } from './optical-metrics.js';
+import { fmtOpticalValue } from './format-num.js';
 
 const PILL_SPRING = { type: 'spring', stiffness: 520, damping: 38, mass: 0.7 };
 const TAB_EASE = [0.22, 1, 0.36, 1];
 
-const format = (value) => value === 'Infinity' ? '∞' : value === '-Infinity' ? '−∞'
-  : typeof value === 'number' ? value.toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 5 }) : '—';
+const format = (value) => fmtOpticalValue(value);
 const dotClass = (status) => status === 'critical' ? 'dot-fail' : status === 'warn' ? 'dot-warn' : status === 'info' ? 'dot-muted' : 'dot-pass';
 
 export default function InspectorCard({

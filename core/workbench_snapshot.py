@@ -9,6 +9,8 @@ import math
 from datetime import datetime, timezone
 from pathlib import Path
 
+from core.optics_math import surface_sag
+
 
 def json_safe(value):
     """Keep optical infinity explicit while emitting strict JSON for browsers."""
@@ -23,16 +25,7 @@ def json_safe(value):
 
 def sag(radius, conic, height):
     """Zemax sequential conic sag in the prescription's native length units."""
-    radius, conic, height = float(radius), float(conic), float(height)
-    if not math.isfinite(conic) or not math.isfinite(height) or math.isnan(radius):
-        raise ValueError("曲面参数不是有效数值")
-    if radius == 0 or math.isinf(radius):
-        return 0.0
-    curvature = 1 / radius
-    discriminant = 1 - (1 + conic) * (curvature * height) ** 2
-    if discriminant < -1e-12:
-        raise ValueError("通光口径超出此圆锥曲面的实数定义域")
-    return curvature * height ** 2 / (1 + math.sqrt(max(0, discriminant)))
+    return surface_sag(radius, height, conic, out_of_domain="raise")
 
 
 def minimum_surface_gap(front, back, distance, half):

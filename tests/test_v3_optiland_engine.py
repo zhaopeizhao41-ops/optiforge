@@ -1,4 +1,4 @@
-"""End-to-end real tests for OptilandEngine in D:\\optiland\\.venv (ZERO Zemax, ZERO Optiland mocking)."""
+"""End-to-end real tests for OptilandEngine on embedded core.optics_kernel (ZERO Zemax, ZERO Optiland mocking)."""
 
 import math
 import os

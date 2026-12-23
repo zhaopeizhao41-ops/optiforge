@@ -275,13 +275,15 @@ def collect_usage_report(
     *,
     claude_root: Path | None = None,
     codex_root: Path | None = None,
+    include_external_cli: bool = False,
 ) -> dict[str, Any]:
-    """Collect privacy-safe token & estimated cost analytics across local CLIs and live ACP."""
-    home = Path.home()
-    c_root = claude_root if claude_root is not None else (home / ".claude" / "projects")
-    x_root = codex_root if codex_root is not None else (home / ".codex" / "sessions")
-
-    all_records = _scan_dir(c_root, _parse_claude_file) + _scan_dir(x_root, _parse_codex_file)
+    """Collect privacy-safe token & estimated cost analytics across live ACP and optional local CLIs."""
+    all_records: list[dict[str, Any]] = []
+    if include_external_cli:
+        home = Path.home()
+        c_root = claude_root if claude_root is not None else (home / ".claude" / "projects")
+        x_root = codex_root if codex_root is not None else (home / ".codex" / "sessions")
+        all_records = _scan_dir(c_root, _parse_claude_file) + _scan_dir(x_root, _parse_codex_file)
 
     now_utc = datetime.now(timezone.utc)
     today_str = now_utc.strftime("%Y-%m-%d")
@@ -364,6 +366,7 @@ def collect_usage_report(
         "status": "success",
         "generated_at": now_utc.isoformat(timespec="seconds"),
         "is_estimate": True,
+        "include_external_cli": bool(include_external_cli),
         "windows": windows,
         "daily_7d": daily_7d,
         "by_provider": by_provider,

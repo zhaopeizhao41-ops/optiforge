@@ -1,10 +1,11 @@
 """Optiland standalone optical engine adapter for OptiForge.
 
 Provides a complete, Zemax-independent sequential optical engine backed by
-Optiland (``D:\\optiland``), enforcing OptiForge's DFM preflight gates,
-authoritative ``.agf`` glass catalog resolution, bounded real-ray tracing,
-extended aberration/image-quality analyses, DLS+KKT optimization, tolerancing,
-and capability-gated ``.zmx`` / ``.json`` I/O.
+OptiForge's embedded sequential optical kernel (``core.optics_kernel``),
+enforcing OptiForge's DFM preflight gates, authoritative ``.agf`` glass catalog
+resolution, bounded real-ray tracing, extended aberration/image-quality
+analyses, DLS+KKT optimization, tolerancing, and capability-gated
+``.zmx`` / ``.json`` I/O.
 """
 
 from __future__ import annotations
@@ -65,7 +66,7 @@ from core.workbench_snapshot import (
 from domain.zemax_rules import OpticalRuleCheck
 
 DEFAULT_AGF_CANDIDATES = (
-    r"C:\Users\11441\Documents\Zemax\Glasscat",
+    str(Path.home() / "Documents" / "Zemax" / "Glasscat"),
 )
 
 SUPPORTED_ZMX_SURFACES = (
@@ -165,7 +166,7 @@ def _coerce_float(value: Any, default: float = 0.0) -> float:
 
 
 def _scalar(value: Any) -> float:
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     arr = be.to_numpy(value)
     return float(arr.reshape(-1)[0]) if getattr(arr, "size", 0) else float(arr)
@@ -202,9 +203,9 @@ class OptilandEngine(OpticalEngine):
         backend: str = "numpy",
         agf_dirs: Optional[Sequence[str | os.PathLike]] = None,
     ):
-        import optiland
-        import optiland.backend as be
-        from optiland.optic import Optic
+        import core.optics_kernel
+        import core.optics_kernel.backend as be
+        from core.optics_kernel.optic import Optic
 
         if backend not in {"numpy", "torch"}:
             raise EngineError(f"Unsupported Optiland backend '{backend}'.", "BAD_BACKEND")
@@ -220,7 +221,7 @@ class OptilandEngine(OpticalEngine):
         self.material_provenance: Dict[int, Dict[str, Any]] = {}
         self._surface_meta: Dict[int, Dict[str, Any]] = {}
         self.ray_aiming_mode: str = "paraxial"
-        self._optiland_version = getattr(optiland, "__version__", "0.6.x-local")
+        self._optiland_version = getattr(core.optics_kernel, "__version__", "0.6.x-embedded")
         self._mce = OptilandMCEManager(self)
         self._mfe = OptilandMFEManager(self)
 
@@ -293,7 +294,7 @@ class OptilandEngine(OpticalEngine):
         if upper == "MIRROR":
             return "mirror", {"source": "mirror", "name": "MIRROR"}
 
-        from optiland.materials.agf import find_agf_catalog
+        from core.optics_kernel.materials.agf import find_agf_catalog
 
         preferred_catalogs = ["SCHOTT", "CDGM", "OHARA", "HIKARI", "HOYA"]
         # Also include any additional .agf files in agf_dirs
@@ -345,7 +346,7 @@ class OptilandEngine(OpticalEngine):
         name: Optional[str] = None,
         catalogs: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        from optiland.optic import Optic
+        from core.optics_kernel.optic import Optic
 
         self.optic = Optic(name=name or "Untitled")
         self.current_filepath = None
@@ -366,7 +367,7 @@ class OptilandEngine(OpticalEngine):
             raise FileNotFoundError(f"File not found: {path}")
         ext = os.path.splitext(path)[1].lower()
         if ext == ".json":
-            from optiland.fileio import load_optiland_file
+            from core.optics_kernel.fileio import load_optiland_file
 
             from core.engines.agf_thermal import get_optiforge_agf_material_class
 
@@ -376,11 +377,11 @@ class OptilandEngine(OpticalEngine):
         elif ext == ".zmx":
             self.optic = load_zemax_extended(path, agf_dirs=self.agf_dirs or None)
         elif ext == ".seq":
-            from optiland.fileio import load_codev_file
+            from core.optics_kernel.fileio import load_codev_file
 
             self.optic = load_codev_file(path)
         elif ext == ".len":
-            from optiland.fileio import load_oslo_file
+            from core.optics_kernel.fileio import load_oslo_file
 
             self.optic = load_oslo_file(path)
         else:
@@ -401,18 +402,18 @@ class OptilandEngine(OpticalEngine):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         ext = os.path.splitext(path)[1].lower()
         if ext == ".json":
-            from optiland.fileio import save_optiland_file
+            from core.optics_kernel.fileio import save_optiland_file
 
             save_optiland_file(self.optic, path)
         elif ext == ".zmx":
             self._check_zmx_export_capability()
             save_zemax_extended(self.optic, path, encoding="utf-16")
         elif ext == ".seq":
-            from optiland.fileio import save_codev_file
+            from core.optics_kernel.fileio import save_codev_file
 
             save_codev_file(self.optic, path)
         elif ext == ".len":
-            from optiland.fileio import save_oslo_file
+            from core.optics_kernel.fileio import save_oslo_file
 
             save_oslo_file(self.optic, path)
         else:
@@ -450,7 +451,7 @@ class OptilandEngine(OpticalEngine):
         allow_warnings: bool = False,
         name: Optional[str] = None,
     ) -> Dict[str, Any]:
-        from optiland.optic import Optic
+        from core.optics_kernel.optic import Optic
 
         if not isinstance(surfaces, list) or len(surfaces) < 2:
             return {
@@ -740,7 +741,7 @@ class OptilandEngine(OpticalEngine):
                 geom_coeffs = getattr(geom, "coefficients", None)
                 if geom_coeffs is not None:
                     try:
-                        import optiland.backend as be
+                        import core.optics_kernel.backend as be
 
                         params_out["coefficients"] = [float(v) for v in be.to_numpy(geom_coeffs).reshape(-1)]
                     except Exception:
@@ -902,7 +903,7 @@ class OptilandEngine(OpticalEngine):
 
     def trace_rays(self, settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         from core.workbench_trace import ray_inputs, settings_for, settings_hash
-        import optiland.backend as be
+        import core.optics_kernel.backend as be
 
         t0 = time.monotonic()
         snap = self.get_snapshot()
@@ -1054,7 +1055,7 @@ class OptilandEngine(OpticalEngine):
     ) -> Dict[str, Any]:
         from core.analysis_data import RMS_LIMIT, default_fields, interpolate
         import numpy as np
-        import optiland.backend as be
+        import core.optics_kernel.backend as be
 
         t0 = time.monotonic()
         started_at = datetime.now(timezone.utc).isoformat()
@@ -1091,7 +1092,7 @@ class OptilandEngine(OpticalEngine):
                     if progress is not None:
                         progress("wavefront", f_idx)
                     coord = field_coords[f_idx - 1]
-                    from optiland.wavefront import OPD
+                    from core.optics_kernel.wavefront import OPD
 
                     opd = OPD(
                         self.optic,
@@ -1158,7 +1159,7 @@ class OptilandEngine(OpticalEngine):
             if "spot" in selected:
                 if progress is not None:
                     progress("spot", None)
-                from optiland.analysis import SpotDiagram
+                from core.optics_kernel.analysis import SpotDiagram
 
                 coords_sel = [field_coords[i - 1] for i in field_indices]
                 spot = SpotDiagram(self.optic, fields=coords_sel, wavelengths="all", num_rings=spot_rings)
@@ -1229,7 +1230,7 @@ class OptilandEngine(OpticalEngine):
             if "mtf" in selected:
                 if progress is not None:
                     progress("mtf", None)
-                from optiland.mtf import FFTMTF
+                from core.optics_kernel.mtf import FFTMTF
 
                 coords_sel = [field_coords[i - 1] for i in field_indices]
                 mtf = FFTMTF(
@@ -1302,7 +1303,7 @@ class OptilandEngine(OpticalEngine):
             if "ray_fan" in selected:
                 if progress is not None:
                     progress("ray_fan", None)
-                from optiland.analysis import RayFan
+                from core.optics_kernel.analysis import RayFan
 
                 coords_sel = [field_coords[i - 1] for i in field_indices]
                 rf = RayFan(self.optic, fields=coords_sel, wavelengths="all", num_points=41)
@@ -1323,7 +1324,7 @@ class OptilandEngine(OpticalEngine):
             if "field_curvature" in selected:
                 if progress is not None:
                     progress("field_curvature", None)
-                from optiland.analysis import Distortion, FieldCurvature
+                from core.optics_kernel.analysis import Distortion, FieldCurvature
 
                 fc = FieldCurvature(self.optic, wavelengths="primary", num_points=33)
                 dist = Distortion(self.optic, wavelengths="primary", num_points=33)
@@ -1356,7 +1357,7 @@ class OptilandEngine(OpticalEngine):
                 )
 
             if "seidel" in selected:
-                from optiland.analysis import SeidelDiagram
+                from core.optics_kernel.analysis import SeidelDiagram
 
                 seidel = SeidelDiagram(self.optic)
                 per_surf = be.to_numpy(seidel.data["per_surface"]).tolist()
@@ -1372,7 +1373,7 @@ class OptilandEngine(OpticalEngine):
                 verdicts.append({"analysis": "seidel", "verdict": "INFO", "criteria": "Third-order Seidel decomposition"})
 
             if "huygens_psf" in selected:
-                from optiland.psf.huygens_fresnel import ScalarHuygensPSF
+                from core.optics_kernel.psf.huygens_fresnel import ScalarHuygensPSF
 
                 psf_fields = []
                 for f_idx in field_indices:
@@ -1396,7 +1397,7 @@ class OptilandEngine(OpticalEngine):
                 verdicts.append({"analysis": "huygens_psf", "verdict": "INFO", "criteria": "Huygens-Fresnel PSF"})
 
             if "chromatic_focal_shift" in selected:
-                from optiland.analysis import ChromaticFocalShift
+                from core.optics_kernel.analysis import ChromaticFocalShift
 
                 wls = [w["wavelength_um"] for w in sys_data["wavelengths"]]
                 wl_range = (min(wls), max(wls)) if len(wls) > 1 and min(wls) < max(wls) else (primary_wl * 0.9, primary_wl * 1.1)
@@ -1410,7 +1411,7 @@ class OptilandEngine(OpticalEngine):
                 verdicts.append({"analysis": "chromatic_focal_shift", "verdict": "INFO", "criteria": "Paraxial focal shift vs wavelength"})
 
             if "through_focus_mtf" in selected:
-                from optiland.analysis import ThroughFocusMTF
+                from core.optics_kernel.analysis import ThroughFocusMTF
 
                 coords_sel = [field_coords[i - 1] for i in field_indices]
                 tf = ThroughFocusMTF(
@@ -1431,7 +1432,7 @@ class OptilandEngine(OpticalEngine):
                 verdicts.append({"analysis": "through_focus_mtf", "verdict": "INFO", "criteria": "Through-focus MTF at 30 lp/mm"})
 
             if "footprint" in selected:
-                from optiland.analysis import FootprintDiagram
+                from core.optics_kernel.analysis import FootprintDiagram
 
                 coords_sel = [field_coords[i - 1] for i in field_indices]
                 fp = FootprintDiagram(self.optic, surface_index=surface_index, fields=coords_sel, num_rays=6)
@@ -1516,8 +1517,8 @@ class OptilandEngine(OpticalEngine):
         asphere_warm_start_steps: int = 0,
         asphere_surfaces: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
-        from optiland.optimization import OptimizationProblem, minimize
-        from optiland.optimization.observers import CancelToken, HistoryObserver
+        from core.optics_kernel.optimization import OptimizationProblem, minimize
+        from core.optics_kernel.optimization.observers import CancelToken, HistoryObserver
 
         wiz = self._mfe.wizard
         eff_criterion = criterion if criterion is not None else str(wiz.get("criterion", "spot"))
@@ -1746,8 +1747,8 @@ class OptilandEngine(OpticalEngine):
         run_inverse: bool = True,
         max_change: Optional[float] = None,
     ) -> Dict[str, Any]:
-        from optiland.tolerancing import InverseSensitivity, SensitivityAnalysis, Tolerancing
-        from optiland.tolerancing.monte_carlo import MonteCarlo
+        from core.optics_kernel.tolerancing import InverseSensitivity, SensitivityAnalysis, Tolerancing
+        from core.optics_kernel.tolerancing.monte_carlo import MonteCarlo
 
         tol = Tolerancing(self.optic)
         table = deepcopy(
@@ -2050,7 +2051,7 @@ class OptilandEngine(OpticalEngine):
         comment: str = "Fold Mirror",
     ) -> Dict[str, Any]:
         """Insert a 3D plane fold mirror with automatic downstream coordinate rotation."""
-        from optiland.optic import Optic
+        from core.optics_kernel.optic import Optic
 
         raw_idx = surface_index if surface_index is not None else insert_at
         if raw_idx is None:
@@ -2234,7 +2235,7 @@ class OptilandEngine(OpticalEngine):
         }
 
     def quick_focus(self, criterion: str = "spot") -> Dict[str, Any]:
-        from optiland.solves.quick_focus import QuickFocusSolve
+        from core.optics_kernel.solves.quick_focus import QuickFocusSolve
 
         img_idx = len(self.optic.surfaces) - 1
         gap_idx = img_idx - 1
@@ -2244,7 +2245,7 @@ class OptilandEngine(OpticalEngine):
             method = "paraxial_quick_focus"
         except Exception:
             # Fallback for folded systems: 1D Brent search on last air gap along final leg
-            from optiland.analysis import SpotDiagram
+            from core.optics_kernel.analysis import SpotDiagram
             from scipy.optimize import minimize_scalar
 
             prev_cs = self.optic.surfaces[gap_idx].geometry.cs
@@ -2296,8 +2297,8 @@ class OptilandEngine(OpticalEngine):
         method: str = "dual_annealing",
         polish_iter: int = 20,
     ) -> Dict[str, Any]:
-        from optiland.optimization import OptimizationProblem
-        from optiland.optimization.optimizer.scipy import DifferentialEvolution, DualAnnealing
+        from core.optics_kernel.optimization import OptimizationProblem
+        from core.optics_kernel.optimization.optimizer.scipy import DifferentialEvolution, DualAnnealing
 
         wiz = self._mfe.wizard
         eff_criterion = criterion if criterion is not None else str(wiz.get("criterion", "spot"))
@@ -2382,9 +2383,9 @@ class OptilandEngine(OpticalEngine):
         default_glass_cte: float = 7.1e-6,
     ) -> Dict[str, Any]:
         """Evaluate thermal defocus, EFL drift, and spot/wavefront across temperatures."""
-        from optiland.analysis import SpotDiagram
-        from optiland.environment import optic_at_temperature
-        from optiland.wavefront import OPD
+        from core.optics_kernel.analysis import SpotDiagram
+        from core.optics_kernel.environment import optic_at_temperature
+        from core.optics_kernel.wavefront import OPD
 
         # Provide explicit fallback CTE only for solid surfaces missing ED CTE
         primary_wl = float(self.optic.primary_wavelength)
@@ -2601,7 +2602,7 @@ class OptilandEngine(OpticalEngine):
                 name="TemplateCookeTriplet",
             )
         if key == "double_gauss":
-            from optiland.samples.objectives import DoubleGauss
+            from core.optics_kernel.samples.objectives import DoubleGauss
 
             self.optic = DoubleGauss()
             self.material_provenance = {}
@@ -2777,7 +2778,7 @@ class OptilandEngine(OpticalEngine):
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        from optiland.analysis import SpotDiagram
+        from core.optics_kernel.analysis import SpotDiagram
         from tools.project_manager import resolve_project_file_path
 
         with self._mce.temporary_config(config):
@@ -2860,7 +2861,8 @@ class OptilandEngine(OpticalEngine):
         od_source: str = "standard",
         **_unused: Any,
     ) -> Dict[str, Any]:
-        """Export watertight STEP AP214 solid B-Reps (+ optional real traced rays) without Zemax."""
+        """Export watertight STEP AP214 (analytic B-Rep + traced rays) or STL/GLB/OBJ/3MF (via Sculta sidecar)."""
+        from core.cad.sculta_backend import SUPPORTED_SCULTA_FORMATS, export_optical_system_via_sculta
         from core.cad.step_exporter import export_optical_system_to_step
         from tools.project_manager import (
             get_active_project_name,
@@ -2868,16 +2870,17 @@ class OptilandEngine(OpticalEngine):
             set_active_project,
         )
 
-        if str(file_type).strip().upper() != "STEP":
+        fmt = str(file_type).strip().upper()
+        if fmt not in SUPPORTED_SCULTA_FORMATS:
             raise UnsupportedCapabilityError(
-                f"Optiland open CAD exporter supports STEP AP214 only (got {file_type!r})."
+                f"OptiForge open CAD exporter supports {sorted(SUPPORTED_SCULTA_FORMATS)} (got {file_type!r})."
             )
         if project_name:
             set_active_project(project_name)
         active_proj = get_active_project_name()
         optic_name = str(getattr(self.optic, "name", "") or "").strip()
         base_stem = active_proj if (not optic_name or optic_name.lower() == "untitled") else optic_name
-        default_name = f"{base_stem}.step"
+        default_name = f"{base_stem}.{fmt.lower()}"
         target_path = resolve_project_file_path(filepath, default_name, subfolder="cad", project_name=active_proj)
 
         sys_data = self.get_system_data()
@@ -2888,6 +2891,14 @@ class OptilandEngine(OpticalEngine):
             for s in surfaces:
                 if s["index"] < lo or s["index"] > hi:
                     s["material"] = ""
+
+        if fmt != "STEP":
+            return export_optical_system_via_sculta(
+                surfaces,
+                target_path,
+                system_name=self.optic.name or active_proj,
+                od_source=od_source,
+            )
 
         rays = None
         if export_rays:
@@ -2923,8 +2934,8 @@ class OptilandEngine(OpticalEngine):
         max_change: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Run Optiland sensitivity/inverse/MonteCarlo from a single pure standard and emit pure overrides."""
-        from optiland.tolerancing import InverseSensitivity, SensitivityAnalysis, Tolerancing
-        from optiland.tolerancing.monte_carlo import MonteCarlo
+        from core.optics_kernel.tolerancing import InverseSensitivity, SensitivityAnalysis, Tolerancing
+        from core.optics_kernel.tolerancing.monte_carlo import MonteCarlo
         from core.engines.tolerance_bridge import (
             apply_standard_tolerances_to_optiland,
             extract_drawing_overrides_from_tolerancing,

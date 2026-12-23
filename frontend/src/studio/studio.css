@@ -323,6 +323,8 @@
 #optiforge-soft-studio[data-theme="dark"] .badge-warn { color: #fbbf24; background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.25); }
 #optiforge-soft-studio .badge-fail { color: #c93b47; background: rgba(239, 68, 68, 0.10); border-color: rgba(239, 68, 68, 0.25); }
 #optiforge-soft-studio[data-theme="dark"] .badge-fail { color: #fb7185; background: rgba(251, 113, 133, 0.12); border-color: rgba(251, 113, 133, 0.25); }
+#optiforge-soft-studio .badge-blue { color: #2563eb; background: rgba(37, 99, 235, 0.10); border-color: rgba(37, 99, 235, 0.25); }
+#optiforge-soft-studio[data-theme="dark"] .badge-blue { color: #60a5fa; background: rgba(96, 165, 250, 0.14); border-color: rgba(96, 165, 250, 0.28); }
 #optiforge-soft-studio .badge-info { color: var(--st-muted); background: var(--st-soft); }
 
 /* Ultra-clean minimalist scrollbars */

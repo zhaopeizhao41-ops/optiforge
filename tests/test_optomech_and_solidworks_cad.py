@@ -1189,6 +1189,7 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
         import ezdxf
         from ezdxf import bbox as ezbbox
         from ezdxf.enums import TextEntityAlignment
+        from tests.dxf_audit_helpers import audit_dxf_drawing_collisions
         from tools.cad_export_tools import (
             _draw_dxf_balloon,
             _draw_dxf_leader,
@@ -1198,7 +1199,6 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
             _postprocess_dxf_anti_collision,
             _render_dxf_to_png,
             _setup_gbt13323_dxf_document,
-            audit_dxf_drawing_collisions,
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1342,6 +1342,7 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
 
     def test_mechanical_drawing_template_and_extended_collision_gates(self):
         from ezdxf.enums import TextEntityAlignment
+        from tests.dxf_audit_helpers import audit_dxf_drawing_collisions
         from tools.cad_export_tools import (
             _draw_dxf_leader,
             _draw_dxf_linear_dim_gbt,
@@ -1349,7 +1350,6 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
             _draw_dxf_roughness_symbol,
             _draw_dxf_title_block,
             _setup_gbt13323_dxf_document,
-            audit_dxf_drawing_collisions,
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1407,7 +1407,7 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         from tools.solidworks_assembly_tools import build_cots_set_screw_profiles, rasterize_polygon_mask
-        from tools.cad_export_tools import (
+        from tests.dxf_audit_helpers import (
             audit_matplotlib_figure_text_bounds,
             fit_annotations_inside_axes,
         )
@@ -1457,7 +1457,7 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        from tools.cad_export_tools import audit_matplotlib_figure_text_bounds
+        from tests.dxf_audit_helpers import audit_matplotlib_figure_text_bounds
         from tools.mechanical_tools import zemax_generate_mount_interface
         from tools.solidworks_assembly_tools import (
             assert_valid_meridional_polygon,
@@ -1774,6 +1774,7 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
 
     def test_gdt_vector_primitives_and_mechanical_review_audit_gates(self):
         from ezdxf.enums import TextEntityAlignment
+        from tests.dxf_audit_helpers import audit_dxf_drawing_collisions
         from tools.cad_export_tools import (
             _draw_dxf_datum_flag,
             _draw_dxf_gdt_frame,
@@ -1781,7 +1782,6 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
             _draw_dxf_title_block,
             _draw_dxf_vertical_od_dim,
             _setup_gbt13323_dxf_document,
-            audit_dxf_drawing_collisions,
         )
 
         # 1. GD&T vector primitive guards (datum requirements)
@@ -1880,7 +1880,17 @@ class TestSubgroupAndRearDropinUpgrades(unittest.TestCase):
 
 
 class TestMeniscusAndSteppedSpacerRegressions(unittest.TestCase):
-    """Offline regression locks for H-LAF50B catalog, stepped-spacer wall/anti-hangup, and meniscus assembly DXF."""
+    """Offline regression locks for negative-meniscus concentricity, H-LAF50B catalog, stepped-spacer wall/anti-hangup, and AutoCAD-fidelity DXF."""
+
+    def test_negative_meniscus_concentricity_margin_uses_minus_ct(self):
+        from domain.zemax_rules import OpticalRuleCheck
+
+        rules = OpticalRuleCheck()
+        self.assertAlmostEqual(rules.concentricity_margin(100.0, 95.0, 3.0), 2.0, places=9)
+        self.assertAlmostEqual(rules.concentricity_margin(-100.0, -103.0, 3.0), 0.0, places=9)
+        self.assertAlmostEqual(rules.concentricity_margin(-95.0, -100.0, 3.0), 2.0, places=9)
+        self.assertAlmostEqual(rules.concentricity_margin(-12.0, -15.5, 3.0), 0.5, places=6)
+        self.assertEqual(rules.concentricity_margin(100.0, -100.0, 5.0), float("inf"))
 
     def test_hlaf50b_catalog_index_cte_and_stepped_spacer_walls(self):
         from tools.mechanical_tools import GLASS_TCE_PPM_PER_K, GLASS_ELASTIC_PROPS

@@ -6,6 +6,8 @@ Extracted from the Zemax OpticStudio User Manual and Standard Optical Manufactur
 import math
 from typing import Any, Dict, List, Optional
 
+from core.optics_math import surface_sag
+
 
 class OpticalRuleCheck:
     def __init__(self):
@@ -210,10 +212,7 @@ class OpticalRuleCheck:
         A hyper-hemispheric surface (|y| >= |R|) has no finite sagitta and returns 0; its
         shape is reported separately by the steepness checks.
         """
-        if not math.isfinite(radius) or radius == 0 or abs(semi_dia) >= abs(radius):
-            return 0.0
-        sign = 1.0 if radius > 0 else -1.0
-        return radius - sign * math.sqrt(radius * radius - semi_dia * semi_dia)
+        return surface_sag(radius, semi_dia)
 
     def compute_edge_thickness(
         self,
@@ -224,20 +223,11 @@ class OpticalRuleCheck:
     ) -> float:
         """
         Approximate edge thickness for a spherical element given radii, center thickness, and semi-diameter.
-        Sag = R - sign(R) * sqrt(R^2 - y^2) if |y| < |R| else 0.
+        Sag = R - sign(R) * sqrt(R^2 - y^2) if |y| < |R| else R.
         ET = CT - Sag1 + Sag2.
         """
-        def sag(r: float, y: float) -> float:
-            if abs(r) < 1e-9:
-                return 0.0
-            if abs(y) >= abs(r):
-                # Ray exceeds hemisphere: return r (which retains correct sign: positive if r>0, negative if r<0)
-                return r
-            sign = 1.0 if r > 0 else -1.0
-            return r - sign * math.sqrt(r * r - y * y)
-
-        sag1 = sag(r1, semi_dia)
-        sag2 = sag(r2, semi_dia)
+        sag1 = 0.0 if abs(r1) < 1e-9 else surface_sag(r1, semi_dia, out_of_domain="radius")
+        sag2 = 0.0 if abs(r2) < 1e-9 else surface_sag(r2, semi_dia, out_of_domain="radius")
         return ct - sag1 + sag2
 
 
@@ -255,7 +245,7 @@ class OpticalRuleCheck:
         # Identify glass surface indices to classify internal vs external spaces
         glass_indices = [
             i for i, s in enumerate(surfaces)
-            if (s.get("material") or "").strip().upper() not in ["AIR", ""]
+            if (s.get("material") or "").strip().upper() not in ("AIR", "MIRROR", "")
         ]
         first_glass = glass_indices[0] if glass_indices else None
         last_glass = glass_indices[-1] if glass_indices else None
@@ -267,7 +257,7 @@ class OpticalRuleCheck:
             
             thickness = surf.get("thickness", 0.0)
             material = (surf.get("material") or "").strip()
-            is_glass = bool(material and material.upper() not in ["AIR", ""])
+            is_glass = bool(material and material.upper() not in ("AIR", "MIRROR", ""))
             semi_dia = max(surf.get("semi_diameter", 0.0), next_surf.get("semi_diameter", 0.0))
             dia = 2.0 * semi_dia
 

@@ -195,7 +195,7 @@ class AGFThermalPureTests(unittest.TestCase):
         self.assertGreater(t_10, t_25)
 
     def test_real_local_glasscat_if_present(self):
-        glass_dir = r"C:\Users\11441\Documents\Zemax\Glasscat"
+        glass_dir = str(Path.home() / "Documents" / "Zemax" / "Glasscat")
         schott_path = os.path.join(glass_dir, "SCHOTT.AGF")
         cdgm_path = os.path.join(glass_dir, "CDGM.AGF")
         if os.path.isfile(schott_path):

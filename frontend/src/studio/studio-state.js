@@ -1,4 +1,5 @@
 import { powerScaleToInverseMeters } from './optical-metrics.js';
+import { fmtFixed } from './format-num.js';
 
 export const STUDIO_PREFS_KEY = 'optiforge-studio-prefs-v2';
 
@@ -237,7 +238,6 @@ export function formatOpticalSummaryMarkdown({ model = null, telemetry = null, d
   if (!model) return '';
   const isEn = locale === 'en';
   const u = model.units || 'mm';
-  const fmt = (v, d = 2) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(d) : '—');
   const title = isEn
     ? `## Optical Model Summary: ${model.name || projectName || 'Active Lens'}${revision != null ? ` (r${revision})` : ''}`
     : `## 光学系统摘要：${model.name || projectName || '当前镜头'}${revision != null ? ` (r${revision})` : ''}`;
@@ -246,10 +246,10 @@ export function formatOpticalSummaryMarkdown({ model = null, telemetry = null, d
   if (projectName) lines.push(`- **${isEn ? 'Project' : '工程'}**: \`${projectName}\``);
   lines.push(`- **${isEn ? 'Surfaces / Elements' : '面数 / 透镜片数'}**: ${model.surfaces?.length || 0} / ${telemetry?.elementCount ?? '—'}`);
   if (telemetry?.paraxialEfl != null) {
-    lines.push(`- **${isEn ? 'Paraxial EFL / F/#' : '近轴焦距 / 工作 F/#'}**: ${fmt(telemetry.paraxialEfl, 2)} ${u}${telemetry.workingFNumber != null ? ` · F/${fmt(telemetry.workingFNumber, 2)}` : ''}`);
+    lines.push(`- **${isEn ? 'Paraxial EFL / F/#' : '近轴焦距 / 工作 F/#'}**: ${fmtFixed(telemetry.paraxialEfl, 2)} ${u}${telemetry.workingFNumber != null ? ` · F/${fmtFixed(telemetry.workingFNumber, 2)}` : ''}`);
   }
   if (telemetry?.totalTrack != null) {
-    lines.push(`- **TOTR / BFL / L/D**: ${fmt(telemetry.totalTrack, 2)} ${u} / ${fmt(telemetry.bfl, 2)} ${u} / ${fmt(telemetry.barrelAspectRatio, 2)}`);
+    lines.push(`- **TOTR / BFL / L/D**: ${fmtFixed(telemetry.totalTrack, 2)} ${u} / ${fmtFixed(telemetry.bfl, 2)} ${u} / ${fmtFixed(telemetry.barrelAspectRatio, 2)}`);
   }
   if (telemetry?.petzvalSum != null) {
     const pScale = powerScaleToInverseMeters(u);

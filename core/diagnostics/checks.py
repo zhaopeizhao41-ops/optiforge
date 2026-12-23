@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List
 
 from core.diagnostics.report import Diagnostic, DiagnosticReport, Severity
 from core.epoch import evaluation_epoch
+from core.optics_math import surface_sag
 from domain.zemax_rules import OpticalRuleCheck
 
 SystemCheck = Callable[[Dict[str, Any]], List[Diagnostic]]
@@ -38,13 +39,6 @@ def _f(value: Any) -> float:
 def _finite(value: Any) -> float:
     out = _f(value)
     return out if math.isfinite(out) else float("nan")
-
-
-def _sag(radius: float, y: float) -> float:
-    if radius == 0 or not math.isfinite(radius) or abs(y) >= abs(radius):
-        return 0.0
-    sign = 1.0 if radius > 0 else -1.0
-    return radius - sign * math.sqrt(radius * radius - y * y)
 
 
 def _normalize_model(snapshot_or_model: Dict[str, Any]) -> Dict[str, Any]:
@@ -287,7 +281,7 @@ def check_manufacturability(model: Dict[str, Any]) -> List[Diagnostic]:
         dia = 2.0 * semi
 
         # Knife-edge / sag crossover at clear aperture
-        et_clear = ct - _sag(r1, semi) + (_sag(r2, semi) if math.isfinite(r2) else 0.0)
+        et_clear = ct - surface_sag(r1, semi) + (surface_sag(r2, semi) if math.isfinite(r2) else 0.0)
         if et_clear <= 0.0:
             findings.append(
                 Diagnostic(
@@ -306,7 +300,7 @@ def check_manufacturability(model: Dict[str, Any]) -> List[Diagnostic]:
 
         # Edge thickness at (CA + 1 mm) blank diameter
         semi_prime = semi + 0.5
-        et_blank = ct - _sag(r1, semi_prime) + (_sag(r2, semi_prime) if math.isfinite(r2) else 0.0)
+        et_blank = ct - surface_sag(r1, semi_prime) + (surface_sag(r2, semi_prime) if math.isfinite(r2) else 0.0)
         if et_blank < _RULES.MIN_EDGE_THICKNESS_MM:
             findings.append(
                 Diagnostic(
@@ -377,7 +371,7 @@ def check_manufacturability(model: Dict[str, Any]) -> List[Diagnostic]:
                     )
                 )
             else:
-                sag_mm = abs(_sag(radius, semi))
+                sag_mm = abs(surface_sag(radius, semi))
                 if 0 < sag_mm * 1000.0 <= _RULES.NEAR_FLAT_SAG_UM:
                     findings.append(
                         Diagnostic(

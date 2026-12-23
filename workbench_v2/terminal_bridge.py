@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from core.workbench_client import SERVICE_FILE
 from workbench_v2.agent_bridge import _terminate_proc
+from workbench_v2.harness_discovery import scrub_child_env
 
 MAX_SCROLLBACK_CHUNKS = 200
 
@@ -38,7 +39,7 @@ class TerminalManager:
         self._closing = False
 
     def _build_env(self) -> dict[str, str]:
-        env = dict(os.environ)
+        env = scrub_child_env(os.environ)
         env["OPTIFORGE_SERVICE_FILE"] = self.service_file
         svc_url = self.service_url_provider() if self.service_url_provider else None
         if svc_url:

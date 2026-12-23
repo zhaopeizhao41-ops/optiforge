@@ -18,7 +18,7 @@ from core.analysis_data import (AnalysisError, settings_for, validate_settings, 
 from core.analysis_native import columns, native_unit, NativeSuite
 from core.analysis_runner import run_analysis, close_analysis, configuration, quarantine, NativeOwnershipError
 from core.workbench_engine import EngineWorker
-from core.workbench_service import WorkbenchHTTPServer
+from tests._v2_test_server import TestWorkbenchV2Server
 from core.workbench_effects import ToolEffect
 from core.zos_session import ZOSSession
 
@@ -374,8 +374,7 @@ class SingleToolOwnershipTests(unittest.TestCase):
                      patch.object(analysis,'_suite',side_effect=cleanup):
                     engine=EngineWorker({'zemax_run_field_curvature_distortion':analysis.zemax_run_field_curvature_distortion,
                                          'zemax_lookup_manual':lambda:{'text':'cached manual'}},capture=capture,metadata=metadata)
-                    server=WorkbenchHTTPServer(('127.0.0.1',0),engine)
-                    thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.01},daemon=True);thread.start()
+                    server=TestWorkbenchV2Server(engine).start()
                     try:
                         engine.refresh();engine.refresh_future.result(timeout=2)
                         before=engine.state.read()
@@ -397,13 +396,12 @@ class SingleToolOwnershipTests(unittest.TestCase):
                         self.assertEqual(engine.state.read()['error'],state['error'])
                         self.assertTrue(engine.state.wait_events(state['service_instance_id'],before['event_seq'],0)['events'])
                     finally:
-                        server.shutdown();server.server_close();thread.join(2);engine.executor.shutdown()
+                        server.shutdown();server.server_close();engine.executor.shutdown()
 
 
 class HTTPTests(AnalysisCase):
     def test_async_endpoint_and_fixed_trace_service_capability(self):
-        server=WorkbenchHTTPServer(('127.0.0.1',0),self.engine)
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        server=TestWorkbenchV2Server(self.engine).start()
         self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
         url=f'http://127.0.0.1:{server.server_port}'
         def get(path):

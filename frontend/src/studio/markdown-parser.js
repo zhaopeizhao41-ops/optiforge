@@ -3,7 +3,7 @@
  * Produces structured AST blocks safe to render directly in React without innerHTML.
  */
 
-const SAFE_URL_RE = /^(https?:|file:\/\/\/|mailto:)/i;
+const SAFE_URL_RE = /^(https?:|mailto:)/i;
 
 const MATH_REPLACEMENTS = [
   [/\^\{\s*\\circ\s*\}|\\circ\b|\\degree\b/g, '°'],

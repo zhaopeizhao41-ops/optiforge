@@ -16,6 +16,8 @@ import {
 import { fieldColor } from './echarts-options.js';
 import { lookupOpticalGlass } from './optical-metrics.js';
 import { useLocale } from './i18n.js';
+import { fmtOpticalValue } from './format-num.js';
+import { usePanZoomCanvas } from './use-pan-zoom-canvas.js';
 
 const GLASS_PALETTE = {
   light: {
@@ -45,14 +47,6 @@ function pointInPolygon(px, py, pts) {
   return inside;
 }
 
-const fmtShort = (val) => {
-  if (val === 'Infinity') return '∞';
-  if (val === '-Infinity') return '−∞';
-  const n = Number(val);
-  if (!Number.isFinite(n)) return '—';
-  return n.toFixed(2);
-};
-
 export default function OpticalScene3D({
   layout,
   model = null,
@@ -67,11 +61,8 @@ export default function OpticalScene3D({
 }) {
   const { t } = useLocale();
   const isDark = resolvedTheme === 'dark';
-  const hostRef = useRef(null);
-  const canvasRef = useRef(null);
   const hitPolysRef = useRef([]);
 
-  const [size, setSize] = useState({ width: 800, height: 520 });
   const [renderMode, setRenderMode] = useState('cutaway'); // 'cutaway' | 'solid' | 'wireframe'
   const [showBarrel, setShowBarrel] = useState(false);
   const [showEnvelope, setShowEnvelope] = useState(true);
@@ -79,7 +70,6 @@ export default function OpticalScene3D({
   const [camera, setCamera] = useState(() => ({ ...DEFAULT_3D_CAMERA }));
   const [preset, setPreset] = useState('iso');
   const [hovered, setHovered] = useState(null);
-  const dragRef = useRef(null);
 
   const geo = useMemo(
     () => buildOptical3DGeometry(layout, { mode: renderMode === 'wireframe' ? 'solid' : renderMode, model }),
@@ -106,34 +96,42 @@ export default function OpticalScene3D({
     }
   }, [presetRequest]);
 
-  // Native non-passive wheel zoom listener to avoid passive event console warnings
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return undefined;
-    const onWheel = (e) => {
-      if (!e.deltaY || !Number.isFinite(e.deltaY)) return;
-      e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      setCamera((c) => zoomCamera3D(c, factor));
-    };
-    canvas.addEventListener('wheel', onWheel, { passive: false });
-    return () => canvas.removeEventListener('wheel', onWheel);
-  }, []);
-
-  useEffect(() => {
-    const el = hostRef.current;
-    if (!el) return undefined;
-    const update = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 20 && rect.height > 20) {
-        setSize({ width: Math.round(rect.width), height: Math.round(rect.height) });
-      }
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const pickHitRef = useRef(null);
+  const { hostRef, canvasRef, size, canvasHandlers } = usePanZoomCanvas({
+    initialSize: { width: 800, height: 520 },
+    canStartDrag: (e) => e.button === 0 || e.button === 2,
+    onWheel: (e) => setCamera((c) => zoomCamera3D(c, e.deltaY < 0 ? 1.12 : 0.89)),
+    onDrag: ({ dx, dy, pan }) => {
+      setPreset('');
+      setCamera((c) => (pan ? panCamera3D(c, dx, dy) : orbitCamera3D(c, dx, dy)));
+    },
+    onHover: (_e, { mx, my }) => {
+      const hit = pickHitRef.current?.(mx, my);
+      setHovered((prev) => {
+        if (!hit && !prev) return prev;
+        if (hit && prev && hit.surfaceIndex === prev.surfaceIndex && hit.frontIndex === prev.frontIndex) return prev;
+        return hit
+          ? {
+            surfaceIndex: hit.surfaceIndex,
+            frontIndex: hit.frontIndex,
+            backIndex: hit.backIndex,
+            elementLabel: hit.elementLabel,
+            material: hit.material,
+          }
+          : null;
+      });
+    },
+    onClick: (_e, { mx, my }) => {
+      if (!onSelect) return;
+      const hit = pickHitRef.current?.(mx, my);
+      if (hit) onSelect(hit.surfaceIndex);
+    },
+    onLeave: () => setHovered(null),
+    onDoubleClick: () => {
+      setPreset('iso');
+      setCamera({ ...CAMERA_PRESETS_3D.iso });
+    },
+  });
 
   const surfaceLookup = useMemo(() => {
     const map = new Map();
@@ -539,6 +537,7 @@ export default function OpticalScene3D({
     }
     return null;
   };
+  pickHitRef.current = pickHit;
 
   const hoveredReadout = useMemo(() => {
     if (!hovered) return null;
@@ -559,7 +558,7 @@ export default function OpticalScene3D({
       title: `${hovered.elementLabel ? `${hovered.elementLabel} · ` : ''}${range}`,
       material: matLabel,
       glassNote: glass ? `nd ${glass.nd.toFixed(3)} / Vd ${glass.vd.toFixed(1)}` : null,
-      detail: s ? `R ${fmtShort(s.radius)} · T ${fmtShort(s.thickness)} · SD ${fmtShort(s.semi_diameter)}` : null,
+      detail: s ? `R ${fmtOpticalValue(s.radius, { digits: 2 })} · T ${fmtOpticalValue(s.thickness, { digits: 2 })} · SD ${fmtOpticalValue(s.semi_diameter, { digits: 2 })}` : null,
     };
   }, [hovered, surfaceLookup]);
 
@@ -573,70 +572,7 @@ export default function OpticalScene3D({
       <canvas
         ref={canvasRef}
         className={`h-full w-full block ${hovered ? 'cursor-pointer' : 'cursor-grab'} active:cursor-grabbing`}
-        onPointerDown={(e) => {
-          if (e.button !== 0 && e.button !== 2) return;
-          dragRef.current = {
-            pointerId: e.pointerId,
-            startX: e.clientX,
-            startY: e.clientY,
-            lastX: e.clientX,
-            lastY: e.clientY,
-            moved: false,
-            panning: e.button === 2 || e.shiftKey,
-          };
-          e.currentTarget.setPointerCapture(e.pointerId);
-        }}
-        onPointerMove={(e) => {
-          const d = dragRef.current;
-          if (d && d.pointerId === e.pointerId) {
-            const dx = e.clientX - d.lastX;
-            const dy = e.clientY - d.lastY;
-            if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 4) d.moved = true;
-            d.lastX = e.clientX;
-            d.lastY = e.clientY;
-            setPreset('');
-            setCamera((c) => (d.panning ? panCamera3D(c, dx, dy) : orbitCamera3D(c, dx, dy)));
-            return;
-          }
-          const rect = e.currentTarget.getBoundingClientRect();
-          const hit = pickHit(e.clientX - rect.left, e.clientY - rect.top);
-          setHovered((prev) => {
-            if (!hit && !prev) return prev;
-            if (hit && prev && hit.surfaceIndex === prev.surfaceIndex && hit.frontIndex === prev.frontIndex) return prev;
-            return hit
-              ? {
-                surfaceIndex: hit.surfaceIndex,
-                frontIndex: hit.frontIndex,
-                backIndex: hit.backIndex,
-                elementLabel: hit.elementLabel,
-                material: hit.material,
-              }
-              : null;
-          });
-        }}
-        onPointerLeave={() => setHovered(null)}
-        onPointerUp={(e) => {
-          const d = dragRef.current;
-          if (!d || d.pointerId !== e.pointerId) return;
-          dragRef.current = null;
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-            e.currentTarget.releasePointerCapture(e.pointerId);
-          }
-          if (!d.moved && onSelect) {
-            const rect = e.currentTarget.getBoundingClientRect();
-            const hit = pickHit(e.clientX - rect.left, e.clientY - rect.top);
-            if (hit) onSelect(hit.surfaceIndex);
-          }
-        }}
-        onPointerCancel={(e) => {
-          if (dragRef.current?.pointerId === e.pointerId) {
-            dragRef.current = null;
-            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-              e.currentTarget.releasePointerCapture(e.pointerId);
-            }
-          }
-        }}
-        onDoubleClick={() => applyPreset('iso')}
+        {...canvasHandlers}
       />
 
       {/* Compact 3D Controls Bar (portaled into LayoutStage top-left flex stack to guarantee zero overlap) */}

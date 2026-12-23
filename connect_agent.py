@@ -14,9 +14,13 @@ import argparse
 import json
 from pathlib import Path
 import sys
-import urllib.request
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.runtime_bootstrap import DEFAULT_STANDALONE_ENGINE, probe_workbench_health  # noqa: E402
+
 SERVICE_FILE = ROOT / "output" / "workbench_service" / "service.json"
 NAME = "optiforge"
 HOSTS = ("claude-desktop", "claude-code", "cursor", "vscode", "codex", "gemini")
@@ -26,7 +30,8 @@ def _default_server_name(mode: str, engine: str, name: str | None) -> str:
     if name:
         return name
     if mode == "headless":
-        return "optiforge-optiland" if engine == "optiland" else "optiforge-zemax"
+        target = "zemax" if engine == "zemax" else DEFAULT_STANDALONE_ENGINE
+        return f"optiforge-{target}"
     return NAME
 
 
@@ -43,7 +48,7 @@ def server_entry(url=None, python=None, *, mode: str = "workbench", engine: str 
                 args.extend(["--agf-dir", str(d)])
         return {"command": py, "args": args, "env": env}
     if mode == "headless":
-        target_engine = "optiland" if engine == "optiland" else "zemax"
+        target_engine = "zemax" if engine == "zemax" else DEFAULT_STANDALONE_ENGINE
         args = ["-B", str(ROOT / "server.py"), "--engine", target_engine]
         env = {"OPTIFORGE_ENGINE": target_engine}
         if agf_dirs:
@@ -143,14 +148,12 @@ def service_url():
 
 
 def check(url):
-    lines = [f"凭据文件：{'存在' if SERVICE_FILE.is_file() else '缺失（先启动 start-desktop.bat / start-desktop-optiland.bat 或运行 workbench_v2.py）'}"]
-    try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(url.rstrip("/") + "/api/health", timeout=3) as response:
-            health = json.load(response)
+    lines = [f"凭据文件：{'存在' if SERVICE_FILE.is_file() else '缺失（先启动 OptiForge Studio.exe 或运行 python optiforge.py）'}"]
+    health = probe_workbench_health(url, timeout=3.0)
+    if health is not None:
         eng = health.get("engine") or "unknown"
         lines.append(f"工作台服务：在线（{url}，引擎 {eng}，schema {health.get('schema_version')}）")
-    except Exception:
+    else:
         lines.append(f"工作台服务：未连接（{url}）。Agent 可以先配置；用到工作台时再启动服务，或使用 --mode headless。")
     return lines
 

@@ -33,6 +33,7 @@ import {
   SendStopButton,
   ThinkingDisclosure,
   ToolExecutionTimeline,
+  fmtTok,
 } from './AgentActivityWidgets.jsx';
 import { AgentBrandIcon, McpBrandIcon } from './AgentBrandIcons.jsx';
 import { useLocale } from './i18n.js';
@@ -72,13 +73,51 @@ const QUICK_PROMPTS = {
   ],
 };
 
-function fmtTokens(n) {
-  const num = Number(n || 0);
-  if (!Number.isFinite(num) || num <= 0) return '0';
-  if (num >= 1_000_000_000) return `${(num / 1_000_000_000).toFixed(2)}B`;
-  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
-  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
-  return String(Math.round(num));
+const MCP_FORMATS = [
+  ['codex_toml', 'Codex TOML'],
+  ['claude_json', 'Claude JSON'],
+  ['antigravity_json', 'Antigravity JSON'],
+  ['cursor_json', 'Cursor JSON'],
+];
+
+function McpBridgeCard({ title, mcpFormat, onSelectFormat, copied, onCopy, onClose = null, copyLabel, copiedLabel, embedded = false }) {
+  return (
+    <div className={embedded ? 'p-3 space-y-2 text-[11px]' : 'instrument-sheet p-3 space-y-2'}>
+      <div className="flex items-center justify-between gap-2">
+        <span className={embedded ? 'font-semibold' : 'text-[11px] font-semibold inline-flex items-center gap-1.5'}>
+          {!embedded && <McpBrandIcon size={13} />}
+          {title}
+        </span>
+        {onClose && (
+          <button type="button" className="icon-btn !w-5 !h-5" onClick={onClose}>
+            <X size={11} />
+          </button>
+        )}
+      </div>
+      <div className="flex items-center gap-1 flex-wrap">
+        {MCP_FORMATS.map(([k, lbl]) => (
+          <button
+            key={k}
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => onSelectFormat(k)}
+            className={`chip-btn !h-5 !px-1.5 text-[10px] ${mcpFormat === k ? 'is-active' : 'is-subtle-active'}`}
+          >
+            {lbl}
+          </button>
+        ))}
+      </div>
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={onCopy}
+        className={`w-full h-7 rounded-lg border border-[var(--st-line)] ${embedded ? 'bg-[var(--st-panel)]' : 'bg-[var(--st-soft)]'} hover:bg-[var(--st-tint)] flex items-center justify-center gap-1.5 font-medium transition-colors`}
+      >
+        {copied ? <Check size={12} /> : <Copy size={12} />}
+        <span>{copied ? copiedLabel : copyLabel}</span>
+      </button>
+    </div>
+  );
 }
 
 function fmtUsd(v) {
@@ -157,7 +196,8 @@ export default function AgentDrawer({
   const [preferredConfig, setPreferredConfig] = useState({});
   const [desktopPermissions, setDesktopPermissions] = useState(null);
   const [sessionUsage, setSessionUsage] = useState(null);
-  const autoTriedRef = useRef(false);
+  const terminalEnabled = sync.capabilities?.terminal !== false;
+  const allowCustomCommand = sync.capabilities?.allow_custom_command !== false;
 
   const [hubFilter, setHubFilter] = useState('detected'); // 'detected' | 'all'
   const [proxyEnabled, setProxyEnabled] = useState(false);
@@ -328,23 +368,6 @@ export default function AgentDrawer({
       loadUsage();
     }
   }, [drawerMode, sync.engine?.service_instance_id]);
-
-  useEffect(() => {
-    if (!sync.engine?.service_instance_id || !doctor || autoTriedRef.current) return;
-    autoTriedRef.current = true;
-    const anti = (doctor.agents || []).find((a) => a.id === 'antigravity');
-    if (anti?.status === 'ready') {
-      (async () => {
-        setConnecting('antigravity');
-        try {
-          const res = await sync.api.connectAgent({ agentId: 'antigravity' });
-          applyChatState(res);
-        } catch { /* silent auto-probe */ } finally {
-          setConnecting('');
-        }
-      })();
-    }
-  }, [sync.engine?.service_instance_id, doctor]);
 
   useEffect(() => {
     if (typeof sync.subscribeAgentChat !== 'function') return undefined;
@@ -704,11 +727,13 @@ export default function AgentDrawer({
     }
   };
 
+  const effectiveRegTransport = allowCustomCommand ? regTransport : 'openai_compat';
+
   const handleRegisterAndConnect = async () => {
     setRegSaving(true);
     try {
       let payload;
-      if (regTransport === 'acp') {
+      if (effectiveRegTransport === 'acp') {
         const envObj = {};
         for (const rawLine of regEnvText.split(/\r?\n/)) {
           const line = rawLine.trim();
@@ -1146,7 +1171,7 @@ export default function AgentDrawer({
           transition={{ duration: 0.14, ease: PANEL_EASE }}
           className="flex-1 min-h-0 flex flex-col"
         >
-          <TerminalPane sync={sync} initialCommand={terminalPrefill} />
+          <TerminalPane sync={sync} initialCommand={terminalPrefill} disabled={!terminalEnabled} />
         </motion.div>
       ) : drawerMode === 'agents' ? (
         /* ======================== AGENTS HUB TAB ======================== */
@@ -1267,30 +1292,43 @@ export default function AgentDrawer({
             <div data-testid="universal-agent-card" className="instrument-sheet p-3 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold">{t('agent.add_universal')}</span>
-                <div className="seg-control !p-0.5">
-                  {[
-                    ['acp', t('agent.transport_acp')],
-                    ['openai_compat', t('agent.transport_http')],
-                  ].map(([tid, tlbl]) => (
-                    <button
-                      key={tid}
-                      type="button"
-                      data-reg-transport={tid}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => setRegTransport(tid)}
-                      className={`seg-item !h-5 !px-2 text-[10px] ${regTransport === tid ? 'is-active' : ''}`}
-                    >
-                      {regTransport === tid && (
-                        <motion.span className="seg-pill-bg" layoutId="agent-reg-transport-pill" transition={PILL_SPRING} />
-                      )}
-                      <span>{tlbl}</span>
-                    </button>
-                  ))}
-                </div>
+                {allowCustomCommand ? (
+                  <div className="seg-control !p-0.5">
+                    {[
+                      ['acp', t('agent.transport_acp')],
+                      ['openai_compat', t('agent.transport_http')],
+                    ].map(([tid, tlbl]) => (
+                      <button
+                        key={tid}
+                        type="button"
+                        data-reg-transport={tid}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => setRegTransport(tid)}
+                        className={`seg-item !h-5 !px-2 text-[10px] ${effectiveRegTransport === tid ? 'is-active' : ''}`}
+                      >
+                        {effectiveRegTransport === tid && (
+                          <motion.span className="seg-pill-bg" layoutId="agent-reg-transport-pill" transition={PILL_SPRING} />
+                        )}
+                        <span>{tlbl}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="badge-status badge-info !text-[9.5px] !py-0">{t('agent.transport_http')}</span>
+                )}
               </div>
+              {!allowCustomCommand && (
+                <div
+                  data-testid="custom-cmd-disabled-notice"
+                  className="px-2 py-1.5 rounded-lg bg-[var(--st-soft)] border border-[var(--st-line)] text-[10px] text-[var(--st-muted)] flex items-center gap-1.5"
+                >
+                  <ShieldAlert size={11} className="text-[#f59e0b] flex-shrink-0" />
+                  <span>{t('agent.custom_cmd_disabled')}</span>
+                </div>
+              )}
 
               <AnimatePresence mode="wait" initial={false}>
-              {regTransport === 'acp' ? (
+              {effectiveRegTransport === 'acp' ? (
                 <motion.div
                   key="reg-acp"
                   initial={{ opacity: 0, y: 4 }}
@@ -1396,34 +1434,15 @@ export default function AgentDrawer({
 
             {/* External MCP Bridge Config Copy */}
             {mcpSnippetText && (
-              <div className="instrument-sheet p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold inline-flex items-center gap-1.5">
-                    <McpBrandIcon size={13} />
-                    {t('agent.mcp_bridge_title')}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1 flex-wrap">
-                  {[['codex_toml', 'Codex TOML'], ['claude_json', 'Claude JSON'], ['antigravity_json', 'Antigravity JSON'], ['cursor_json', 'Cursor JSON']].map(([k, lbl]) => (
-                    <button
-                      key={k}
-                      type="button"
-                      onClick={() => setMcpFormat(k)}
-                      className={`chip-btn !h-5 !px-1.5 text-[10px] ${mcpFormat === k ? 'is-active' : 'is-subtle-active'}`}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => copyText('mcp', mcpSnippetText)}
-                  className="w-full h-7 rounded-lg border border-[var(--st-line)] bg-[var(--st-soft)] hover:bg-[var(--st-tint)] flex items-center justify-center gap-1.5 font-medium transition-colors"
-                >
-                  {copiedKey === 'mcp' ? <Check size={12} /> : <Copy size={12} />}
-                  <span>{copiedKey === 'mcp' ? t('layout.copied') : t('agent.copy_mcp')}</span>
-                </button>
-              </div>
+              <McpBridgeCard
+                title={t('agent.mcp_bridge_title')}
+                mcpFormat={mcpFormat}
+                onSelectFormat={setMcpFormat}
+                copied={copiedKey === 'mcp'}
+                onCopy={() => copyText('mcp', mcpSnippetText)}
+                copyLabel={t('agent.copy_mcp')}
+                copiedLabel={t('layout.copied')}
+              />
             )}
           </div>
         </motion.div>
@@ -1481,7 +1500,7 @@ export default function AgentDrawer({
                     {t('usage.live_context')} · {activeName}
                   </span>
                   <span className="font-mono-tech text-[11px] text-[var(--st-muted)]">
-                    {contextPct !== null ? `${contextPct}%` : `${fmtTokens(sessionUsage?.total_tokens)} tok`}
+                    {contextPct !== null ? `${contextPct}%` : `${fmtTok(sessionUsage?.total_tokens, '0')} tok`}
                   </span>
                 </div>
                 {sessionUsage?.size > 0 && (
@@ -1496,7 +1515,7 @@ export default function AgentDrawer({
                       />
                     </div>
                     <div className="flex items-center justify-between text-[10.5px] font-mono-tech text-[var(--st-muted)]">
-                      <span>{fmtTokens(sessionUsage.used)} / {fmtTokens(sessionUsage.size)}</span>
+                      <span>{fmtTok(sessionUsage.used, '0')} / {fmtTok(sessionUsage.size, '0')}</span>
                       {sessionUsage.cost && (
                         <span>{sessionUsage.cost.amount.toFixed(4)} {sessionUsage.cost.currency}</span>
                       )}
@@ -1511,13 +1530,13 @@ export default function AgentDrawer({
               <div className="p-2.5">
                 <div className="text-[10px] text-[var(--st-muted)]">{t('usage.total_tokens')}</div>
                 <div className="text-[15px] font-semibold font-mono-tech mt-0.5">
-                  {fmtTokens(activeWindowStats?.total_tokens)}
+                  {fmtTok(activeWindowStats?.total_tokens, '0')}
                 </div>
               </div>
               <div className="p-2.5">
                 <div className="text-[10px] text-[var(--st-muted)]">{t('usage.input_cache')}</div>
                 <div className="text-[15px] font-semibold font-mono-tech mt-0.5">
-                  {fmtTokens((activeWindowStats?.input_tokens || 0) + (activeWindowStats?.cache_read_tokens || 0))}
+                  {fmtTok((activeWindowStats?.input_tokens || 0) + (activeWindowStats?.cache_read_tokens || 0), '0')}
                 </div>
               </div>
               <div className="p-2.5">
@@ -1531,7 +1550,7 @@ export default function AgentDrawer({
             {activeWindowStats && (
               <div className="px-1 flex items-center justify-between text-[10.5px] font-mono-tech text-[var(--st-muted)]">
                 <span>{t('usage.sessions_turns', { sessions: activeWindowStats.sessions, turns: activeWindowStats.turns })}</span>
-                <span>Out {fmtTokens(activeWindowStats.output_tokens)}</span>
+                <span>Out {fmtTok(activeWindowStats.output_tokens, '0')}</span>
               </div>
             )}
 
@@ -1541,14 +1560,14 @@ export default function AgentDrawer({
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-semibold">{t('usage.daily_chart')}</span>
                   <span className="text-[10px] font-mono-tech text-[var(--st-muted)]">
-                    max {fmtTokens(maxDailyTokens)}
+                    max {fmtTok(maxDailyTokens, '0')}
                   </span>
                 </div>
                 <div className="h-[88px] flex items-end gap-1.5 pt-2">
                   {usageReport.daily_7d.map((day) => {
                     const hPct = day.total_tokens > 0 ? Math.max(6, Math.round((day.total_tokens / maxDailyTokens) * 100)) : 2;
                     return (
-                      <div key={day.date} className="flex-1 flex flex-col items-center gap-1 h-full justify-end" title={`${day.date}: ${fmtTokens(day.total_tokens)} (${fmtUsd(day.estimated_usd)})`}>
+                      <div key={day.date} className="flex-1 flex flex-col items-center gap-1 h-full justify-end" title={`${day.date}: ${fmtTok(day.total_tokens, '0')} (${fmtUsd(day.estimated_usd)})`}>
                         <div className="w-full flex-1 flex items-end justify-center">
                           <motion.div
                             initial={{ height: '0%' }}
@@ -1588,7 +1607,7 @@ export default function AgentDrawer({
                         {plabel}
                       </span>
                       <span className="font-mono-tech text-[11px] text-[var(--st-muted)]">
-                        {fmtTokens(row?.total_tokens)} · {fmtUsd(row?.estimated_usd)}
+                        {fmtTok(row?.total_tokens, '0')} · {fmtUsd(row?.estimated_usd)}
                       </span>
                     </div>
                   );
@@ -1605,11 +1624,11 @@ export default function AgentDrawer({
                     <div className="min-w-0">
                       <div className="font-mono-tech text-[11px] font-medium truncate">{m.model}</div>
                       <div className="text-[10px] font-mono-tech text-[var(--st-muted)]">
-                        In {fmtTokens(m.input_tokens)} · Cache {fmtTokens(m.cache_tokens)} · Out {fmtTokens(m.output_tokens)}
+                        In {fmtTok(m.input_tokens, '0')} · Cache {fmtTok(m.cache_tokens, '0')} · Out {fmtTok(m.output_tokens, '0')}
                       </div>
                     </div>
                     <div className="text-right font-mono-tech flex-shrink-0">
-                      <div className="text-[11px] font-semibold">{fmtTokens(m.total_tokens)}</div>
+                      <div className="text-[11px] font-semibold">{fmtTok(m.total_tokens, '0')}</div>
                       <div className="text-[10px] text-[var(--st-muted)]">{fmtUsd(m.estimated_usd)}</div>
                     </div>
                   </div>
@@ -1804,36 +1823,17 @@ export default function AgentDrawer({
               transition={{ duration: 0.16, ease: PANEL_EASE }}
               className="overflow-hidden border-b border-[var(--st-line)] bg-[var(--st-soft)]/70 flex-shrink-0"
             >
-              <div className="p-3 space-y-2 text-[11px]">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold">{activeName} · MCP</span>
-                  <button type="button" className="icon-btn !w-5 !h-5" onClick={() => setMcpOpen(false)}>
-                    <X size={11} />
-                  </button>
-                </div>
-                <div className="flex items-center gap-1 flex-wrap">
-                  {[['codex_toml', 'Codex TOML'], ['claude_json', 'Claude JSON'], ['antigravity_json', 'Antigravity JSON'], ['cursor_json', 'Cursor JSON']].map(([k, lbl]) => (
-                    <button
-                      key={k}
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => setMcpFormat(k)}
-                      className={`chip-btn !h-5 !px-1.5 text-[10px] ${mcpFormat === k ? 'is-active' : 'is-subtle-active'}`}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => copyText('mcp', mcpSnippetText)}
-                  className="w-full h-7 rounded-lg border border-[var(--st-line)] bg-[var(--st-panel)] hover:bg-[var(--st-tint)] flex items-center justify-center gap-1.5 font-medium transition-colors"
-                >
-                  {copiedKey === 'mcp' ? <Check size={12} /> : <Copy size={12} />}
-                  <span>{copiedKey === 'mcp' ? t('layout.copied') : t('agent.copy_mcp')}</span>
-                </button>
-              </div>
+              <McpBridgeCard
+                embedded
+                title={`${activeName} · MCP`}
+                mcpFormat={mcpFormat}
+                onSelectFormat={setMcpFormat}
+                copied={copiedKey === 'mcp'}
+                onCopy={() => copyText('mcp', mcpSnippetText)}
+                onClose={() => setMcpOpen(false)}
+                copyLabel={t('agent.copy_mcp')}
+                copiedLabel={t('layout.copied')}
+              />
             </motion.div>
           )}
           </AnimatePresence>
@@ -1880,7 +1880,7 @@ export default function AgentDrawer({
                     <span>{m.name}</span>
                   </button>
                 ))}
-                {activeMeta?.login_command && (
+                {terminalEnabled && activeMeta?.login_command && (
                   <button
                     type="button"
                     data-action="cli-login"
@@ -2235,8 +2235,8 @@ export default function AgentDrawer({
                   title={t('usage.title')}
                 >
                   {contextPct !== null
-                    ? `${contextPct}% · ${fmtTokens(sessionUsage.used)}/${fmtTokens(sessionUsage.size)}`
-                    : `${fmtTokens(sessionUsage.total_tokens)} tok`}
+                    ? `${contextPct}% · ${fmtTok(sessionUsage.used, '0')}/${fmtTok(sessionUsage.size, '0')}`
+                    : `${fmtTok(sessionUsage.total_tokens, '0')} tok`}
                 </button>
               )}
             </div>

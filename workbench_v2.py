@@ -24,11 +24,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="OptiForge Visual Workbench v2 (ASGI + WebSocket)")
     parser.add_argument("--port", type=int, default=8765, help="监听端口（0 为自动分配）")
     parser.add_argument("--model", help="读取已有 .zmx/.zos（不会自动授权仿真）")
-    parser.add_argument("--engine", choices=["zemax", "optiland"], default="zemax", help="选择光学计算引擎（默认 zemax）")
-    parser.add_argument("--agf-dir", action="append", default=None, help="Optiland 后端加载 .agf 玻璃库的目录（可重复指定）")
+    parser.add_argument("--engine", choices=["optiland", "zemax"], default="optiland", help="选择光学计算引擎（默认内置 optiland，可选 zemax）")
+    parser.add_argument("--agf-dir", action="append", default=None, help="内置光学引擎加载 .agf 玻璃库的目录（可重复指定）")
     parser.add_argument("--workflow-only", action="store_true", help="只启动需求/提案/Agent 协作，不连接原生软件")
     parser.add_argument("--demo", action="store_true", help="启动隔离 SIMULATED 四阶段演示工作台（不连接 Zemax）")
     parser.add_argument("--desktop", action="store_true", help="标记为桌面端宿主模式（启用本地路径打开能力）")
+    parser.add_argument("--allow-shell", action="store_true", help="显式开启内嵌终端与自定义命令执行（默认关闭以保障安全）")
+    parser.add_argument("--allow-dev-origin", action="store_true", help="显式允许 Vite 开发端口 5173 跨域访问")
     parser.add_argument("--service-file", help="服务凭据写入路径（必须位于本工作树 output/ 下）")
     args = parser.parse_args()
 
@@ -36,10 +38,8 @@ def main() -> None:
         raise SystemExit("启动工程服务时请取消 OPTIFORGE_SERVICE_URL；该变量仅供 MCP 桥接入口使用。")
     if args.workflow_only and args.model:
         parser.error("--workflow-only 不能与 --model 同用")
-    if args.workflow_only and args.engine != "zemax":
-        parser.error("--workflow-only 不能与 --engine optiland 同用")
-    if args.demo and (args.model or args.workflow_only or args.engine != "zemax"):
-        parser.error("--demo 不能与 --model、--workflow-only 或 --engine optiland 同用")
+    if args.demo and (args.model or args.workflow_only):
+        parser.error("--demo 不能与 --model 或 --workflow-only 同用")
 
     credential_path = None
     if args.service_file:
@@ -122,13 +122,20 @@ def main() -> None:
             desktop_mode=args.desktop,
             demo_mode=False,
             engine_backend=resolved_backend,
+            optiland_engine=optiland_engine,
+            agf_dirs=args.agf_dir,
             output_root=ROOT / "output",
             service_file=credential_path,
             startup_callback=_on_ready if args.model else None,
+            allow_shell=bool(args.allow_shell or os.environ.get("OPTIFORGE_ALLOW_SHELL") == "1"),
+            allow_dev_origin=bool(args.allow_dev_origin or os.environ.get("OPTIFORGE_ALLOW_DEV_ORIGIN") == "1"),
         )
     finally:
         if optiland_engine is not None:
-            optiland_engine.close()
+            try:
+                optiland_engine.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

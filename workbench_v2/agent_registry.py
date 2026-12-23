@@ -3,11 +3,14 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import socket
+import stat
 import threading
 from typing import Any
 from urllib.parse import urlparse
@@ -17,6 +20,56 @@ from workbench_v2.harness_discovery import detect_system_proxy, validate_proxy_u
 
 DEFAULT_REGISTRY_PATH = Path.home() / ".optiforge" / "agent-registry.json"
 DEFAULT_PROXY_URL = "http://127.0.0.1:7890"
+
+ALLOWED_API_KEY_ENV_VARS = frozenset({
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MOONSHOT_API_KEY",
+    "ZHIPU_API_KEY",
+    "ZHIPUAI_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+    "MINIMAX_API_KEY",
+    "OPTIFORGE_LLM_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "COHERE_API_KEY",
+    "SILICONFLOW_API_KEY",
+    "VOLCENGINE_API_KEY",
+    "ARK_API_KEY",
+    "OLLAMA_API_KEY",
+    "LMSTUDIO_API_KEY",
+})
+
+_ALLOWED_LLM_ENV_PREFIXES = (
+    "OPTIFORGE_LLM_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "DEEPSEEK_",
+    "MOONSHOT_",
+    "ZHIPU_",
+    "DASHSCOPE_",
+    "OPENROUTER_",
+    "GROQ_",
+    "MISTRAL_",
+    "XAI_",
+    "MINIMAX_",
+)
+
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{1,63}$")
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+})
 
 _RESERVED_BUILTIN_IDS = {
     "antigravity", "codex", "claude", "gemini", "cursor", "opencode", "qwen",
@@ -32,15 +85,97 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def restrict_file_permissions(path: Path) -> None:
+    """Apply owner-only permissions (0o600 on POSIX, best-effort on Windows)."""
+    try:
+        if os.name == "nt":
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        else:
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def is_allowed_api_key_env_var(var_name: str) -> bool:
+    """Return True only for approved LLM API key/token environment variable names."""
+    raw = str(var_name or "").strip()
+    if not raw or not _ENV_VAR_NAME_RE.match(raw):
+        return False
+    up = raw.upper()
+    if up in ALLOWED_API_KEY_ENV_VARS:
+        return True
+    return any(up.startswith(prefix) for prefix in _ALLOWED_LLM_ENV_PREFIXES) and up.endswith(("_API_KEY", "_TOKEN"))
+
+
 def resolve_api_key(stored_key: str | None) -> str:
-    """Resolve stored API key literal or `env:VAR_NAME` indirection."""
+    """Resolve stored API key literal or allowlisted `env:VAR_NAME` indirection."""
     raw = str(stored_key or "").strip()
     if not raw:
         return ""
     if raw.lower().startswith("env:"):
         var_name = raw[4:].strip()
-        return os.environ.get(var_name, "") if var_name else ""
+        if not is_allowed_api_key_env_var(var_name):
+            raise ValueError(f"Environment variable `{var_name}` is not in the allowed LLM API key allowlist")
+        return os.environ.get(var_name, "")
     return raw
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if ip_obj.is_loopback:
+        return False
+    return bool(ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast)
+
+
+def validate_openai_base_url(raw_url: str, *, resolve_dns: bool = False) -> str:
+    """Validate OpenAI-compatible HTTP(S) base URL and block link-local/cloud metadata SSRF targets."""
+    val = (raw_url or "").strip()
+    if not val:
+        raise ValueError("base_url is required for openai_compat agents")
+    parsed = urlparse(val)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"base_url must use http:// or https://: {raw_url}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("base_url must not embed credentials")
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Blocked metadata host in base_url: {host}")
+    if host == "localhost":
+        return val.rstrip("/")
+
+    # Check literal IP addresses immediately
+    try:
+        ip_literal = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if _is_blocked_ip(ip_literal):
+            raise ValueError(f"Blocked link-local/metadata IP in base_url: {host}")
+        return val.rstrip("/")
+
+    if resolve_dns:
+        port = parsed.port or (443 if scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for _fam, _type, _proto, _canon, sockaddr in infos:
+            addr = sockaddr[0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+            except ValueError:
+                continue
+            if _is_blocked_ip(resolved_ip):
+                raise ValueError(f"base_url host `{host}` resolved to blocked link-local/metadata IP `{addr}`")
+
+    return val.rstrip("/")
+
+
+def _validate_http_url(raw_url: str) -> str:
+    return validate_openai_base_url(raw_url, resolve_dns=False)
 
 
 def mask_api_key(stored_key: str | None) -> str:
@@ -62,16 +197,6 @@ def _slugify(raw: str) -> str:
     if not cleaned[0].isalnum():
         cleaned = f"a-{cleaned}"
     return cleaned[:48]
-
-
-def _validate_http_url(raw_url: str) -> str:
-    val = (raw_url or "").strip()
-    if not val:
-        raise ValueError("base_url is required for openai_compat agents")
-    parsed = urlparse(val)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"base_url must use http:// or https://: {raw_url}")
-    return val.rstrip("/")
 
 
 def _sanitize_custom_agent_public(entry: dict[str, Any]) -> dict[str, Any]:
@@ -99,6 +224,7 @@ class AgentRegistry:
             "default_agent_id": "antigravity",
             "proxy_enabled": False,
             "proxy_url": DEFAULT_PROXY_URL,
+            "privacy": {"scan_external_cli": False},
             "custom_agents": [],
             "overrides": {},
             "probes": {},
@@ -117,6 +243,9 @@ class AgentRegistry:
         base["default_agent_id"] = str(data.get("default_agent_id") or "antigravity")
         base["proxy_enabled"] = bool(data.get("proxy_enabled", False))
         base["proxy_url"] = str(data.get("proxy_url") or DEFAULT_PROXY_URL)
+        raw_priv = data.get("privacy")
+        if isinstance(raw_priv, dict):
+            base["privacy"] = {"scan_external_cli": bool(raw_priv.get("scan_external_cli", False))}
         raw_custom = data.get("custom_agents")
         base["custom_agents"] = [dict(x) for x in raw_custom if isinstance(x, dict) and x.get("id")] if isinstance(raw_custom, list) else []
         raw_ov = data.get("overrides")
@@ -130,9 +259,25 @@ class AgentRegistry:
         tmp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex[:8]}.tmp")
         try:
             tmp.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
+            restrict_file_permissions(tmp)
             os.replace(tmp, self.path)
+            restrict_file_permissions(self.path)
         finally:
             tmp.unlink(missing_ok=True)
+
+    def get_privacy(self) -> dict[str, Any]:
+        with self._lock:
+            priv = self._state.get("privacy") if isinstance(self._state.get("privacy"), dict) else {}
+            return {"scan_external_cli": bool(priv.get("scan_external_cli", False))}
+
+    def set_privacy(self, *, scan_external_cli: bool | None = None) -> dict[str, Any]:
+        with self._lock:
+            priv = dict(self.get_privacy())
+            if scan_external_cli is not None:
+                priv["scan_external_cli"] = bool(scan_external_cli)
+            self._state["privacy"] = priv
+            self._save_locked()
+            return dict(priv)
 
     def get_proxy(self) -> dict[str, Any]:
         with self._lock:
@@ -246,6 +391,10 @@ class AgentRegistry:
                     api_key = str(existing.get("api_key") or "")
                 else:
                     api_key = str(incoming_key or "").strip()
+                if api_key.lower().startswith("env:"):
+                    var_name = api_key[4:].strip()
+                    if not is_allowed_api_key_env_var(var_name):
+                        raise ValueError(f"Environment variable `{var_name}` is not in the allowed LLM API key allowlist")
                 default_model = str(payload.get("default_model") or "").strip()
                 preset = str(payload.get("preset") or "custom").strip().lower() or "custom"
                 entry = {
@@ -279,32 +428,6 @@ class AgentRegistry:
                 self._state.setdefault("probes", {}).pop(aid, None)
                 self._save_locked()
             return removed
-
-    def set_agent_override(
-        self,
-        agent_id: str,
-        *,
-        command: str | None = None,
-        args: list[str] | None = None,
-        env: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        aid = str(agent_id or "").strip().lower()
-        if not aid:
-            raise ValueError("agent_id is required")
-        with self._lock:
-            ov = {
-                "command": str(command).strip() if command else "",
-                "args": [str(a) for a in (args or [])],
-                "env": {str(k): str(v) for k, v in (env or {}).items() if str(k).strip()},
-                "updated_at": _now_iso(),
-            }
-            if not ov["command"] and not ov["args"] and not ov["env"]:
-                self._state.setdefault("overrides", {}).pop(aid, None)
-            else:
-                self._state.setdefault("overrides", {})[aid] = ov
-            self._state.setdefault("probes", {}).pop(aid, None)
-            self._save_locked()
-            return deepcopy(ov)
 
     def get_agent_override(self, agent_id: str) -> dict[str, Any] | None:
         aid = str(agent_id or "").strip().lower()
@@ -344,6 +467,7 @@ class AgentRegistry:
                 "version": self._state.get("version", 1),
                 "default_agent_id": self._state.get("default_agent_id", "antigravity"),
                 "proxy": self.get_proxy(),
+                "privacy": self.get_privacy(),
                 "custom_agents": self.list_custom_agents(include_secrets=False),
                 "overrides": deepcopy(self._state.get("overrides") or {}),
                 "probes": deepcopy(self._state.get("probes") or {}),

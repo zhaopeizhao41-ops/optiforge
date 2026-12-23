@@ -30,3 +30,14 @@ export async function getDesktopInfo() {
   if (!api?.getInfo) return null;
   return api.getInfo();
 }
+
+export async function getDesktopSessionToken() {
+  const fn = globalThis.window?.optiforgeDesktop?.getSessionToken;
+  if (typeof fn !== 'function') return null;
+  try {
+    const token = await fn();
+    return typeof token === 'string' && token.trim() ? token.trim() : null;
+  } catch {
+    return null;
+  }
+}

@@ -83,7 +83,7 @@ def _ensure_semi_apertures(optic: Any) -> None:
 
 def _op_tthi(optic: Any, surf1: int, surf2: int):
     """Total axial thickness across surfaces [surf1, surf2-1] (or [surf1] if equal)."""
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     start = int(surf1)
     end = int(surf2)
@@ -97,7 +97,7 @@ def _op_tthi(optic: Any, surf1: int, surf2: int):
 
 def _op_wfno(optic: Any, Hx: float = 0.0, Hy: float = 0.0, wavelength: str | float = "primary"):
     """Working F/# at (Hx, Hy) and wavelength."""
-    from optiland.utils import get_working_FNO, resolve_wavelength
+    from core.optics_kernel.utils import get_working_FNO, resolve_wavelength
 
     wl = resolve_wavelength(optic, wavelength)
     return get_working_FNO(optic, (float(Hx), float(Hy)), wl)
@@ -105,7 +105,7 @@ def _op_wfno(optic: Any, Hx: float = 0.0, Hy: float = 0.0, wavelength: str | flo
 
 def _op_dmva(optic: Any, surface_number: int):
     """Surface semi-aperture (mm) matching Zemax DMVA."""
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     _ensure_semi_apertures(optic)
     val = optic.surfaces[int(surface_number)].semi_aperture
@@ -120,7 +120,7 @@ def _op_strh(
     num_rays: int = 64,
 ):
     """Strehl ratio via ScalarFFTPSF."""
-    from optiland.psf.fft import ScalarFFTPSF
+    from core.optics_kernel.psf.fft import ScalarFFTPSF
 
     psf = ScalarFFTPSF(
         optic,
@@ -133,7 +133,7 @@ def _op_strh(
 
 def _op_axcl(optic: Any, wave1: int = 1, wave2: int = 2):
     """Paraxial axial focal shift between 1-based wavelengths wave1 and wave2."""
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     wls = optic.wavelengths.wavelengths
     if len(wls) < 2:
@@ -149,7 +149,7 @@ def _op_axcl(optic: Any, wave1: int = 1, wave2: int = 2):
 
 def _op_lacs(optic: Any, wave1: int = 1, wave2: int = 2, Hx: float = 0.0, Hy: float = 1.0):
     """Lateral chromatic aberration (chief ray y difference on image plane) between two wavelengths."""
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     wls = optic.wavelengths.wavelengths
     if len(wls) < 2:
@@ -163,7 +163,7 @@ def _op_lacs(optic: Any, wave1: int = 1, wave2: int = 2, Hx: float = 0.0, Hy: fl
 
 def _op_karow_z(optic: Any, surface_number: int):
     """Karow centering factor Z = |D1/R1 - D2/R2| for element starting at surface_number."""
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     _ensure_semi_apertures(optic)
     idx = int(surface_number)
@@ -181,7 +181,7 @@ def _op_karow_z(optic: Any, surface_number: int):
 
 def _op_et_ca_plus_1mm(optic: Any, surface_number: int):
     """Edge thickness (mm) evaluated at (clear_aperture_diameter + 1 mm) / 2."""
-    import optiland.backend as be
+    import core.optics_kernel.backend as be
 
     _ensure_semi_apertures(optic)
     idx = int(surface_number)
@@ -197,7 +197,7 @@ def _op_et_ca_plus_1mm(optic: Any, surface_number: int):
 
 def register_optiforge_operands() -> None:
     """Register OptiForge compatibility and DFM operands in Optiland's OperandRegistry."""
-    from optiland.optimization.operand.operand import operand_registry
+    from core.optics_kernel.optimization.operand.operand import operand_registry
 
     operands = {
         "TTHI": _op_tthi,
@@ -220,7 +220,7 @@ def make_skewed_thickness_distribution(bias: float = 0.7):
     toward the positive (thicker) tolerance limit so blanks can be re-polished
     rather than scrapped (AGENTS.md §C).
     """
-    from optiland.tolerancing.distributions import Distribution
+    from core.optics_kernel.tolerancing.distributions import Distribution
     import numpy as np
 
     if not 0.0 < bias < 1.0:

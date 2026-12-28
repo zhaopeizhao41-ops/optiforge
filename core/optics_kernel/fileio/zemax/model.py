@@ -43,6 +43,9 @@ class ZemaxDataModel:
     surfaces: dict[int, dict[str, Any]] = field(default_factory=dict)
     glass_catalogs: list[str] | None = None
     mode: str = "Sequential"
+    version_header: str | None = None
+    ray_aiming: str | None = None
+    mce_data: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the data model as a plain dictionary.

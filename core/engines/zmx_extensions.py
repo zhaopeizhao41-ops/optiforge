@@ -76,8 +76,19 @@ def register_zmx_grating_handler() -> None:
     _REGISTERED = True
 
 
-def save_zemax_extended(optic: Any, filepath: str, *, encoding: str = "utf-16") -> None:
-    """Export an Optiland ``Optic`` to ``.zmx`` with ``DGRATING`` support and UTF-16 LE default."""
+def save_zemax_extended(
+    optic: Any,
+    filepath: str,
+    *,
+    encoding: str = "utf-16",
+    surface_meta: Optional[dict[int, dict[str, Any]]] = None,
+    ray_aiming_mode: Optional[str] = None,
+    mce_data: Optional[dict[str, Any]] = None,
+    version_header: Optional[str] = None,
+) -> None:
+    """Export an Optiland ``Optic`` to ``.zmx`` with ``DGRATING``, ``VERS 231205``,
+    ``MEMA``/``COAT``/``RAIM``, and native Multi-Configuration Editor (``MNUM``) support.
+    """
     register_zmx_grating_handler()
     from core.optics_kernel.fileio.zemax.writer.encoder import ZemaxFileEncoder
     from core.optics_kernel.fileio.zemax.writer.formatter import OpticToZemaxConverter
@@ -91,9 +102,142 @@ def save_zemax_extended(optic: Any, filepath: str, *, encoding: str = "utf-16") 
             return super()._resolve_geometry_type(surface, output_idx)
 
     model = ExtendedOpticToZemaxConverter(optic).convert()
+    if version_header:
+        model.version_header = str(version_header)
+    if ray_aiming_mode:
+        model.ray_aiming = str(ray_aiming_mode)
+    if surface_meta:
+        # Map Optiland surface indices onto encoded model surface indices when no
+        # synthetic COORDBRK expansion shifted them, or by matching raw dict order.
+        if len(model.surfaces) == len(optic.surfaces):
+            for idx, meta in surface_meta.items():
+                if idx in model.surfaces and isinstance(meta, dict):
+                    if meta.get("mechanical_semi_diameter") is not None:
+                        model.surfaces[idx]["MEMA"] = float(meta["mechanical_semi_diameter"])
+                    if meta.get("coating"):
+                        model.surfaces[idx]["COAT"] = str(meta["coating"])
+    if mce_data and int(mce_data.get("n_configs", 1) or 1) > 1:
+        # Preserve MCE rows when surface indexing matches directly
+        if len(model.surfaces) == len(optic.surfaces):
+            model.mce_data = mce_data
+
     lines = ZemaxFileEncoder(model).encode()
     with open(filepath, "w", encoding=encoding) as fh:
-        fh.write("\n".join(lines))
+        fh.write("\r\n".join(lines) + "\r\n")
+
+
+def read_zmx_extended_metadata(filepath: str) -> dict[str, Any]:
+    """Extract OpticStudio metadata not captured by core Optiland's ZMX reader:
+    ``MEMA``, ``COAT``, ``COMM``, ``RAIM``, and native ``MNUM`` MCE blocks.
+    """
+    try:
+        raw = open(filepath, "rb").read()
+    except OSError:
+        return {"surface_meta": {}, "ray_aiming": None, "mce": None}
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="replace")
+    else:
+        text = raw.decode("latin-1", errors="replace")
+
+    surface_meta: dict[int, dict[str, Any]] = {}
+    ray_aiming: Optional[str] = None
+    cur_surf: Optional[int] = None
+    has_coordbrk = False
+    mce_n_configs = 1
+    mce_active = 1
+    mce_by_key: dict[tuple[str, int, int, int], dict[int, Any]] = {}
+    in_mce = False
+
+    _MCE_CODES = {"THIC", "CRVT", "RADI", "CONI", "SDIA", "GLSS", "APER", "WAVE", "XFIE", "YFIE", "PRAM", "TEMP"}
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        cmd = parts[0].upper()
+        if cmd == "SURF" and len(parts) >= 2:
+            in_mce = False
+            try:
+                cur_surf = int(parts[1])
+            except ValueError:
+                cur_surf = None
+        elif cmd == "TYPE" and len(parts) >= 2 and parts[1].upper() == "COORDBRK":
+            has_coordbrk = True
+        elif cmd == "RAIM" and len(parts) >= 3:
+            # RAIM <use_robust_or_legacy> <mode: 0=Off, 1=Paraxial, 2=Real> ...
+            mode_code = parts[2]
+            if mode_code == "2":
+                ray_aiming = "iterative"
+            elif mode_code == "1":
+                ray_aiming = "paraxial"
+        elif cur_surf is not None and not in_mce:
+            if cmd == "MEMA" and len(parts) >= 2:
+                try:
+                    val = float(parts[1])
+                    if val > 0:
+                        surface_meta.setdefault(cur_surf, {})["mechanical_semi_diameter"] = val
+                except ValueError:
+                    pass
+            elif cmd == "COAT" and len(parts) >= 2:
+                surface_meta.setdefault(cur_surf, {})["coating"] = line[len(parts[0]):].strip()
+            elif cmd == "COMM":
+                comm_txt = line[len(parts[0]):].strip()
+                if comm_txt:
+                    surface_meta.setdefault(cur_surf, {})["comment"] = comm_txt
+        if cmd == "MNUM" and len(parts) >= 2:
+            in_mce = True
+            cur_surf = None
+            try:
+                mce_n_configs = int(parts[1])
+                mce_active = int(parts[2]) if len(parts) >= 3 else 1
+            except ValueError:
+                mce_n_configs = 1
+        elif in_mce and cmd in _MCE_CODES and len(parts) >= 4:
+            try:
+                p1 = int(parts[1])
+                cfg = int(parts[2])
+                p2 = int(parts[5]) if len(parts) >= 6 else 0
+                p3 = int(parts[6]) if len(parts) >= 7 else 0
+                if cmd == "GLSS":
+                    # Quoted string value near end
+                    val_str = ""
+                    q1 = line.find('"')
+                    q2 = line.rfind('"')
+                    if q1 >= 0 and q2 > q1:
+                        val_str = line[q1 + 1 : q2]
+                    val: Any = val_str
+                else:
+                    val = float(parts[3])
+                mce_by_key.setdefault((cmd, p1, p2, p3), {})[cfg] = val
+            except ValueError:
+                pass
+
+    mce_out: Optional[dict[str, Any]] = None
+    if mce_n_configs > 1 and mce_by_key:
+        rows = []
+        for (code, p1, p2, p3), cfg_map in mce_by_key.items():
+            if len(cfg_map) == mce_n_configs:
+                rows.append({
+                    "type": code,
+                    "param1": p1,
+                    "param2": p2,
+                    "param3": p3,
+                    "values": [cfg_map[c] for c in range(1, mce_n_configs + 1)],
+                })
+        if rows:
+            mce_out = {
+                "n_configs": mce_n_configs,
+                "current_config": mce_active,
+                "rows": rows,
+            }
+
+    return {
+        "surface_meta": surface_meta,
+        "ray_aiming": ray_aiming,
+        "mce": mce_out,
+        "has_coordbrk": has_coordbrk,
+    }
 
 
 def _upgrade_optic_agf_materials(optic: Any, agf_dirs: Optional[Sequence[str]]) -> None:

@@ -1748,10 +1748,25 @@ def _autocad_safe_text_width(text: str, height: float, width_factor: float = 1.0
     return units * float(height) * float(width_factor)
 
 
+def _cjk_safe_dxf_style(text: str, style: str = "GB_NUM") -> str:
+    """Upgrade Latin-only ``GB_NUM`` style to ``GB_SONG`` whenever text contains CJK glyphs.
+
+    Prevents tofu-box (□□) rendering when Chinese prefixes/materials/notes are passed
+    through numeric dimension or table helpers.
+    """
+    if style == "GB_NUM" and any(
+        ("\u4e00" <= ch <= "\u9fff") or ("\u3000" <= ch <= "\u303f") or ("\uff00" <= ch <= "\uffef")
+        for ch in str(text)
+    ):
+        return "GB_SONG"
+    return style
+
+
 def _measure_dxf_text_width(text: str, height: float, style: str = "GB_NUM", language: str = "zh") -> float:
     """Measure rendered DXF text advance width using cached ezdxf font metrics with safe fallback."""
     if not text:
         return 0.0
+    eff_style = _cjk_safe_dxf_style(text, style)
     if EZDXF_AVAILABLE:
         try:
             if language == "en":
@@ -1759,7 +1774,7 @@ def _measure_dxf_text_width(text: str, height: float, style: str = "GB_NUM", lan
             else:
                 font_name = (
                     _pick_cad_font(["STSONG.TTF", "stsong.ttf", "simhei.ttf", "Deng.ttf"])
-                    if style in ("GB_SONG", "HZ_STYLE")
+                    if eff_style in ("GB_SONG", "HZ_STYLE")
                     else _pick_cad_font(["arial.ttf", "ARIAL.TTF", "simhei.ttf", "Deng.ttf"])
                 )
             return float(_get_ezdxf_font(font_name, round(float(height), 3)).text_width(text))
@@ -1923,9 +1938,10 @@ def _add_dxf_fitted_cell_text(
 ) -> Any:
     """Place table cell text sized for both TrueType and AutoCAD SHX fallback, applying native DXF width factor if needed."""
     txt = str(text)
+    eff_style = _cjk_safe_dxf_style(txt, style)
     h = _fit_cell_text_height(txt, max_w_mm, default_h, min_h=min_h)
-    safe_w = max(_measure_dxf_text_width(txt, h, style), _autocad_safe_text_width(txt, h, 1.0))
-    attrs: Dict[str, Any] = {"height": round(h, 3), "style": style, "layer": "6_TEXT"}
+    safe_w = max(_measure_dxf_text_width(txt, h, eff_style), _autocad_safe_text_width(txt, h, 1.0))
+    attrs: Dict[str, Any] = {"height": round(h, 3), "style": eff_style, "layer": "6_TEXT"}
     if safe_w > max_w_mm and safe_w > 1e-6:
         attrs["width"] = max(0.58, round((max_w_mm / safe_w) * 0.97, 3))
     if abs(rotation) > 1e-6:
@@ -2057,7 +2073,7 @@ def _dxf_centered_text(
             oblique=oblique,
         )
         return
-    attrs: Dict[str, Any] = {"height": height, "style": style, "layer": "6_TEXT"}
+    attrs: Dict[str, Any] = {"height": height, "style": _cjk_safe_dxf_style(text, style), "layer": "6_TEXT"}
     if rotation is not None:
         attrs["rotation"] = rotation
     if oblique is not None:
@@ -2618,11 +2634,14 @@ def _draw_dxf_chamfer_callout(
     h_main = 2.65
     h_tol = 1.55
 
-    w_pre = max(_measure_dxf_text_width(prefix, h_main, "GB_NUM", language=language), _autocad_safe_text_width(prefix, h_main))
+    pre_style = "GB_SONG" if any("\u4e00" <= ch <= "\u9fff" for ch in prefix) else "GB_NUM"
+    suf_style = "GB_SONG" if any("\u4e00" <= ch <= "\u9fff" for ch in suffix) else "GB_NUM"
+
+    w_pre = max(_measure_dxf_text_width(prefix, h_main, pre_style, language=language), _autocad_safe_text_width(prefix, h_main))
     w_top = max(_measure_dxf_text_width(tol_upper, h_tol, "GB_NUM", language=language), _autocad_safe_text_width(tol_upper, h_tol))
     w_bot = max(_measure_dxf_text_width(tol_lower, h_tol, "GB_NUM", language=language), _autocad_safe_text_width(tol_lower, h_tol))
     w_tol = max(w_top, w_bot)
-    w_suf = max(_measure_dxf_text_width(suffix, h_main, "GB_NUM", language=language), _autocad_safe_text_width(suffix, h_main))
+    w_suf = max(_measure_dxf_text_width(suffix, h_main, suf_style, language=language), _autocad_safe_text_width(suffix, h_main))
     has_tol = bool(tol_upper or tol_lower)
     gap_pre = (0.45 if language == "en" else 0.30) if has_tol else 0.0
     gap_post = (0.40 if language == "en" else 0.30) if has_tol else 0.0
@@ -2642,7 +2661,7 @@ def _draw_dxf_chamfer_callout(
     y_line = p2[1] + 0.75
     x_cur = cx - 0.5 * tot_w
 
-    msp.add_text(prefix, dxfattribs={"height": h_main, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+    msp.add_text(prefix, dxfattribs={"height": h_main, "style": pre_style, "layer": "6_TEXT"}).set_placement(
         (x_cur + 0.5 * w_pre, y_line), align=TextEntityAlignment.BOTTOM_CENTER
     )
     x_cur += w_pre + gap_pre
@@ -2660,7 +2679,7 @@ def _draw_dxf_chamfer_callout(
             )
         x_cur += w_tol + gap_post
 
-    msp.add_text(suffix, dxfattribs={"height": h_main, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+    msp.add_text(suffix, dxfattribs={"height": h_main, "style": suf_style, "layer": "6_TEXT"}).set_placement(
         (x_cur + 0.5 * w_suf, y_line), align=TextEntityAlignment.BOTTOM_CENTER
     )
 
@@ -2715,7 +2734,8 @@ def _draw_dxf_linear_dim_gbt(
         msp.add_line(pb, (xb + 4.8, y_dim), dxfattribs={"layer": "5_DIMENSION", "color": 3})
 
     txt_h = float(text_height)
-    est_text_w = max(_measure_dxf_text_width(text, txt_h, "GB_NUM"), _autocad_safe_text_width(text, txt_h, 1.0))
+    txt_style = _cjk_safe_dxf_style(text, "GB_NUM")
+    est_text_w = max(_measure_dxf_text_width(text, txt_h, txt_style), _autocad_safe_text_width(text, txt_h, 1.0))
     arrow_clear = 5.0 if not internal_arrows else 1.5
     sh_pad = 5.6 if not internal_arrows else 3.5
     if shoulder_side == "left":
@@ -2726,7 +2746,7 @@ def _draw_dxf_linear_dim_gbt(
         if x_end < start_sh:
             msp.add_line((x_end, y_dim), (start_sh, y_dim), dxfattribs={"layer": "5_DIMENSION", "color": 3})
         cx_txt = min(anchor_l - arrow_clear - 0.5 * est_text_w, 0.5 * (x_end + min(anchor_l, start_sh)))
-        msp.add_text(text, dxfattribs={"height": txt_h, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+        msp.add_text(text, dxfattribs={"height": txt_h, "style": txt_style, "layer": "6_TEXT"}).set_placement(
             (cx_txt, y_dim + 0.65), align=TextEntityAlignment.BOTTOM_CENTER
         )
     elif shoulder_side == "right":
@@ -2737,11 +2757,11 @@ def _draw_dxf_linear_dim_gbt(
         if x_end > start_sh:
             msp.add_line((start_sh, y_dim), (x_end, y_dim), dxfattribs={"layer": "5_DIMENSION", "color": 3})
         cx_txt = max(anchor_r + arrow_clear + 0.5 * est_text_w, 0.5 * (max(anchor_r, start_sh) + x_end))
-        msp.add_text(text, dxfattribs={"height": txt_h, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+        msp.add_text(text, dxfattribs={"height": txt_h, "style": txt_style, "layer": "6_TEXT"}).set_placement(
             (cx_txt, y_dim + 0.65), align=TextEntityAlignment.BOTTOM_CENTER
         )
     else:
-        msp.add_text(text, dxfattribs={"height": txt_h, "style": "GB_NUM", "layer": "6_TEXT"}).set_placement(
+        msp.add_text(text, dxfattribs={"height": txt_h, "style": txt_style, "layer": "6_TEXT"}).set_placement(
             (0.5 * (xa + xb), y_dim + 0.65), align=TextEntityAlignment.BOTTOM_CENTER
         )
 
@@ -5112,7 +5132,10 @@ def export_optical_plate_drawing(
     if "DASHED" not in doc.linetypes:
         doc.linetypes.add("DASHED", pattern=[5.0, 3.2, -1.8], description="Dashed __ __ __")
 
-    par_str = f'{parallelism_arcsec:g}"'
+    if parallelism_arcsec >= 60.0 and abs(parallelism_arcsec % 60.0) < 1e-6:
+        par_str = f"{parallelism_arcsec / 60.0:g}'"
+    else:
+        par_str = f'{parallelism_arcsec:g}"'
     d0_str = f"{ca_length_mm:g}×{ca_width_mm:g}"
 
     # Optical table & title block payload

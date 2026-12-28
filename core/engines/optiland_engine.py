@@ -32,6 +32,7 @@ from core.engines.base import (
 )
 from core.engines.zmx_extensions import (
     load_zemax_extended,
+    read_zmx_extended_metadata,
     save_zemax_extended,
 )
 from core.engines.optiland_operands import (
@@ -390,6 +391,38 @@ class OptilandEngine(OpticalEngine):
         self.material_provenance = {}
         self._surface_meta = {}
         self._mce.sync_base_optic()
+        if ext == ".zmx":
+            zmx_meta = read_zmx_extended_metadata(path)
+            n_loaded = len(self.optic.surfaces)
+            if not zmx_meta.get("has_coordbrk"):
+                for s_idx, sm in (zmx_meta.get("surface_meta") or {}).items():
+                    if 0 <= s_idx < n_loaded and isinstance(sm, dict):
+                        entry: Dict[str, Any] = {}
+                        if sm.get("mechanical_semi_diameter") is not None:
+                            entry["mechanical_semi_diameter"] = float(sm["mechanical_semi_diameter"])
+                        if sm.get("coating"):
+                            entry["coating"] = str(sm["coating"])
+                        if entry:
+                            self._surface_meta[s_idx] = entry
+                        if sm.get("comment") and not getattr(self.optic.surfaces[s_idx], "comment", ""):
+                            self.optic.surfaces[s_idx].comment = str(sm["comment"])
+            if zmx_meta.get("ray_aiming"):
+                self.set_ray_aiming(zmx_meta["ray_aiming"])
+            mce_meta = zmx_meta.get("mce")
+            if mce_meta and not zmx_meta.get("has_coordbrk"):
+                try:
+                    self._mce.setup(int(mce_meta["n_configs"]), reset=True)
+                    for row in mce_meta.get("rows") or []:
+                        self._mce.set_operand(
+                            row["type"],
+                            row["values"],
+                            param1=row.get("param1", 0),
+                            param2=row.get("param2", 0),
+                            param3=row.get("param3", 0),
+                        )
+                    self._mce.set_current_config(int(mce_meta.get("current_config", 1)))
+                except Exception:
+                    self._mce.sync_base_optic()
         return {
             "status": "success",
             "engine": "optiland",
@@ -407,7 +440,14 @@ class OptilandEngine(OpticalEngine):
             save_optiland_file(self.optic, path)
         elif ext == ".zmx":
             self._check_zmx_export_capability()
-            save_zemax_extended(self.optic, path, encoding="utf-16")
+            save_zemax_extended(
+                self.optic,
+                path,
+                encoding="utf-16",
+                surface_meta=self._surface_meta,
+                ray_aiming_mode=self.ray_aiming_mode,
+                mce_data=self._mce.get() if self._mce.n_configs > 1 else None,
+            )
         elif ext == ".seq":
             from core.optics_kernel.fileio import save_codev_file
 
@@ -735,9 +775,19 @@ class OptilandEngine(OpticalEngine):
                 semi_ap = getattr(surf, "semi_aperture", None)
                 semi_diameter = float(semi_ap) if semi_ap is not None else 0.0
                 stype_raw = str(getattr(surf, "surface_type", "standard") or "standard")
+                imodel = getattr(surf, "interaction_model", None)
+                if getattr(imodel, "interaction_type", None) == "thin_lens":
+                    stype_raw = "paraxial"
                 s_meta = self._surface_meta.get(i, {})
                 stype_disp = s_meta.get("explicit_type") or _OPTILAND_SURFACE_TO_ZEMAX.get(stype_raw, stype_raw)
                 params_out: Dict[str, Any] = {}
+                if getattr(imodel, "interaction_type", None) == "thin_lens":
+                    try:
+                        f_val = _scalar(imodel.f)
+                        params_out["focal_length"] = f_val
+                        params_out["f"] = f_val
+                    except Exception:
+                        pass
                 geom_coeffs = getattr(geom, "coefficients", None)
                 if geom_coeffs is not None:
                     try:
@@ -746,11 +796,21 @@ class OptilandEngine(OpticalEngine):
                         params_out["coefficients"] = [float(v) for v in be.to_numpy(geom_coeffs).reshape(-1)]
                     except Exception:
                         pass
+                if hasattr(geom, "grating_period"):
+                    try:
+                        gp = _scalar(geom.grating_period)
+                        params_out["grating_period"] = gp
+                        params_out["lines_per_um"] = (1.0 / gp) if (math.isfinite(gp) and gp > 0) else 0.0
+                        params_out["order"] = int(round(_scalar(getattr(geom, "grating_order", 1))))
+                        params_out["groove_orientation_angle"] = _scalar(getattr(geom, "groove_orientation_angle", 0.0))
+                    except Exception:
+                        pass
                 if "cb_params" in s_meta:
                     params_out.update(s_meta["cb_params"])
                 if "grating" in s_meta:
                     params_out.update(s_meta["grating"])
 
+                msd_val = s_meta.get("mechanical_semi_diameter")
                 surfaces_out.append(
                     {
                         "index": i,
@@ -759,7 +819,8 @@ class OptilandEngine(OpticalEngine):
                         "thickness": thickness,
                         "material": material,
                         "semi_diameter": semi_diameter,
-                        "mechanical_semi_diameter": s_meta.get("mechanical_semi_diameter"),
+                        "mechanical_semi_diameter": msd_val,
+                        "mech_semi_diameter": msd_val,
                         "coating": s_meta.get("coating", ""),
                         "radius_solve": s_meta.get("radius_solve", "Fixed"),
                         "thickness_solve": s_meta.get("thickness_solve", "Fixed"),
@@ -1101,13 +1162,27 @@ class OptilandEngine(OpticalEngine):
                         num_rays=max(12, min(32, wavefront_size // 4)),
                         distribution="hexapolar",
                     )
-                    rms_val = _scalar(opd.rms())
                     data = opd.get_data(coord, primary_wl)
-                    opd_valid = be.to_numpy(data.opd)[be.to_numpy(data.intensity) > 0]
-                    pv_val = float(opd_valid.max() - opd_valid.min()) if opd_valid.size else 0.0
+                    valid_int = be.to_numpy(data.intensity) > 0
+                    opd_valid = be.to_numpy(data.opd)[valid_int]
+                    if opd_valid.size:
+                        opd_mean = float(np.mean(opd_valid))
+                        opd_piston_removed = opd_valid - opd_mean
+                        rms_val = float(np.sqrt(np.mean(opd_piston_removed ** 2)))
+                        pv_val = float(opd_valid.max() - opd_valid.min())
+                        try:
+                            opd_pt = be.to_numpy(OPD.fit_and_remove_tilt(data, remove_piston=True))[valid_int]
+                            rms_pt_val = float(np.sqrt(np.mean(opd_pt ** 2)))
+                        except Exception:
+                            rms_pt_val = rms_val
+                    else:
+                        opd_mean = 0.0
+                        rms_val = 0.0
+                        pv_val = 0.0
+                        rms_pt_val = 0.0
                     strehl = math.exp(-((2.0 * math.pi * rms_val) ** 2))
                     opd_map = opd.generate_opd_map(num_points=grid_n)
-                    z_grid = np.asarray(opd_map["z"], dtype=float)
+                    z_grid = np.asarray(opd_map["z"], dtype=float) - opd_mean
                     ny_g, nx_g = int(z_grid.shape[0]), int(z_grid.shape[1])
                     grid_vals = [
                         [None if not math.isfinite(float(v)) else float(v) for v in row]
@@ -1129,6 +1204,7 @@ class OptilandEngine(OpticalEngine):
                                 "valid_mask": valid_mask,
                                 "valid_count": valid_count,
                                 "rms_waves": rms_val,
+                                "rms_waves_tilt_removed": rms_pt_val,
                                 "pv_waves": pv_val,
                                 "strehl_estimate": strehl,
                                 "strehl_small_aberration": bool(rms_val <= 0.1),
@@ -1742,6 +1818,8 @@ class OptilandEngine(OpticalEngine):
         compensators: Optional[List[int]] = None,
         *,
         tolerance_table: Optional[Dict[str, Any]] = None,
+        grade: Optional[str] = None,
+        fields: Optional[List[int]] = None,
         seed: Optional[int] = 42,
         skewed_thickness: bool = True,
         run_inverse: bool = True,
@@ -1750,15 +1828,23 @@ class OptilandEngine(OpticalEngine):
         from core.optics_kernel.tolerancing import InverseSensitivity, SensitivityAnalysis, Tolerancing
         from core.optics_kernel.tolerancing.monte_carlo import MonteCarlo
 
+        # Standard factory tier presets (aligned with real optical shop capability):
+        # - T1 / high-precision: ±0.015 mm CT, ±0.010 mm decenter, ±0.017 deg (1') tilt
+        # - T2 / precision (default): ±0.030 mm CT, ±0.025 mm decenter, ±0.033 deg (2') tilt
+        # - T3 / commercial: ±0.060 mm CT, ±0.050 mm decenter, ±0.050 deg (3') tilt
+        tier_presets: Dict[str, Dict[str, float]] = {
+            "t1": {"radius": 0.02, "thickness": 0.015, "surface_tilt": 0.017, "surface_decenter": 0.010},
+            "high-precision": {"radius": 0.02, "thickness": 0.015, "surface_tilt": 0.017, "surface_decenter": 0.010},
+            "t2": {"radius": 0.05, "thickness": 0.030, "surface_tilt": 0.033, "surface_decenter": 0.025},
+            "precision": {"radius": 0.05, "thickness": 0.030, "surface_tilt": 0.033, "surface_decenter": 0.025},
+            "t3": {"radius": 0.10, "thickness": 0.060, "surface_tilt": 0.050, "surface_decenter": 0.050},
+            "commercial": {"radius": 0.10, "thickness": 0.060, "surface_tilt": 0.050, "surface_decenter": 0.050},
+        }
+        grade_key = (grade or "precision").strip().lower().replace("_", "-")
+        default_preset = tier_presets.get(grade_key, tier_presets["precision"])
+
         tol = Tolerancing(self.optic)
-        table = deepcopy(
-            tolerance_table
-            or {
-                "radius": 0.05,
-                "thickness": 0.03,
-                "surface_tilt": 0.03,
-            }
-        )
+        table = deepcopy(tolerance_table or default_preset)
         if skewed_thickness and "thickness" in table:
             entry = table["thickness"]
             dist = make_skewed_thickness_distribution(bias=0.7)
@@ -1767,78 +1853,145 @@ class OptilandEngine(OpticalEngine):
             elif isinstance(entry, dict) and "distribution" not in entry:
                 table["thickness"] = {**entry, "distribution": dist}
 
+        # Filter out keys unsupported by add_default_tolerances gracefully, adding
+        # surface decenter explicitly when requested so off-axis decenter coma is tested.
+        decenter_spec = table.pop("surface_decenter", None)
         tol.add_default_tolerances(table)
+        if decenter_spec is not None:
+            dec_lim = float(decenter_spec["limit"]) if isinstance(decenter_spec, dict) else float(decenter_spec)
+            for s_idx in range(1, len(self.optic.surfaces) - 1):
+                surf = self.optic.surfaces[s_idx]
+                if getattr(surf, "is_stop", False):
+                    continue
+                try:
+                    tol.add_tolerance("surface_decenter", limit=dec_lim, surface_number=s_idx, axis="x")
+                    tol.add_tolerance("surface_decenter", limit=dec_lim, surface_number=s_idx, axis="y")
+                except Exception:
+                    break
         tol.add_compensator("quick_focus")
 
         op_key = "rms_wavefront" if "wave" in criterion.lower() else "rms_spot_size"
-        op_kwargs: Dict[str, Any] = {
-            "optic": self.optic,
-            "Hx": 0.0,
-            "Hy": 0.0,
-            "num_rays": 6,
-            "wavelength": float(self.optic.primary_wavelength),
-        }
-        if op_key == "rms_spot_size":
-            op_kwargs["surface_number"] = -1
-        tol.add_operand(operand_type=op_key, input_data=op_kwargs)
+        # Evaluate across on-axis AND off-axis/edge fields (on-axis alone is blind to
+        # element decenter coma!). Cap at up to 3 representative fields (center, mid, edge)
+        # unless caller specifies explicit field indices.
+        field_coords = list(self.optic.fields.get_field_coords() or [(0.0, 0.0)])
+        if fields is not None:
+            eval_indices = [i for i in fields if 1 <= int(i) <= len(field_coords)]
+        elif len(field_coords) <= 3:
+            eval_indices = list(range(1, len(field_coords) + 1))
+        else:
+            eval_indices = [1, (len(field_coords) + 1) // 2, len(field_coords)]
+        if not eval_indices:
+            eval_indices = [1]
+
+        evaluated_fields: List[Dict[str, Any]] = []
+        for f_idx in eval_indices:
+            hx, hy = field_coords[f_idx - 1]
+            op_kwargs: Dict[str, Any] = {
+                "optic": self.optic,
+                "Hx": float(hx),
+                "Hy": float(hy),
+                "num_rays": 6,
+                "wavelength": float(self.optic.primary_wavelength),
+            }
+            if op_key == "rms_spot_size":
+                op_kwargs["surface_number"] = -1
+            tol.add_operand(operand_type=op_key, input_data=op_kwargs)
+            evaluated_fields.append({"field_index": int(f_idx), "hx": float(hx), "hy": float(hy)})
 
         all_perturbations = list(tol.perturbations)
         chunk_size = 6
-        nominal_val: Optional[float] = None
-        rss_sq_sum = 0.0
-        rss_nan = False
+        n_ops = len(evaluated_fields)
+        nominal_vals: List[Optional[float]] = [None] * n_ops
+        rss_sq_sums: List[float] = [0.0] * n_ops
+        rss_nans: List[bool] = [False] * n_ops
         try:
             for start in range(0, len(all_perturbations), chunk_size):
                 tol.perturbations = all_perturbations[start : start + chunk_size]
                 sens = SensitivityAnalysis(tol)
                 sens.run()
                 rss_df = sens.rss_estimate()
-                chunk_nom = float(rss_df["nominal"].iloc[0])
-                chunk_rss_change = float(rss_df["rss_change"].iloc[0])
-                if nominal_val is None:
-                    nominal_val = chunk_nom
-                if math.isfinite(chunk_rss_change):
-                    rss_sq_sum += chunk_rss_change ** 2
-                else:
-                    rss_nan = True
+                for op_i in range(min(n_ops, len(rss_df))):
+                    chunk_nom = float(rss_df["nominal"].iloc[op_i])
+                    chunk_rss_change = float(rss_df["rss_change"].iloc[op_i])
+                    if nominal_vals[op_i] is None:
+                        nominal_vals[op_i] = chunk_nom
+                    if math.isfinite(chunk_rss_change):
+                        rss_sq_sums[op_i] += chunk_rss_change ** 2
+                    else:
+                        rss_nans[op_i] = True
         finally:
             tol.perturbations = all_perturbations
 
-        if nominal_val is None:
-            nominal_val = float("nan")
-        rss_val = float("nan") if rss_nan else (nominal_val + math.sqrt(rss_sq_sum))
+        finite_noms = [v for v in nominal_vals if v is not None and math.isfinite(v)]
+        nominal_val = max(finite_noms) if finite_noms else float("nan")
+        per_field_rss = [
+            float("nan") if (rss_nans[i] or nominal_vals[i] is None) else (nominal_vals[i] + math.sqrt(rss_sq_sums[i]))
+            for i in range(n_ops)
+        ]
+        finite_rss = [v for v in per_field_rss if math.isfinite(v)]
+        rss_val = max(finite_rss) if finite_rss else float("nan")
 
         inverse_rows: List[Dict[str, Any]] = []
         if run_inverse:
             allowed_delta = float(max_change if max_change is not None else max(abs(nominal_val) * 0.25, 0.005))
-            inv = InverseSensitivity(tol, max_change={0: allowed_delta}, max_factor=20.0)
+            inv = InverseSensitivity(tol, max_change={i: allowed_delta for i in range(n_ops)}, max_factor=20.0)
             inv.run()
             inverse_rows = inv.get_results().to_dict(orient="records")
 
         mc = MonteCarlo(tol)
         mc.run(num_iterations=int(num_trials), seed=seed)
-        op_col = mc.operand_names[0]
-        mc_series = mc.get_results()[op_col].astype(float)
-        pct_df = mc.percentiles(q=(50, 90, 98))
-        yield_frac = mc.yield_fraction({0: ("<=", max(nominal_val * 2.0, nominal_val + 0.01))})
+        mc_df = mc.get_results()
+        op_cols = list(mc.operand_names[:n_ops])
+        # Worst-across-evaluated-fields per Monte Carlo trial (prevents on-axis blindness)
+        mc_worst_field = mc_df[op_cols].astype(float).max(axis=1)
+        pct_vals = {
+            str(q): float(mc_worst_field.quantile(q / 100.0))
+            for q in (50, 90, 98)
+        }
+        yield_thresh = max(nominal_val * 2.0, nominal_val + 0.01) if math.isfinite(nominal_val) else float("inf")
+        yield_frac = float((mc_worst_field <= yield_thresh).mean()) if len(mc_worst_field) else 0.0
+
+        per_field_summary = []
+        for i, f_info in enumerate(evaluated_fields):
+            col_s = mc_df[op_cols[i]].astype(float)
+            per_field_summary.append(
+                {
+                    **f_info,
+                    "nominal": round(nominal_vals[i], 6) if (nominal_vals[i] is not None and math.isfinite(nominal_vals[i])) else None,
+                    "rss_estimate": round(per_field_rss[i], 6) if math.isfinite(per_field_rss[i]) else None,
+                    "mc_mean": round(float(col_s.mean()), 6),
+                    "mc_p90": round(float(col_s.quantile(0.90)), 6),
+                    "mc_worst": round(float(col_s.max()), 6),
+                }
+            )
 
         return json_safe(
             {
                 "status": "success",
                 "engine": "optiland",
                 "criterion": op_key,
+                "tolerance_grade": grade_key,
                 "num_trials": int(num_trials),
                 "tolerance_count": len(all_perturbations),
                 "skewed_thickness": bool(skewed_thickness),
+                "fields_evaluated": evaluated_fields,
+                "per_field": per_field_summary,
                 "nominal_performance": round(nominal_val, 6) if math.isfinite(nominal_val) else None,
                 "rss_estimate": round(rss_val, 6) if math.isfinite(rss_val) else None,
-                "mean_performance": round(float(mc_series.mean()), 6),
-                "std_performance": round(float(mc_series.std(ddof=0)), 6),
-                "best_performance": round(float(mc_series.min()), 6),
-                "worst_performance": round(float(mc_series.max()), 6),
-                "yield_percent": round(float(yield_frac) * 100.0, 2),
-                "percentiles": {str(idx): float(pct_df.loc[idx, op_col]) for idx in pct_df.index},
+                "mean_performance": round(float(mc_worst_field.mean()), 6),
+                "std_performance": round(float(mc_worst_field.std(ddof=0)), 6),
+                "best_performance": round(float(mc_worst_field.min()), 6),
+                "worst_performance": round(float(mc_worst_field.max()), 6),
+                "yield_percent": round(yield_frac * 100.0, 2),
+                "percentiles": pct_vals,
                 "inverse_sensitivity": inverse_rows,
+                "provenance": {
+                    "source_filepath": self.current_filepath,
+                    "tolerance_grade": grade_key,
+                    "skewed_thickness": bool(skewed_thickness),
+                    "fields_evaluated": [f["field_index"] for f in evaluated_fields],
+                },
             }
         )
 
@@ -2117,6 +2270,24 @@ class OptilandEngine(OpticalEngine):
 
         new_optic = Optic(name=self.optic.name or "FoldedDesign")
         new_prov: Dict[int, Dict[str, Any]] = {}
+        new_meta: Dict[int, Dict[str, Any]] = {}
+
+        def _attach_surface_type_params(add_dict: Dict[str, Any], surf_dict: Dict[str, Any]) -> None:
+            opt_t = add_dict["surface_type"]
+            p = surf_dict.get("params") or {}
+            if opt_t == "paraxial":
+                add_dict.pop("radius", None)
+                add_dict.pop("conic", None)
+                add_dict["f"] = float(p.get("focal_length", p.get("f", 100.0)))
+            elif opt_t in {"even_asphere", "odd_asphere"}:
+                if "coefficients" in p:
+                    add_dict["coefficients"] = list(p["coefficients"])
+            elif opt_t == "grating":
+                lpu = float(p.get("lines_per_um", 0.0))
+                gp = float(p.get("grating_period", (1.0 / lpu) if lpu > 0 else float("inf")))
+                add_dict["grating_period"] = gp
+                add_dict["grating_order"] = int(p.get("order", p.get("grating_order", 1)))
+                add_dict["groove_orientation_angle"] = float(p.get("groove_orientation_angle", 0.0))
 
         # Surfaces before insert_at keep straight +z geometry
         z_cursor = 0.0
@@ -2125,6 +2296,8 @@ class OptilandEngine(OpticalEngine):
             mat_spec, prov = self._resolve_material(s["material"])
             out_i = i
             new_prov[out_i] = prov
+            if i in self._surface_meta:
+                new_meta[out_i] = deepcopy(self._surface_meta[i])
             t_val = d_before if i == idx - 1 else s["thickness"]
             add_kw: Dict[str, Any] = {
                 "index": out_i,
@@ -2136,6 +2309,7 @@ class OptilandEngine(OpticalEngine):
                 "is_stop": bool(s["is_stop"]),
                 "comment": s.get("comment", ""),
             }
+            _attach_surface_type_params(add_kw, s)
             if s.get("semi_diameter", 0.0) > 0:
                 add_kw["aperture"] = 2.0 * float(s["semi_diameter"])
             new_optic.surfaces.add(**add_kw)
@@ -2168,6 +2342,8 @@ class OptilandEngine(OpticalEngine):
             out_j = j + out_offset
             mat_spec, prov = self._resolve_material(s["material"])
             new_prov[out_j] = prov
+            if j in self._surface_meta:
+                new_meta[out_j] = deepcopy(self._surface_meta[j])
             gx = mirror_pos[0] + dist_along_leg * d_out[0]
             gy = mirror_pos[1] + dist_along_leg * d_out[1]
             gz = mirror_pos[2] + dist_along_leg * d_out[2]
@@ -2186,6 +2362,7 @@ class OptilandEngine(OpticalEngine):
                 "is_stop": bool(s["is_stop"]),
                 "comment": s.get("comment", ""),
             }
+            _attach_surface_type_params(add_kw, s)
             if s.get("semi_diameter", 0.0) > 0:
                 add_kw["aperture"] = 2.0 * float(s["semi_diameter"])
             new_optic.surfaces.add(**add_kw)
@@ -2220,6 +2397,7 @@ class OptilandEngine(OpticalEngine):
 
         self.optic = new_optic
         self.material_provenance = new_prov
+        self._surface_meta = new_meta
         self.ray_aiming_mode = aim_mode
         self._mce.sync_base_optic()
         return {
@@ -2722,6 +2900,7 @@ class OptilandEngine(OpticalEngine):
         fields: Optional[List[int]] = None,
         *,
         field_index: Optional[int] = None,
+        wavelength_index: Optional[int] = None,
         config: Optional[int] = None,
     ) -> Dict[str, Any]:
         eff_fields = [int(field_index)] if field_index is not None else fields
@@ -3321,12 +3500,20 @@ class OptilandEngine(OpticalEngine):
             project = get_active_project_name()
             proposal = get_current_design_proposal()
             if proposal.get("user_confirmed_to_simulate") is not True:
-                return {
+                err = {
                     "status": "error",
                     "code": "PROPOSAL_NOT_CONFIRMED",
                     "message": "Register and confirm a design proposal before simulation.",
                     "active_project": project,
                 }
+                if engine.model_project and engine.model_project != project:
+                    err["model_project"] = engine.model_project
+                    err["hint"] = (
+                        f"Active project switched to '{project}' (possibly by a concurrent session), "
+                        f"while loaded model belongs to '{engine.model_project}'. "
+                        f"Call zemax_set_project('{engine.model_project}') to restore context."
+                    )
+                return err
             return None
 
         def _guarded_mutation(fn, *, sets_project: bool = False):

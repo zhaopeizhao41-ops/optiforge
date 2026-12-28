@@ -94,6 +94,60 @@ class OpticalPlateDrawingTests(unittest.TestCase):
             self.assertEqual(res["text_overlaps"], [])
             self.assertTrue(os.path.isfile(res["dxf_file"]))
 
+    def test_dichroic_plate_hk9l_arcmin_parallelism(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res = export_optical_plate_drawing(
+                output_dir=tmp_dir,
+                drawing_code="DM745-01",
+                drawing_name="45° 长波通二向色镜\n(745LP · 38×52×3)",
+                length_mm=52.0,
+                width_mm=38.0,
+                thickness_mm=3.0,
+                ca_length_mm=47.0,
+                ca_width_mm=33.0,
+                length_tol="0/-0.20",
+                width_tol="0/-0.20",
+                thickness_tol="±0.15",
+                chamfer_mm=0.3,
+                chamfer_tol_upper="+0.3",
+                chamfer_tol_lower="0",
+                material="H-K9L",
+                density_g_cm3=2.51,
+                n_fringe="2",
+                delta_n_fringe="0.5",
+                surface_defect_b="IV",
+                parallelism_arcsec=180.0,
+                rim_roughness="1.6",
+                drawing_standard="GB/T 13323",
+                language="zh",
+                export_pdf=False,
+            )
+            self.assertEqual(res["status"], "success")
+            self.assertTrue(res["passed_all_gates"], (res["collision_audit"], res["text_overlaps"]))
+            self.assertTrue(14.3 <= res["mass_g"] <= 15.2)
+            doc = ezdxf.readfile(res["dxf_file"])
+            texts = [
+                (e.dxf.text if e.dxftype() == "TEXT" else e.plain_text()).strip()
+                for e in doc.modelspace()
+                if e.dxftype() in ("TEXT", "MTEXT")
+            ]
+            self.assertIn("3'", texts)
+            self.assertNotIn('180"', texts)
+            self.assertIn("H-K9L", texts)
+
+    def test_cjk_latin_only_font_gate_catches_tofu_boxes(self):
+        from tests.dxf_audit_helpers import audit_dxf_drawing_collisions
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bad_dxf = os.path.join(tmp_dir, "bad_cjk.dxf")
+            doc = ezdxf.new("R2010")
+            doc.styles.add("LATIN_ONLY", font="arial.ttf")
+            doc.modelspace().add_text("全周0.3", dxfattribs={"height": 2.6, "style": "LATIN_ONLY", "layer": "6_TEXT"})
+            doc.saveas(bad_dxf)
+            audit = audit_dxf_drawing_collisions(bad_dxf)
+            self.assertEqual(audit["status"], "fail")
+            self.assertTrue(any(i["type"] == "cjk_latin_only_font" for i in audit["issues"]))
+
     def test_optical_plate_invalid_ca_rejected(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             with self.assertRaises(ValueError):

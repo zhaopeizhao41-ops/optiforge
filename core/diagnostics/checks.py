@@ -316,24 +316,83 @@ def check_manufacturability(model: Dict[str, Any]) -> List[Diagnostic]:
                 )
             )
 
-        # Karow centering factor Z = |D1/R1 - D2/R2|
-        d1 = 2.0 * (sd1 if (math.isfinite(sd1) and sd1 > 0) else semi)
-        d2 = 2.0 * (sd2 if (math.isfinite(sd2) and sd2 > 0) else semi)
-        karow = _RULES.karow_factor(d1, r1, d2, r2)
-        if karow < _RULES.KAROW_SELF_CENTER_MIN:
-            findings.append(
-                Diagnostic(
-                    code="OFG008",
-                    severity=Severity.WARNING,
-                    gate="manufacturability",
-                    surface_index=idx,
-                    message=(
-                        f"Surface {idx} ({material}) Karow factor Z = |D1/R1 - D2/R2| = {karow:.2f} < "
-                        f"{_RULES.KAROW_SELF_CENTER_MIN}: cannot self-center in a bell chuck."
-                    ),
-                    fix="Bend the element away from concentric radii or split the power.",
+        # Full mechanical-OD (MEMA) continuous-convex-sphere check: convex faces must NEVER
+        # be truncated with a flat step ("凸面严禁破面做台阶"), so sag must stay valid and ET > 0 at MEMA.
+        msd1 = _finite(surf.get("mech_semi_diameter") if surf.get("mech_semi_diameter") is not None else surf.get("mechanical_semi_diameter"))
+        msd2 = _finite(nxt.get("mech_semi_diameter") if nxt.get("mech_semi_diameter") is not None else nxt.get("mechanical_semi_diameter"))
+        mech_cands = [v for v in (msd1, msd2) if math.isfinite(v) and v > 0]
+        if mech_cands:
+            mech_sd = max(mech_cands)
+            y_f_rim = sd1 if (math.isfinite(sd1) and sd1 > 0 and r1 < -1e-9 and sd1 < mech_sd - 0.05) else mech_sd
+            y_r_rim = sd2 if (math.isfinite(sd2) and sd2 > 0 and r2 > 1e-9 and sd2 < mech_sd - 0.05) else mech_sd
+            f_over = math.isfinite(r1) and r1 != 0 and abs(y_f_rim) >= abs(r1)
+            r_over = math.isfinite(r2) and r2 != 0 and abs(y_r_rim) >= abs(r2)
+            if f_over or r_over:
+                findings.append(
+                    Diagnostic(
+                        code="OFG008",
+                        severity=Severity.CRITICAL,
+                        gate="manufacturability",
+                        surface_index=idx,
+                        message=(
+                            f"Surface {idx} ({material}) curvature exceeds hemisphere at mechanical OD "
+                            f"(r={mech_sd:.2f} mm), which would force a prohibited convex step or untestable bowl."
+                        ),
+                        fix="Increase |R| > mechanical semi-diameter or reduce mechanical OD.",
+                    )
                 )
-            )
+            elif mech_sd >= semi - 1e-4:
+                et_mech = ct - surface_sag(r1, y_f_rim) + (surface_sag(r2, y_r_rim) if math.isfinite(r2) else 0.0)
+                if et_mech <= 0.0:
+                    findings.append(
+                        Diagnostic(
+                            code="OFG008",
+                            severity=Severity.CRITICAL,
+                            gate="manufacturability",
+                            surface_index=idx,
+                            message=(
+                                f"Surface {idx} ({material}) continuous-sphere edge thickness at mechanical OD "
+                                f"(r={mech_sd:.2f} mm) is {et_mech:.3f} mm <= 0 (would force prohibited convex step)."
+                            ),
+                            fix="Increase center thickness or flatten the convex radii so full-OD ET >= 1.2 mm without a convex step.",
+                        )
+                    )
+                elif et_mech < _RULES.MIN_EDGE_THICKNESS_MM:
+                    findings.append(
+                        Diagnostic(
+                            code="OFG008",
+                            severity=Severity.WARNING,
+                            gate="manufacturability",
+                            surface_index=idx,
+                            message=(
+                                f"Surface {idx} ({material}) continuous-sphere edge thickness at mechanical OD "
+                                f"(r={mech_sd:.2f} mm) is {et_mech:.2f} mm < {_RULES.MIN_EDGE_THICKNESS_MM} mm."
+                            ),
+                            fix="Increase center thickness so full-OD ET >= 1.2 mm with zero convex flat-land step.",
+                        )
+                    )
+
+        # Karow centering factor Z = |D1/R1 - D2/R2| (applies to powered spherical lenses only;
+        # plano-parallel windows/filters have R1=R2=inf and are lapped flat, not bell-chuck centered).
+        is_plano_plate = (not math.isfinite(r1) or abs(r1) < 1e-9) and (not math.isfinite(r2) or abs(r2) < 1e-9)
+        if not is_plano_plate:
+            d1 = 2.0 * (sd1 if (math.isfinite(sd1) and sd1 > 0) else semi)
+            d2 = 2.0 * (sd2 if (math.isfinite(sd2) and sd2 > 0) else semi)
+            karow = _RULES.karow_factor(d1, r1, d2, r2)
+            if karow < _RULES.KAROW_SELF_CENTER_MIN:
+                findings.append(
+                    Diagnostic(
+                        code="OFG008",
+                        severity=Severity.WARNING,
+                        gate="manufacturability",
+                        surface_index=idx,
+                        message=(
+                            f"Surface {idx} ({material}) Karow factor Z = |D1/R1 - D2/R2| = {karow:.2f} < "
+                            f"{_RULES.KAROW_SELF_CENTER_MIN}: cannot self-center in a bell chuck."
+                        ),
+                        fix="Bend the element away from concentric radii or split the power.",
+                    )
+                )
 
         # Concentricity margin for same-sign radii
         margin = _RULES.concentricity_margin(r1, r2, ct)

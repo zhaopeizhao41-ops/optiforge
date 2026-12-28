@@ -78,12 +78,12 @@ def validate_structure_diagram(value):
     last = len(nodes) - 1
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
-            _fail("结构示意节点必须是对象")
+            _fail('结构示意节点必须是对象，例如 {"kind": "lens_group", "label": "前组", "element_count": 2}')
         if set(node) - NODE_KEYS:
-            _fail("结构示意节点包含未知字段")
+            _fail(f"结构示意节点包含未知字段（允许字段：{', '.join(sorted(NODE_KEYS))}）")
         kind = node.get("kind")
         if kind not in KINDS:
-            _fail("结构示意节点类型不受支持")
+            _fail(f"结构示意节点类型不受支持（允许类型：{'|'.join(KINDS)}）")
         label = node.get("label")
         if not isinstance(label, str) or not label.strip():
             _fail("结构示意节点必须有名称")
@@ -100,7 +100,7 @@ def validate_structure_diagram(value):
         if "element_count" in node:
             element_count = node["element_count"]
             if kind != "lens_group":
-                _fail("只有透镜组可以标注镜片数量")
+                _fail('只有透镜组（kind="lens_group"）可以标注镜片数量 element_count；其他节点请用 note 字段说明')
             if not _is_int(element_count):
                 _fail("镜片数量必须是整数")
             if not 1 <= element_count <= MAX_ELEMENT_COUNT:

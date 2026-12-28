@@ -295,11 +295,11 @@ class OpticalRuleCheck:
                         "fix": f"Increase edge thickness using MNEG operand (target >= {self.MIN_GLASS_EDGE_THICKNESS} mm)."
                     })
 
-                msd_f = surf.get("mech_semi_diameter")
-                msd_r = next_surf.get("mech_semi_diameter")
+                msd_f = surf.get("mech_semi_diameter") if surf.get("mech_semi_diameter") is not None else surf.get("mechanical_semi_diameter")
+                msd_r = next_surf.get("mech_semi_diameter") if next_surf.get("mech_semi_diameter") is not None else next_surf.get("mechanical_semi_diameter")
                 sd_f = surf.get("semi_diameter", 0.0)
                 sd_r = next_surf.get("semi_diameter", 0.0)
-                mech_cands = [float(v) for v in (msd_f, msd_r) if v is not None]
+                mech_cands = [float(v) for v in (msd_f, msd_r) if v is not None and float(v) > 0]
                 mech_sd = max(mech_cands) if mech_cands else None
                 if mech_sd is not None and mech_sd > semi_dia + 1e-4:
                     margins = []
@@ -334,11 +334,25 @@ class OpticalRuleCheck:
                             "fix": "Confirm spacer/retaining-ring radial contact width >= 0.50 mm.",
                         })
                 if mech_sd is not None and mech_sd >= semi_dia - 1e-4:
+                    # Concave faces may carry an outer flat land starting at sd_f/sd_r;
+                    # convex faces MUST remain continuous spherical arcs all the way to mech_sd
+                    # (zero convex step / no broken sphere).
                     y_f_rim = sd_f if (r1 < -1e-9 and sd_f < mech_sd - 0.05) else mech_sd
                     y_r_rim = sd_r if (r2 > 1e-9 and sd_r < mech_sd - 0.05) else mech_sd
                     f_ok = (not math.isfinite(r1) or r1 == 0 or abs(y_f_rim) < abs(r1))
                     r_ok = (not math.isfinite(r2) or r2 == 0 or abs(y_r_rim) < abs(r2))
-                    if f_ok and r_ok:
+                    if not (f_ok and r_ok):
+                        findings.append({
+                            "level": "CRITICAL",
+                            "rule": "Hyper-Hemispherical at Mechanical OD (Prohibited Convex Step)",
+                            "surface": surf.get("index"),
+                            "message": (
+                                f"Surface {surf.get('index')} ({material}) radius cannot span continuously to "
+                                f"mechanical rim r={mech_sd:.2f} mm without exceeding hemisphere or forcing a prohibited convex step."
+                            ),
+                            "fix": "Increase |R| beyond mechanical semi-diameter or reduce MechanicalSemiDiameter.",
+                        })
+                    else:
                         et_mech = thickness - self.surface_sag_mm(r1, y_f_rim) + self.surface_sag_mm(r2, y_r_rim)
                         if et_mech <= 0.0:
                             findings.append({
@@ -360,7 +374,7 @@ class OpticalRuleCheck:
                                     f"Surface {surf.get('index')} ({material}) edge thickness at mechanical "
                                     f"rim (r={mech_sd:.2f} mm) is {et_mech:.3f} mm < {self.MIN_EDGE_THICKNESS_MM:.1f} mm."
                                 ),
-                                "fix": "Increase center thickness or protective flat-land clearance.",
+                                "fix": "Increase center thickness or flatten convex faces (zero convex step).",
                             })
 
                 if dia > 0 and (thickness / dia) < self.MIN_ASPECT_RATIO:
@@ -394,12 +408,14 @@ class OpticalRuleCheck:
                         })
 
                 # Karow centering factor: can the element self-center in a bell chuck?
+                # Skip plano-parallel plates (filters/windows with R1=R2=inf), which are lapped flat.
+                is_plano_plate = (not math.isfinite(r1) or abs(r1) < 1e-9) and (not math.isfinite(r2) or abs(r2) < 1e-9)
                 sd_f_k = surf.get("semi_diameter", 0.0)
                 sd_r_k = next_surf.get("semi_diameter", 0.0)
                 surf_semi_for_karow = max(sd_f_k, sd_r_k)
                 d_f = 2.0 * (sd_f_k if sd_f_k > 0 else surf_semi_for_karow)
                 d_r = 2.0 * (sd_r_k if sd_r_k > 0 else surf_semi_for_karow)
-                if d_f > 0 or d_r > 0:
+                if not is_plano_plate and (d_f > 0 or d_r > 0):
                     karow = self.karow_factor(d_f, r1, d_r, r2)
                     if karow < self.KAROW_SELF_CENTER_MIN:
                         findings.append({
@@ -421,34 +437,40 @@ class OpticalRuleCheck:
                         "fix": "Make the radii less concentric (change one radius) or relax the centering tolerance class."
                     })
 
-                # Test plate steepness ratio check: |R| / Semi-Diameter >= 1.2
-                surf_semi = surf.get("semi_diameter", 0.0)
-                if abs(r1) > 1e-4 and surf_semi > 0:
-                    steepness = abs(r1) / surf_semi
-                    if steepness < 1.0:
-                        findings.append({
-                            "level": "CRITICAL",
-                            "rule": "Hyper-Hemispherical Surface (Untestable Deep Bowl)",
-                            "surface": surf.get("index"),
-                            "message": f"Surface {surf.get('index')} radius |R| = {abs(r1):.2f} mm < Semi-Diameter ({surf_semi:.2f} mm), steepness ratio {steepness:.2f} < 1.0! Surface is an untestable hyper-hemisphere.",
-                            "fix": "Increase radius of curvature |R| >= 1.2 * Semi-Diameter or split lens into two elements."
-                        })
-                    elif steepness < 1.2:
-                        findings.append({
-                            "level": "WARNING",
-                            "rule": "Steep Surface Curvature",
-                            "surface": surf.get("index"),
-                            "message": f"Surface {surf.get('index')} radius |R| = {abs(r1):.2f} mm, steepness ratio |R|/y = {steepness:.2f} < 1.2. High tooling cost and coating non-uniformity risk.",
-                            "fix": "Aim for |R| >= 1.2 ~ 1.5 * Semi-Diameter using test plate fitting or power splitting."
-                        })
-                    elif steepness < self.HEMISPHERIC_STEEPNESS:
-                        findings.append({
-                            "level": "WARNING",
-                            "rule": "Approaching Hemispheric Bowl",
-                            "surface": surf.get("index"),
-                            "message": f"Surface {surf.get('index')} radius |R| = {abs(r1):.2f} mm, steepness ratio |R|/y = {steepness:.2f} < {self.HEMISPHERIC_STEEPNESS}. A surface deeper than 0.7 x diameter behaves like a hemispheric bowl: the polishing lap cannot reach the rim evenly.",
-                            "fix": "Increase |R| towards 1.5 x Semi-Diameter, or split the element."
-                        })
+                # Test plate steepness ratio check on BOTH front and rear faces: |R| / Semi-Diameter >= 1.2
+                # Skip rear check on cemented interfaces (next_surf is glass -> checked as front of next element).
+                next_mat = (next_surf.get("material") or "").strip().upper()
+                next_is_glass = bool(next_mat and next_mat not in ("AIR", "MIRROR", ""))
+                faces_for_steep = [("front", r1, surf.get("semi_diameter", 0.0), surf.get("index"))]
+                if not next_is_glass:
+                    faces_for_steep.append(("rear", r2, next_surf.get("semi_diameter", 0.0), next_surf.get("index")))
+                for face_lbl, face_r, face_semi, face_sidx in faces_for_steep:
+                    if math.isfinite(face_r) and abs(face_r) > 1e-4 and face_semi > 0:
+                        steepness = abs(face_r) / face_semi
+                        if steepness < 1.0:
+                            findings.append({
+                                "level": "CRITICAL",
+                                "rule": "Hyper-Hemispherical Surface (Untestable Deep Bowl)",
+                                "surface": face_sidx,
+                                "message": f"Surface {face_sidx} ({face_lbl}) radius |R| = {abs(face_r):.2f} mm < Semi-Diameter ({face_semi:.2f} mm), steepness ratio {steepness:.2f} < 1.0! Surface is an untestable hyper-hemisphere.",
+                                "fix": "Increase radius of curvature |R| >= 1.2 * Semi-Diameter or split lens into two elements."
+                            })
+                        elif steepness < 1.2:
+                            findings.append({
+                                "level": "WARNING",
+                                "rule": "Steep Surface Curvature",
+                                "surface": face_sidx,
+                                "message": f"Surface {face_sidx} ({face_lbl}) radius |R| = {abs(face_r):.2f} mm, steepness ratio |R|/y = {steepness:.2f} < 1.2. High tooling cost and coating non-uniformity risk.",
+                                "fix": "Aim for |R| >= 1.2 ~ 1.5 * Semi-Diameter using test plate fitting or power splitting."
+                            })
+                        elif steepness < self.HEMISPHERIC_STEEPNESS:
+                            findings.append({
+                                "level": "WARNING",
+                                "rule": "Approaching Hemispheric Bowl",
+                                "surface": face_sidx,
+                                "message": f"Surface {face_sidx} ({face_lbl}) radius |R| = {abs(face_r):.2f} mm, steepness ratio |R|/y = {steepness:.2f} < {self.HEMISPHERIC_STEEPNESS}. A surface deeper than 0.7 x diameter behaves like a hemispheric bowl: the polishing lap cannot reach the rim evenly.",
+                                "fix": "Increase |R| towards 1.5 x Semi-Diameter, or split the element."
+                            })
 
                 # Near-flat surfaces: a sag this small is as hard to make as a deep curve,
                 # because the radius cannot be verified against a test plate (Edmund Optics).
@@ -524,6 +546,41 @@ class OpticalRuleCheck:
                         "message": f"Air space after surface {surf.get('index')} edge clearance {approx_et:.3f} mm < {self.MIN_AIR_EDGE_SPACE} mm.",
                         "fix": f"Add MNEA operand with target >= {self.MIN_AIR_EDGE_SPACE} mm."
                     })
+
+                # Check air edge clearance at mechanical outer rim (spacer zone) when MEMA is set
+                if is_internal_air and thickness > 0:
+                    msd_a = surf.get("mech_semi_diameter") if surf.get("mech_semi_diameter") is not None else surf.get("mechanical_semi_diameter")
+                    msd_b = next_surf.get("mech_semi_diameter") if next_surf.get("mech_semi_diameter") is not None else next_surf.get("mechanical_semi_diameter")
+                    if msd_a is not None and msd_b is not None and float(msd_a) > 0 and float(msd_b) > 0:
+                        r_od = min(float(msd_a), float(msd_b))
+                        sd_a = float(surf.get("semi_diameter", 0.0) or 0.0)
+                        sd_b = float(next_surf.get("semi_diameter", 0.0) or 0.0)
+                        # Concave rear (r1 > 0) may have flat land at sd_a; concave front (r2 < 0) at sd_b.
+                        ya = min(r_od, sd_a) if (r1 > 1e-9 and sd_a > 0) else r_od
+                        yb = min(r_od, sd_b) if (r2 < -1e-9 and sd_b > 0) else r_od
+                        air_edge_od = thickness - self.surface_sag_mm(r1, ya) + self.surface_sag_mm(r2, yb)
+                        if air_edge_od <= 0.0:
+                            findings.append({
+                                "level": "CRITICAL",
+                                "rule": "Air Gap Rim Collision at Mechanical OD",
+                                "surface": surf.get("index"),
+                                "message": (
+                                    f"Air space after surface {surf.get('index')} collapses to {air_edge_od:.3f} mm <= 0 "
+                                    f"at mechanical OD r={r_od:.2f} mm! Adjacent elements collide at their rims."
+                                ),
+                                "fix": "Increase center air gap or reduce adjacent rim diameters/sag.",
+                            })
+                        elif air_edge_od < self.MIN_AIR_EDGE_SPACE:
+                            findings.append({
+                                "level": "WARNING",
+                                "rule": "Tight Mechanical Spacer Air Edge Clearance",
+                                "surface": surf.get("index"),
+                                "message": (
+                                    f"Air space after surface {surf.get('index')} edge clearance at mechanical OD "
+                                    f"(r={r_od:.2f} mm) is {air_edge_od:.3f} mm < {self.MIN_AIR_EDGE_SPACE} mm (thin spacer risk)."
+                                ),
+                                "fix": f"Increase air gap so mechanical-OD edge clearance >= {self.MIN_AIR_EDGE_SPACE} mm (recommended >= 1.0 mm).",
+                            })
 
         # 1.1 Lens Barrel Core Stack Aspect Ratio Check
         if first_glass is not None and last_glass is not None:
@@ -603,3 +660,8 @@ class OpticalRuleCheck:
             "total_findings": len(findings),
             "findings": findings,
         }
+
+
+def validate_optical_design(system_summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Convenience module-level wrapper around ``OpticalRuleCheck().validate_system``."""
+    return OpticalRuleCheck().validate_system(system_summary)

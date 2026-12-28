@@ -150,6 +150,7 @@ class ZemaxFileEncoder:
         lines: list[str] = []
         self._encode_header(lines)
         self._encode_surfaces(lines)
+        self._encode_mce(lines)
         return lines
 
     # ------------------------------------------------------------------
@@ -157,7 +158,8 @@ class ZemaxFileEncoder:
     # ------------------------------------------------------------------
 
     def _encode_header(self, lines: list[str]) -> None:
-        lines.append("VERS 240000 3 0")
+        vers_hdr = getattr(self._model, "version_header", None) or "VERS 231205 1 20120530 20120530"
+        lines.append(vers_hdr)
         lines.append("MODE SEQ")
         if self._model.name:
             lines.append(f"NAME {self._model.name}")
@@ -168,6 +170,13 @@ class ZemaxFileEncoder:
 
         # Aperture operand
         self._encode_aperture(lines)
+
+        # Ray aiming (0=Off, 1=Paraxial, 2=Real)
+        aim = str(getattr(self._model, "ray_aiming", "") or "").strip().lower()
+        if aim in {"real", "iterative", "robust"}:
+            lines.append("RAIM 0 2 1 1 0 0 0 0 0 1")
+        elif aim == "paraxial":
+            lines.append("RAIM 0 1 1 1 0 0 0 0 0 1")
 
         # Fields header
         self._encode_fields_header(lines)
@@ -240,8 +249,11 @@ class ZemaxFileEncoder:
             raise ValueError("Primary wavelength index must be an integer.") from exc
         if not 0 <= primary_index < len(data):
             raise ValueError("Primary wavelength is not present in the active data.")
+        weights = wl_data.get("weights") or []
         for i, w in enumerate(data):
-            lines.append(f"WAVM {i + 1} {_fmt(w)} 1")
+            wt = float(weights[i]) if i < len(weights) else 1.0
+            wt_str = f"{wt:g}"
+            lines.append(f"WAVM {i + 1} {_fmt(w)} {wt_str}")
         lines.append(f"PWAV {primary_index + 1}")
 
     # ------------------------------------------------------------------
@@ -255,6 +267,10 @@ class ZemaxFileEncoder:
             self._encode_surface(lines, raw)
 
     def _encode_surface(self, lines: list[str], raw: dict[str, Any]) -> None:
+        comm = str(raw.get("COMM") or "").strip()
+        if comm:
+            lines.append(f"  COMM {comm}")
+
         surf_type = raw.get("TYPE", "STANDARD")
         lines.append(f"  TYPE {surf_type}")
 
@@ -271,8 +287,14 @@ class ZemaxFileEncoder:
         self._encode_conic(lines, raw)
         self._encode_glass_line(lines, raw)
         self._encode_diameter(lines, raw)
+        mema = raw.get("MEMA")
+        if mema is not None:
+            lines.append(f'  MEMA {_fmt(float(mema))} 1 0 0 1 ""')
         self._encode_physical_aperture(lines, raw)
         self._encode_parameters(lines, raw)
+        coat = str(raw.get("COAT") or "").strip()
+        if coat:
+            lines.append(f"  COAT {coat}")
 
     def _encode_thickness(self, lines: list[str], raw: dict[str, Any]) -> None:
         disz = raw.get("DISZ", 0.0)
@@ -319,12 +341,49 @@ class ZemaxFileEncoder:
             _encode_offset(lines, _offset(clap))
 
     def _encode_parameters(self, lines: list[str], raw: dict[str, Any]) -> None:
+        is_paraxial = str(raw.get("TYPE", "")).upper() == "PARAXIAL"
         for i in range(1, 17):
             key = f"PARM_{i}"
             if key in raw:
                 val = float(raw[key])
-                if abs(val) > 1e-16:
+                if abs(val) > 1e-16 or (is_paraxial and i == 2):
                     lines.append(f"  PARM {i} {_fmt(val)}")
+        if is_paraxial and "PARM_2" not in raw:
+            # Explicit OPD Mode = 0 (parabasal conjugate) for OpticStudio compatibility
+            lines.append("  PARM 2 0")
+
+    def _encode_mce(self, lines: list[str]) -> None:
+        mce = getattr(self._model, "mce_data", None)
+        if not isinstance(mce, dict):
+            return
+        n_configs = int(mce.get("n_configs", 1) or 1)
+        rows = mce.get("rows") or []
+        if n_configs <= 1 or not rows:
+            return
+        active_cfg = max(1, min(int(mce.get("current_config", 1) or 1), n_configs))
+        lines.append(f"MNUM {n_configs} {active_cfg}")
+        for row in rows:
+            code = str(row.get("type", "")).upper().strip()
+            if not code or code == "MOFF":
+                continue
+            p1 = int(row.get("param1", 0) or 0)
+            p2 = int(row.get("param2", 0) or 0)
+            p3 = int(row.get("param3", 0) or 0)
+            vals = list(row.get("values") or [])
+            for cfg_i in range(1, n_configs + 1):
+                if cfg_i - 1 >= len(vals):
+                    continue
+                v = vals[cfg_i - 1]
+                if code == "GLSS":
+                    lines.append(
+                        f'{code:<4s} {p1:3d} {cfg_i:3d} 0.000000000000E+00 0 {p2} {p3} '
+                        f'1 1 1.000000000000E+00 0.000000000000E+00 0 "{v}" 0'
+                    )
+                else:
+                    lines.append(
+                        f"{code:<4s} {p1:3d} {cfg_i:3d} {float(v):.12E} 0 {p2} {p3} "
+                        f'1 1 1.000000000000E+00 0.000000000000E+00 0 "" 0'
+                    )
 
     def _encode_glas(self, glas: dict[str, Any]) -> str:
         name = glas.get("name", "")

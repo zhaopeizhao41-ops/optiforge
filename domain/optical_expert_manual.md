@@ -700,5 +700,25 @@ Comment 写 "grating" 的 Standard 面只是一个平面镜：**整个光谱仪�
      - `mechanical_missing_cylindricity`（精密圆柱配合件缺圆柱度）；
      - `axial_dimension_chain_unclosed` / `axial_dimension_chain_overconstrained`（多段轴向尺寸加和不等于总长、或缺参考尺寸括号 `( )`；已支持狭小左/右肩引标注如 `(4.63)`、`(30.25)`、`(20.35)` 的分层端点精准匹配）。
 
+---
+
+### 11.14 供应商验收标准零捏造红线、低成本公差钝化与 Optiland/OpticStudio 内核自进化
+
+> **实践来源（`SL20+TL100` 供应商验收标准复盘 + 宽场成像管镜 `6E/6G v4` 与 `5E/5G v2` 多重结构/公差钝化实战）**：针对外包验收文档“越界管过程、前提张冠李戴、测试角漏掉四角”、低成本镜头凸面台阶与商业公差良率塌陷，以及 OpticStudio 231205 导出告警、理想物镜折叠光路离轴波前炸裂、波前未去 Piston 等核心缺陷，已完成仓库级代码与门禁升级（`core/optics_kernel/interactions/thin_lens_interaction_model.py`、`core/optics_kernel/fileio/zemax/writer/`、`core/engines/zmx_extensions.py`、`core/engines/optiland_engine.py`、`core/diagnostics/checks.py`、`domain/zemax_rules.py`、`core/proposal_diagram.py`、`tools/cad_export_tools.py`、`tests/dxf_audit_helpers.py`、`tests/test_postmortem_regressions.py`）。
+
+1. **外包镜头验收标准“结果导向 + 零捏造溯源 + 三档公差实跑”四条铁律**：
+   - **只卡整组结果、不越界写死车间工艺**：当甲方仅交付光学图纸、乙方承担机械设计与装调时，验收条款仅规定成品关键指标（按主光路/辅助光路分清主次）与明确测量口径（如干涉仪单点去倾斜/去离焦），由乙方按自有工艺反推元件公差并回传甲方签认；严禁在合同中堆砌非接口结构细节、指定胶水牌号或 AI 书面腔；
+   - **同版本、全视场、同档位严格溯源**：任何引用的良率与波前/MTF 均须核对至当前交付 `.zmx` 的**同一版本、同一完整视场（含方形/矩形视场四角，避免只测边中点漏检四角彗差）和同一公差档位**；凡经验估算（如未实测外购商用品波前）必须显式标注“经验估算”；
+   - **所有测试条件先经实算校验**：严禁拍脑袋设置理论零误差镜片都无法达标的代测条款（例如对联调配对设计的 `TL100` 单组在 `632.8 nm` 提出 `≤ 0.040 λ`，而其单组球差本身为 `0.0452 λ`）；
+   - **三档工厂公差扫描与敏感角拦截**：`OptilandEngine.run_tolerance` 现内置 **`T1`（高精密）/ `T2`（常规精密）/ `T3`（商业级）** 预设、面偏心（`surface_decenter`）、偏斜中心厚、多视场（含边缘视场）评估与 `provenance` 溯源，防止“只测 `0°` 轴上抓不出 `L2` 偏心”的假门槛。
+2. **镜片零凸面台阶、软玻璃内移与净增量公差钝化**：
+   - **机械外径（`MEMA`）全维度 DFM 门禁**：`domain/zemax_rules.py` 与 `core/diagnostics/checks.py` 现已统一校验：① 凸球面延展至 `MEMA` 处的连续球面边厚与防半球越界（严禁凸面破面台阶）；② 后表面 `r2` 深凹碗陡度比；③ 内部空气隙在机械外径处净空（`MNEA @ OD`）；④ 仅对有光焦度球面镜校验 Karow 钟罩定心因子，平片滤光片/窗口片（`R1=R2=∞`）自动豁免；
+   - **材料布局与平面降本**：优先将软质、高热膨胀复消色差玻璃（如 `H-FK61`）内置于受保护的中后段较小口径位，裸露前片优先选硬质抗划伤低成本玻璃（如 `H-LAK52`）；将趋近无限大的曲率面锁定为标准平面（平凹/平凸），省去球面样板并便于隔圈平端面承靠；
+   - **对称光瞳与净增量公差钝化**：采用完全旋转对称六边形光瞳（杜绝非对称采样导致的 T/S 偏置），并以“扰动净增量（Net-Perturbation）”抑制强反向球差对消，在不牺牲标称 MTF 起点的前提下显著提升商业级/经济分级蒙特卡洛良率。
+3. **OpticStudio 231205 原生导出、理想薄透镜离轴相位与 DXF 中文字体门禁**：
+   - **ZMX 兼容与完整元信息往返**：`ZemaxFileEncoder` 默认输出 `VERS 231205 1 20120530 20120530`（彻底消除 OpticStudio 2024 R1 “由更高版本创建”告警），并完整写出与回读 `MNUM` 原生 MCE、`RAIM`、`MEMA`、`COAT`、`COMM` 与实际波长权重；
+   - **内核物理精度修复**：`ThinLensInteractionModel.interact_real_rays` 升级为共轭一致相位（对齐 Zemax `PARAXIAL OPD Mode 0`），彻底修复理想物镜 + 45° 二向色镜折叠全光路离轴 OPD 炸裂；`OptilandEngine` 波前分析严格去除 Piston（确保 `0 ≤ RMS ≤ PV/2`）并同步报告去倾斜 RMS；`add_fold_mirror` 完整保留 `Paraxial`/`EvenAsphere`/`OddAsphere`/`DiffractionGrating` 参数与 `MEMA`；
+   - **DXF 中文防乱码与对齐审计**：`tools/cad_export_tools.py` 通过 `_cjk_safe_dxf_style` 自动将含汉字文本由 `GB_NUM`（`arial.ttf`）升级为 `GB_SONG`，`export_optical_plate_drawing` 将整角分平行度规范为 `3'` 而非 `180"`，`audit_dxf_drawing_collisions` 新增 `cjk_latin_only_font` 门禁并按 `halign` 方向准确展开 AutoCAD 安全字宽包围盒。
+
 
 

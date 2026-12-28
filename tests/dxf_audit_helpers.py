@@ -110,9 +110,16 @@ def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
                 safe_w = _autocad_safe_text_width(raw, h_ent, w_fac)
                 cx_e, cy_e = 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3])
                 if abs(rot % 180.0) <= 2.0:
-                    hw = max(0.5 * (box[2] - box[0]), 0.5 * safe_w)
+                    w_eff = max(box[2] - box[0], safe_w)
                     hh = max(0.5 * (box[3] - box[1]), 0.52 * h_ent)
-                    cad_box = (cx_e - hw, cy_e - hh, cx_e + hw, cy_e + hh)
+                    halign = int(getattr(e.dxf, "halign", 0)) if tp == "TEXT" else 0
+                    if halign == 0:  # Left-aligned grows rightward from box[0]
+                        cad_box = (box[0], cy_e - hh, box[0] + w_eff, cy_e + hh)
+                    elif halign == 2:  # Right-aligned grows leftward from box[2]
+                        cad_box = (box[2] - w_eff, cy_e - hh, box[2], cy_e + hh)
+                    else:  # Center / Middle / Fit expands symmetrically
+                        hw = 0.5 * w_eff
+                        cad_box = (cx_e - hw, cy_e - hh, cx_e + hw, cy_e + hh)
                 elif abs((rot % 180.0) - 90.0) <= 2.0:
                     hh = max(0.5 * (box[3] - box[1]), 0.5 * safe_w)
                     hw = max(0.5 * (box[2] - box[0]), 0.58 * h_ent)
@@ -947,6 +954,30 @@ def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
                                 "text": f"{'+'.join(c[5] for c in chain)} == {o_raw}",
                                 "detail": "closed axial dimension chain lacks GB/T 4458.4 reference dimension parentheses '( )' on one segment",
                             })
+
+    # 17. CJK text rendered with a Latin-only font (prevents tofu boxes □□ in PNG/PDF)
+    latin_only_fonts = {
+        "arial.ttf", "calibri.ttf", "times.ttf", "cour.ttf", "tahoma.ttf",
+        "verdana.ttf", "segoeui.ttf", "consola.ttf", "txt", "txt.shx",
+    }
+    style_fonts: Dict[str, str] = {}
+    for st in doc.styles:
+        style_fonts[str(st.dxf.name)] = os.path.basename(str(getattr(st.dxf, "font", "") or "")).lower()
+    for e in msp:
+        tp_f = e.dxftype()
+        if tp_f not in ("TEXT", "MTEXT"):
+            continue
+        raw_f = (e.dxf.text if tp_f == "TEXT" else e.plain_text()).strip()
+        if not raw_f or not any("\u4e00" <= ch <= "\u9fff" for ch in raw_f):
+            continue
+        st_name = str(getattr(e.dxf, "style", "Standard") or "Standard")
+        font_base = style_fonts.get(st_name, "")
+        if font_base in latin_only_fonts:
+            issues.append({
+                "type": "cjk_latin_only_font",
+                "text": raw_f,
+                "detail": f"CJK text uses style {st_name!r} ({font_base}) lacking CJK glyphs; use GB_SONG/HZ_STYLE",
+            })
 
     return {
         "status": "pass" if not issues else "fail",

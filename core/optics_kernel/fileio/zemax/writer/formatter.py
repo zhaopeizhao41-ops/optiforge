@@ -152,14 +152,17 @@ class OpticToZemaxConverter:
     def _convert_wavelengths(self, model: ZemaxDataModel) -> None:
         wls = self._optic.wavelengths
         data: list[float] = []
+        weights: list[float] = []
         primary_index = 0
         for i, w in enumerate(wls):
             data.append(float(w.value))
+            weights.append(float(getattr(w, "weight", 1.0)))
             if w.is_primary:
                 primary_index = i
 
         model.wavelengths = {
             "data": data,
+            "weights": weights,
             "num_wavelengths": len(data),
             "primary_index": primary_index,
         }
@@ -280,6 +283,10 @@ class OpticToZemaxConverter:
 
         thickness = float(be.atleast_1d(be.array(surface.thickness)).ravel()[0])
         raw["DISZ"] = "INFINITY" if be.isinf(thickness) else thickness
+
+        comment = str(getattr(surface, "comment", "") or "").strip()
+        if comment:
+            raw["COMM"] = comment
 
         if surface.is_stop:
             raw["STOP"] = True

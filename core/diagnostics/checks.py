@@ -321,8 +321,8 @@ def check_manufacturability(model: Dict[str, Any]) -> List[Diagnostic]:
         msd1 = _finite(surf.get("mech_semi_diameter") if surf.get("mech_semi_diameter") is not None else surf.get("mechanical_semi_diameter"))
         msd2 = _finite(nxt.get("mech_semi_diameter") if nxt.get("mech_semi_diameter") is not None else nxt.get("mechanical_semi_diameter"))
         mech_cands = [v for v in (msd1, msd2) if math.isfinite(v) and v > 0]
-        if mech_cands:
-            mech_sd = max(mech_cands)
+        mech_sd: Optional[float] = max(mech_cands) if mech_cands else None
+        if mech_sd is not None:
             y_f_rim = sd1 if (math.isfinite(sd1) and sd1 > 0 and r1 < -1e-9 and sd1 < mech_sd - 0.05) else mech_sd
             y_r_rim = sd2 if (math.isfinite(sd2) and sd2 > 0 and r2 > 1e-9 and sd2 < mech_sd - 0.05) else mech_sd
             f_over = math.isfinite(r1) and r1 != 0 and abs(y_f_rim) >= abs(r1)
@@ -411,11 +411,36 @@ def check_manufacturability(model: Dict[str, Any]) -> List[Diagnostic]:
                 )
             )
 
-        # Hemispheric and near-flat forms
-        for label, radius in (("front", r1), ("rear", r2)):
+        # Flag OpticStudio convex-step risk when a convex face has MEMA > DIAM without Chip Zone
+        if mech_sd is not None and mech_sd > 0:
+            for lbl, r_face, sd_face, is_convex in (
+                ("front", r1, sd1, math.isfinite(r1) and r1 > 1e-9),
+                ("rear", r2, sd2, math.isfinite(r2) and r2 < -1e-9),
+            ):
+                if is_convex and math.isfinite(sd_face) and sd_face > 0 and mech_sd > sd_face + 0.05:
+                    findings.append(
+                        Diagnostic(
+                            code="OFG008",
+                            severity=Severity.INFO,
+                            gate="manufacturability",
+                            surface_index=idx if lbl == "front" else idx + 1,
+                            message=(
+                                f"Surface {idx if lbl == 'front' else idx + 1} ({material}, {lbl} convex face) "
+                                f"has DIAM={sd_face:.2f} mm < MEMA={mech_sd:.2f} mm: OpticStudio renders a flat "
+                                f"radial step between DIAM and MEMA on convex faces unless DIAM==MEMA (or Chip Zone "
+                                f"equals MEMA-DIAM). OptiForge .zmx export auto-promotes convex DIAM to MEMA by default."
+                            ),
+                            fix="Set DIAM == MEMA == OD/2 on convex faces (keep CA in comment/drawing); reserve DIAM < MEMA for concave flat lands only.",
+                        )
+                    )
+
+        # Hemispheric and near-flat forms (evaluate each face against its own clear diameter!)
+        for label, radius, face_sd_raw in (("front", r1, sd1), ("rear", r2, sd2)):
             if not math.isfinite(radius) or radius == 0:
                 continue
-            if abs(radius) <= 0.7 * dia:
+            face_sd = face_sd_raw if (math.isfinite(face_sd_raw) and face_sd_raw > 0) else semi
+            face_dia = 2.0 * face_sd
+            if abs(radius) <= 0.7 * face_dia:
                 findings.append(
                     Diagnostic(
                         code="OFG008",
@@ -424,13 +449,13 @@ def check_manufacturability(model: Dict[str, Any]) -> List[Diagnostic]:
                         surface_index=idx,
                         message=(
                             f"Surface {idx} ({material}, {label} face) |R| = {abs(radius):.2f} mm <= "
-                            f"0.7 x diameter ({dia:.2f} mm): hemispheric bowl."
+                            f"0.7 x diameter ({face_dia:.2f} mm): hemispheric bowl."
                         ),
                         fix="Increase |R| or split the element.",
                     )
                 )
             else:
-                sag_mm = abs(surface_sag(radius, semi))
+                sag_mm = abs(surface_sag(radius, face_sd))
                 if 0 < sag_mm * 1000.0 <= _RULES.NEAR_FLAT_SAG_UM:
                     findings.append(
                         Diagnostic(

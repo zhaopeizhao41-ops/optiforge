@@ -352,6 +352,154 @@ class PostmortemRegressionTests(unittest.TestCase):
                 audit["issues"],
             )
 
+    def test_zmx_export_enforces_convex_zero_step_and_preserves_concave_flat_land(self):
+        """Exported .zmx must promote convex DIAM->MEMA (zero OpticStudio step) while keeping concave flat land."""
+        from core.engines.zmx_extensions import audit_zmx_opticstudio_readiness
+
+        eng = OptilandEngine()
+        res = eng.apply_prescription(
+            surfaces=[
+                {"radius": float("inf"), "thickness": float("inf"), "material": "AIR"},
+                {"radius": float("inf"), "thickness": 40.0, "material": "AIR", "semi_diameter": 10.0, "is_stop": True},
+                # L1 biconvex: both faces convex (R1>0, R2<0) with DIAM < MEMA
+                {"radius": 65.0, "thickness": 7.5, "material": "N-BK7", "semi_diameter": 18.0, "mechanical_semi_diameter": 20.0, "comment": "L1 Front"},
+                {"radius": -130.0, "thickness": 3.0, "material": "AIR", "semi_diameter": 17.8, "mechanical_semi_diameter": 20.0, "comment": "L1 Rear"},
+                # L2 negative meniscus: front convex (R1>0), rear concave (R2>0) with flat land (DIAM=11.3 < MEMA=15.0)
+                {"radius": 32.0, "thickness": 7.5, "material": "N-SF11", "semi_diameter": 13.5, "mechanical_semi_diameter": 15.0, "comment": "L2 Front"},
+                {"radius": 16.0, "thickness": 45.0, "material": "AIR", "semi_diameter": 11.3, "mechanical_semi_diameter": 15.0, "comment": "L2 Rear Concave"},
+                {"radius": float("inf"), "thickness": 0.0, "material": "AIR", "semi_diameter": 6.0},
+            ],
+            aperture_type="EPD",
+            aperture_value=20.0,
+            field_type="Angle",
+            fields=[{"x": 0.0, "y": 0.0}, {"x": 0.0, "y": 4.0}],
+            wavelengths=[{"wavelength_um": 0.58756, "is_primary": True}],
+            allow_warnings=True,
+        )
+        self.assertEqual(res["status"], "success", res)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            zmx_path = os.path.join(tmp, "zero_step.zmx")
+            sv = eng.save_file(zmx_path)
+            self.assertEqual(sv["status"], "success")
+            # Surfaces 2, 3, 4 are convex and must be promoted; surface 5 is concave and must stay DIAM=11.3 < MEMA=15.0
+            self.assertEqual(sorted(sv["zmx_sections"]["convex_zero_step_surfaces"]), [2, 3, 4])
+
+            text = Path(zmx_path).read_text(encoding="utf-16")
+            self.assertIn("[CA_r=18.00]", text)
+            self.assertIn("DIAM 2.0000000000000000E+01 1 0 0 1", text)
+            # Concave rear surface 5 retains DIAM 11.3 and MEMA 15.0
+            surf5_block = text.split("SURF 5")[1].split("SURF 6")[0]
+            self.assertIn("DIAM 1.1300000000000001E+01", surf5_block)
+            self.assertIn("MEMA 1.5000000000000000E+01", surf5_block)
+
+            audit = audit_zmx_opticstudio_readiness(zmx_path)
+            self.assertEqual(audit["convex_step_surfaces"], [])
+            self.assertTrue(audit["version_compatible"])
+
+            # Verify audit catches convex steps when enforce_convex_zero_step=False
+            bad_path = os.path.join(tmp, "with_step.zmx")
+            eng.save_file(bad_path, enforce_convex_zero_step=False)
+            bad_audit = audit_zmx_opticstudio_readiness(bad_path)
+            self.assertEqual(sorted(bad_audit["convex_step_surfaces"]), [2, 3, 4])
+            self.assertFalse(bad_audit["passed"])
+
+    def test_zmx_export_writes_and_roundtrips_native_mfe_and_tde(self):
+        """save_file('.zmx') must serialize native OpticStudio MFE + TDE + MCE in order and preserve them on reload."""
+        from core.engines.zmx_extensions import audit_zmx_opticstudio_readiness
+
+        eng = OptilandEngine()
+        eng.load_template("doublet")
+        mfe_res = eng.setup_merit_function(
+            criterion="RMS_Spot",
+            rings=3,
+            arms=6,
+            target_efl=100.0,
+            efl_weight=10.0,
+            max_totr=140.0,
+            totr_weight=5.0,
+        )
+        self.assertEqual(mfe_res["status"], "success", mfe_res)
+        # Include an Optiland-only pseudo-operand to ensure safe BLNK serialization (no illegal Zemax operand)
+        eng.add_operand("KAROW_Z", target=0.56, weight=2.0, param1=1)
+        tol_res = eng.run_tolerance(criterion="rms_spot_size", num_trials=4, grade="T3", run_inverse=False)
+        self.assertEqual(tol_res["status"], "success", tol_res)
+        self.assertGreater(tol_res["tde_rows_cached"], 10)
+        eng.mce_setup(n_configs=2, reset=True)
+        eng.mce_set_operand("THIC", [4.0, 5.0], param1=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            zmx1 = os.path.join(tmp, "full_editors.zmx")
+            sv1 = eng.save_file(zmx1)
+            self.assertGreater(sv1["zmx_sections"]["mfe_rows"], 10)
+            self.assertGreater(sv1["zmx_sections"]["tde_rows"], 10)
+            self.assertEqual(sv1["zmx_sections"]["mce_configs"], 2)
+
+            audit1 = audit_zmx_opticstudio_readiness(zmx1)
+            self.assertTrue(audit1["passed"], audit1)
+            self.assertTrue(audit1["has_mfe"])
+            self.assertTrue(audit1["has_tde"])
+            self.assertTrue(audit1["has_mce"])
+
+            text1 = Path(zmx1).read_text(encoding="utf-16")
+            self.assertIn("EFFL 0 ", text1)
+            self.assertIn("OPLT 2 ", text1)
+            self.assertIn("BLNK [OptiForge] KAROW_Z", text1)
+            self.assertIn("DMFS 0 0", text1)
+            self.assertIn("TOL COMP ", text1)
+            self.assertIn("TOL TFRN ", text1)
+            self.assertIn("TOL TEDX ", text1)
+            self.assertIn("TOL TIND ", text1)
+            # Enforce OpticStudio canonical section ordering: SURF -> MFE -> TDE -> MCE
+            self.assertLess(text1.index("EFFL 0 "), text1.index("TOL COMP "))
+            self.assertLess(text1.index("TOL COMP "), text1.index("MNUM 2 1"))
+
+            # Round-trip reload + re-save MUST preserve existing MFE and TDE without wiping them
+            eng2 = OptilandEngine()
+            eng2.load_file(zmx1)
+            zmx2 = os.path.join(tmp, "roundtrip_editors.zmx")
+            sv2 = eng2.save_file(zmx2)
+            self.assertEqual(sv2["zmx_sections"]["mfe_rows"], sv1["zmx_sections"]["mfe_rows"])
+            self.assertEqual(sv2["zmx_sections"]["tde_rows"], sv1["zmx_sections"]["tde_rows"])
+            audit2 = audit_zmx_opticstudio_readiness(zmx2)
+            self.assertTrue(audit2["passed"], audit2)
+
+    def test_ofg008_uses_per_face_diameter_for_rear_concave_steepness(self):
+        """Rear concave surface with smaller flat-land DIAM must be judged by its own diameter, not front OD."""
+        # Matches v2p2 L4: front R1=30.92 @ sd=15.0 (D=30), rear concave R2=16.0 @ sd=11.3 (D=22.6 -> 16.0/22.6=0.708 > 0.70)
+        ok_meniscus = {
+            "general": {"field_type": "Angle", "ray_aiming": "Off"},
+            "fields": [{"x": 0.0, "y": 0.0}],
+            "wavelengths": [{"wavelength_um": 0.58756, "is_primary": True}],
+            "surfaces": [
+                {"index": 0, "type": "Standard", "radius": float("inf"), "thickness": float("inf"), "material": "", "semi_diameter": 0.0},
+                {"index": 1, "type": "Standard", "radius": 30.92, "thickness": 7.5, "material": "N-SF11", "semi_diameter": 15.0, "mech_semi_diameter": 15.0, "is_stop": True},
+                {"index": 2, "type": "Standard", "radius": 16.00, "thickness": 35.0, "material": "", "semi_diameter": 11.3, "mech_semi_diameter": 15.0},
+                {"index": 3, "type": "Standard", "radius": float("inf"), "thickness": 0.0, "material": "", "semi_diameter": 5.0},
+            ],
+        }
+        diag_ok = run_diagnostics(ok_meniscus).to_dict()
+        self.assertFalse(
+            any("hemispheric bowl" in w for w in diag_ok["warnings"]),
+            f"False hemispheric bowl warning on rear concave with flat land: {diag_ok['warnings']}",
+        )
+
+        # Truly steep rear concave: R2=13.89 @ sd=10.1 (D=20.2 -> 13.89/20.2=0.688 <= 0.70) MUST still warn
+        steep_meniscus = {
+            **ok_meniscus,
+            "surfaces": [
+                ok_meniscus["surfaces"][0],
+                ok_meniscus["surfaces"][1],
+                {"index": 2, "type": "Standard", "radius": 13.89, "thickness": 35.0, "material": "", "semi_diameter": 10.1, "mech_semi_diameter": 15.0},
+                ok_meniscus["surfaces"][3],
+            ],
+        }
+        diag_steep = run_diagnostics(steep_meniscus).to_dict()
+        self.assertTrue(
+            any("rear face" in w and "hemispheric bowl" in w for w in diag_steep["warnings"]),
+            diag_steep["warnings"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

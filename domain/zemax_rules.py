@@ -376,6 +376,23 @@ class OpticalRuleCheck:
                                 ),
                                 "fix": "Increase center thickness or flatten convex faces (zero convex step).",
                             })
+                    # Warn (INFO) when a convex face specifies DIAM < MEMA (OpticStudio flat-step trap)
+                    for face_lbl, face_r, face_sd, face_idx, is_cvx in (
+                        ("front", r1, sd_f, surf.get("index"), math.isfinite(r1) and r1 > 1e-9),
+                        ("rear", r2, sd_r, next_surf.get("index"), math.isfinite(r2) and r2 < -1e-9),
+                    ):
+                        if is_cvx and face_sd > 0 and mech_sd > face_sd + 0.05:
+                            findings.append({
+                                "level": "INFO",
+                                "rule": "OpticStudio Convex Step Risk (DIAM < MEMA)",
+                                "surface": face_idx,
+                                "message": (
+                                    f"Surface {face_idx} ({material}, {face_lbl} convex face) has DIAM={face_sd:.2f} mm "
+                                    f"< MEMA={mech_sd:.2f} mm. OpticStudio renders a flat step between DIAM and MEMA on "
+                                    f"convex faces unless DIAM == MEMA (zero-step export promotes convex DIAM automatically)."
+                                ),
+                                "fix": "Use DIAM == MEMA == OD/2 on convex faces (record CA in COMM/drawing); keep DIAM < MEMA for concave flat lands only.",
+                            })
 
                 if dia > 0 and (thickness / dia) < self.MIN_ASPECT_RATIO:
                     findings.append({

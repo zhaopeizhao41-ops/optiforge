@@ -868,6 +868,11 @@ class OptilandMFEManager:
             "field_weights": None,
         }
         self.operands: List[Dict[str, Any]] = []
+        self.configured: bool = False
+
+    def reset(self) -> None:
+        self.operands = []
+        self.configured = False
 
     def evaluate_operand(self, code: str, params: Dict[str, float]) -> float:
         optic = self.engine.optic
@@ -1059,6 +1064,7 @@ class OptilandMFEManager:
             "field_weights": [float(w) for w in field_weights] if field_weights is not None else None,
         }
         self.operands = []
+        self.configured = True
         added: List[str] = []
         if field_weights is not None:
             added.append(f"per-field weights set for {n_fields} fields: {list(field_weights)}")

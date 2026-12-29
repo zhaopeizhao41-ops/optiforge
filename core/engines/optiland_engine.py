@@ -31,6 +31,9 @@ from core.engines.base import (
     UnsupportedCapabilityError,
 )
 from core.engines.zmx_extensions import (
+    audit_zmx_opticstudio_readiness,
+    format_mfe_to_zmx_lines,
+    format_tolerance_to_zmx_lines,
     load_zemax_extended,
     read_zmx_extended_metadata,
     save_zemax_extended,
@@ -225,6 +228,9 @@ class OptilandEngine(OpticalEngine):
         self._optiland_version = getattr(core.optics_kernel, "__version__", "0.6.x-embedded")
         self._mce = OptilandMCEManager(self)
         self._mfe = OptilandMFEManager(self)
+        self._loaded_mfe_lines: List[str] = []
+        self._loaded_tol_lines: List[str] = []
+        self._tol_lines: List[str] = []
 
         self._caps = BackendCapabilities(
             engine="optiland",
@@ -355,6 +361,10 @@ class OptilandEngine(OpticalEngine):
         self._surface_meta = {}
         self.ray_aiming_mode = "paraxial"
         self._mce.sync_base_optic()
+        self._mfe.reset()
+        self._loaded_mfe_lines = []
+        self._loaded_tol_lines = []
+        self._tol_lines = []
         return {
             "status": "success",
             "engine": "optiland",
@@ -391,8 +401,14 @@ class OptilandEngine(OpticalEngine):
         self.material_provenance = {}
         self._surface_meta = {}
         self._mce.sync_base_optic()
+        self._mfe.reset()
+        self._loaded_mfe_lines = []
+        self._loaded_tol_lines = []
+        self._tol_lines = []
         if ext == ".zmx":
             zmx_meta = read_zmx_extended_metadata(path)
+            self._loaded_mfe_lines = list(zmx_meta.get("mfe_lines") or [])
+            self._loaded_tol_lines = list(zmx_meta.get("tol_lines") or [])
             n_loaded = len(self.optic.surfaces)
             if not zmx_meta.get("has_coordbrk"):
                 for s_idx, sm in (zmx_meta.get("surface_meta") or {}).items():
@@ -430,23 +446,43 @@ class OptilandEngine(OpticalEngine):
             "surface_count": len(self.optic.surfaces),
         }
 
-    def save_file(self, filepath: str) -> Dict[str, Any]:
+    def save_file(
+        self,
+        filepath: str,
+        *,
+        enforce_convex_zero_step: bool = True,
+    ) -> Dict[str, Any]:
         path = os.path.abspath(filepath)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         ext = os.path.splitext(path)[1].lower()
+        zmx_sections: Optional[Dict[str, Any]] = None
         if ext == ".json":
             from core.optics_kernel.fileio import save_optiland_file
 
             save_optiland_file(self.optic, path)
         elif ext == ".zmx":
             self._check_zmx_export_capability()
-            save_zemax_extended(
+            if self._mfe.operands or self._mfe.configured:
+                mfe_lines = format_mfe_to_zmx_lines(
+                    self.optic,
+                    self._mfe.operands,
+                    wizard=self._mfe.wizard,
+                    configured=self._mfe.configured,
+                    n_configs=self._mce.n_configs,
+                )
+            else:
+                mfe_lines = list(self._loaded_mfe_lines)
+            tol_lines = list(self._tol_lines) if self._tol_lines else list(self._loaded_tol_lines)
+            zmx_sections = save_zemax_extended(
                 self.optic,
                 path,
                 encoding="utf-16",
                 surface_meta=self._surface_meta,
                 ray_aiming_mode=self.ray_aiming_mode,
                 mce_data=self._mce.get() if self._mce.n_configs > 1 else None,
+                mfe_lines=mfe_lines or None,
+                tol_lines=tol_lines or None,
+                enforce_convex_zero_step=enforce_convex_zero_step,
             )
         elif ext == ".seq":
             from core.optics_kernel.fileio import save_codev_file
@@ -459,7 +495,10 @@ class OptilandEngine(OpticalEngine):
         else:
             raise UnsupportedCapabilityError(f"Unsupported export extension '{ext}'.")
         self.current_filepath = path
-        return {"status": "success", "engine": "optiland", "filepath": path}
+        out: Dict[str, Any] = {"status": "success", "engine": "optiland", "filepath": path}
+        if zmx_sections is not None:
+            out["zmx_sections"] = zmx_sections
+        return out
 
     def _check_zmx_export_capability(self) -> None:
         supported_lower = {s.lower() for s in SUPPORTED_ZMX_SURFACES}
@@ -1966,6 +2005,16 @@ class OptilandEngine(OpticalEngine):
                 }
             )
 
+        # Cache native OpticStudio TDE lines so save_file(".zmx") always persists
+        # the exact tolerance setup rather than leaving OpticStudio's TDE empty.
+        self._tol_lines = format_tolerance_to_zmx_lines(
+            self.optic,
+            grade=grade_key,
+            tolerance_table=tolerance_table,
+            compensators=compensators,
+            skewed_thickness=bool(skewed_thickness),
+        )
+
         return json_safe(
             {
                 "status": "success",
@@ -1975,6 +2024,7 @@ class OptilandEngine(OpticalEngine):
                 "num_trials": int(num_trials),
                 "tolerance_count": len(all_perturbations),
                 "skewed_thickness": bool(skewed_thickness),
+                "tde_rows_cached": len(self._tol_lines),
                 "fields_evaluated": evaluated_fields,
                 "per_field": per_field_summary,
                 "nominal_performance": round(nominal_val, 6) if math.isfinite(nominal_val) else None,
@@ -3186,6 +3236,11 @@ class OptilandEngine(OpticalEngine):
             drawing_standard=std,
             inverse_results=inverse_rows or None,
         )
+        self._tol_lines = format_tolerance_to_zmx_lines(
+            self.optic,
+            grade=str(grade),
+            skewed_thickness=bool(skewed_thickness),
+        )
         return json_safe(
             {
                 "status": "success",
@@ -3193,6 +3248,7 @@ class OptilandEngine(OpticalEngine):
                 "drawing_standard": std,
                 "grade": grade,
                 "applied_tolerances": len(specs),
+                "tde_rows_cached": len(self._tol_lines),
                 "skewed_thickness": bool(skewed_thickness),
                 "nominal_performance": round(nominal_val, 6) if math.isfinite(nominal_val) else None,
                 "rss_estimate": round(rss_val, 6) if math.isfinite(rss_val) else None,

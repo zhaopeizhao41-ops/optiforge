@@ -720,5 +720,20 @@ Comment 写 "grating" 的 Standard 面只是一个平面镜：**整个光谱仪�
    - **内核物理精度修复**：`ThinLensInteractionModel.interact_real_rays` 升级为共轭一致相位（对齐 Zemax `PARAXIAL OPD Mode 0`），彻底修复理想物镜 + 45° 二向色镜折叠全光路离轴 OPD 炸裂；`OptilandEngine` 波前分析严格去除 Piston（确保 `0 ≤ RMS ≤ PV/2`）并同步报告去倾斜 RMS；`add_fold_mirror` 完整保留 `Paraxial`/`EvenAsphere`/`OddAsphere`/`DiffractionGrating` 参数与 `MEMA`；
    - **DXF 中文防乱码与对齐审计**：`tools/cad_export_tools.py` 通过 `_cjk_safe_dxf_style` 自动将含汉字文本由 `GB_NUM`（`arial.ttf`）升级为 `GB_SONG`，`export_optical_plate_drawing` 将整角分平行度规范为 `3'` 而非 `180"`，`audit_dxf_drawing_collisions` 新增 `cjk_latin_only_font` 门禁并按 `halign` 方向准确展开 AutoCAD 安全字宽包围盒。
 
+### 11.15 OpticStudio 原生 MFE/TDE 导出、凸面零台阶口径契约与公差优化防退化复盘（`5E/5G v2 → v2p1 → v2p2`）
+
+> **实践来源（用户 OpticStudio 2024 R1.00 实测反馈）**：用户在 OpticStudio 2024 R1.00 打开 Optiland 导出的 `5E/5G` `.zmx` 时，先后暴露了三类真实交付缺陷：① TDE 公差编辑器与 MFE 评价函数均为空；② 凸面因 `DIAM < MEMA` 且无 Chip Zone 而在 OpticStudio 二维/三维布局图上全部长出垂直平肩台阶；③ `v2p1` 阶段因惩罚相对弥散斑增幅导致标称像质退化。现已全面回写至 `core/optics_kernel/fileio/zemax/{model.py,writer/encoder.py}`、`core/engines/{zmx_extensions.py,optiland_engine.py,m4_capabilities.py}`、`core/diagnostics/checks.py`、`domain/zemax_rules.py` 与 `tests/test_postmortem_regressions.py`。
+
+1. **`.zmx` 原生 MFE + TDE 自动写出与无损往返（终结空编辑器）**：
+   - `ZemaxDataModel` 与 `ZemaxFileEncoder` 按 OpticStudio 2024 R1.00 原生区段顺序输出 `HEADER → SURF → MFE → TDE (TOL/TCMM) → MCE (MNUM)`；
+   - `OptilandEngine` 在执行 `setup_merit_function` / `add_operand` 与 `run_tolerance` / `run_standard_tolerance_bridge` 后自动生成/缓存原生 MFE 行与 TDE 行（OptiForge 专有伪操作数如 `KAROW_Z` 自动降级为安全 `BLNK [OptiForge]` 注释，确保零加载错误），调用 `save_file(".zmx")` 时自动写入；同时 `load_file(".zmx")` 通过 `read_zmx_extended_metadata` 完整保留既有 MFE/TDE，重存不再清空。
+2. **OpticStudio 凸面零台阶口径契约与 `OFG008` 按面口径修复**：
+   - **根因**：OpticStudio 规定 `DIAM`（+ Chip Zone）至 `MEMA` 之间强制绘制垂直于光轴的平肩台阶；若对凸面写 `DIAM < MEMA` 必然绘出禁止的凸面破面台阶，且若 `DIAM` 未锁固定标志 `1` 打开更新后仍会缩回；
+   - **代码兜底**：`save_zemax_extended(..., enforce_convex_zero_step=True)`（默认开启，同时兼容直轴 `+z` 与反射镜后 `-z` 折叠系统）自动将凸面 `DIAM` 提升并锁定为 `MEMA`（`DIAM ... 1 0 0 1 ""`），将原光学通光半口径记入 `COMM`（`[CA_r=...]`），而**凹面保留 `DIAM < MEMA`** 以准确表达凹面平直安装肩（Flat Land）；配套 `audit_zmx_opticstudio_readiness(filepath)` 交付前一键审查 `VERS`、凸面台阶、MFE/TDE 非空与 UTF-16 CRLF；
+   - **修复 `OFG008` 后表面口径误报**：`core/diagnostics/checks.py` 修正为按前后各面自身有效口径（`sd1` / `sd2`）分别校核半球面陡度（`|R| <= 0.7 * face_dia`）与近平面矢高，消除凹面已做平肩收口却被前表面大外径误判深碗的假警告。
+3. **公差钝化防“相对差值离焦陷阱”与“锁平变量卡死陷阱”**：
+   - **绝对实装门限取代相对差值**：公差钝化目标若只罚 `perturbed - nominal`，优化器会通过故意模糊标称轴上像质来缩小相对增量（导致 `v2p1` 复色 MTF 低于 `v2`）；必须以**绝对实装弥散斑/波前上限 + 标称核心像质不回退下限**联合优化（`v2p2` 据此在保留 `L2` 严平背、`L3` 减薄 18% 与零凸面台阶的同时，全线反超 `v2`）；
+   - **自由变量剔除**：固定平面（`c = 0`）或固定厚度必须从 SciPy TRF/LM 变量向量中剔除，不得以极窄边界留在向量内阻塞信赖域步长；任何优化迭代版交付前须与基线同口径对照，不得默认交付标称核心 MTF 倒退的方案。
+
 
 

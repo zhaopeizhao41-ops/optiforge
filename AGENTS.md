@@ -198,8 +198,14 @@
   - 任何代测波长/单组验收条款（如 `632.8 nm` 干涉代测）必须先经光线追迹实算，杜绝写出理论零误差镜片都无法通过的伪门槛；
   - 定验收底线前必须跑通 **`T1`（高精密）/ `T2`（常规精密）/ `T3`（商业级）三档多视场公差扫描**（含面偏心 `surface_decenter` 与偏斜中心厚），验证目标档位高良率且测试视场真正能抓出主敏感元件偏心（`0°` 轴上抓不出偏心彗差）。
 - ⛔ **全凸面零台阶、后表面陡度与机械外径空气边隙**：`OpticalRuleCheck` 与 `OFG008` 已统一强制校验：① 凸球面连续延展至机械外径 `MEMA` 处的边厚与防半球越界（严禁凸面破面台阶）；② 前后双面（含 `r2` 凹面深碗）陡度比；③ 内部空气隙在机械外径处净空（`MNEA @ OD`）；④ 仅对有光焦度球面镜检查 Karow 因子，**平片滤光片/窗口片（`R1=R2=∞`）自动豁免**。
-- ⚠️ **低成本公差钝化与软玻璃内移保护**：定位/宽场类低成本纯球面镜头应优先将软质/高热膨胀复消色差玻璃（如 `H-FK61`）内置于镜筒中后段小口径保护位，外露前片优先选硬质抗划伤低成本玻璃（如 `H-LAK52`）；优先将趋近平面锁为标准平面（平凹/平凸省样板，且注意近平面屏障不阻挡曲率跨零翻转）；采用旋转对称六边形光瞳与“扰动净增量”公差钝化项，消除强反向球差对消。
-- ⛔ **OpticStudio 231205 兼容与引擎内核纪律**：Optiland `.zmx` 导出默认采用 `VERS 231205 1 20120530 20120530`（杜绝 OpticStudio 2024 R1 “更高版本创建”告警）并原生写出/回读 `MNUM` 多重结构、`RAIM`、`MEMA`、`COAT`、`COMM` 与真实波长权重；`ThinLensInteractionModel` 采用共轭一致相位（对齐 Zemax `PARAXIAL OPD Mode 0`），`OptilandEngine` 波前 RMS 严格去 Piston，`add_fold_mirror` 完整保留 `Paraxial`/`Asphere`/`Grating`/`MEMA`；DXF 文本助手全部经 `_cjk_safe_dxf_style` 自动升级含汉字文本为 `GB_SONG` 并由 `cjk_latin_only_font` 门禁强制拦截 `□□` 乱码。
+- ⚠️ **低成本公差钝化与防优化陷阱**：
+  - 定位/宽场类低成本纯球面镜头应优先将软质/高热膨胀复消色差玻璃（如 `H-FK61`）内置于镜筒中后段小口径保护位，外露前片优先选硬质抗划伤低成本玻璃（如 `H-LAK52`）；优先将趋近平面锁为标准平面（平凹/平凸省样板）；
+  - **严禁“相对差值离焦陷阱”**：公差钝化严禁仅惩罚相对扰动增量（`perturbed - nominal`），否则优化器会故意模糊标称像质来显得增量小；必须采用**绝对实装弥散斑/波前门限 + 标称像质不回退下限**联合优化，且任何“优化收口版”不得在未获用户明示同意下交付核心 MTF 低于基线的版本；
+  - **固定平面变量剔除**：将曲率锁死为绝对平面（`c = 0`）或固定厚度时，必须将其从 SciPy TRF/LM 自由变量向量中彻底剔除，严禁以极窄边界留在变量数组内导致信赖域提前停滞。
+- ⛔ **OpticStudio 231205 兼容、零凸面台阶 `.zmx` 与原生 MFE/TDE 导出纪律**：
+  - Optiland `.zmx` 导出默认采用 `VERS 231205 1 20120530 20120530`（杜绝 OpticStudio 2024 R1 “更高版本创建”告警），按原生区段顺序写出与往返保留 **LDE + MFE（评价函数）+ TDE（`TOL`/`TCMM` 公差编辑器）+ MCE（`MNUM` 多重结构）**，以及 `RAIM`、`MEMA`、`COAT`、`COMM` 与真实波长权重——终结“报告跑了公差但 Zemax 打开 MFE/TDE 为空”的脱节；
+  - **OpticStudio 凸面零台阶导出契约**：OpticStudio 会在 `DIAM`（+ Chip Zone）至 `MEMA` 之间强行绘垂直平肩；因此凸球面在 `.zmx` 中必须令 `DIAM == MEMA == OD/2`（带固定标志 `1` 防打开时缩回，同时在 `COMM` 与工程图中记录真实 `CA`），仅对需要平直安装肩（Flat Land）的**凹面**设 `DIAM < MEMA`。`save_zemax_extended` 默认开启 `enforce_convex_zero_step=True` 自动处理并可通过 `audit_zmx_opticstudio_readiness` 交付前一键验收；
+  - `ThinLensInteractionModel` 采用共轭一致相位（对齐 Zemax `PARAXIAL OPD Mode 0`），`OptilandEngine` 波前 RMS 严格去 Piston，`add_fold_mirror` 完整保留 `Paraxial`/`Asphere`/`Grating`/`MEMA`；`OFG008` 按各面自身有效通光径评估前后表面陡度与近平面矢高；DXF 文本助手全部经 `_cjk_safe_dxf_style` 自动升级含汉字文本为 `GB_SONG` 并由 `cjk_latin_only_font` 门禁强制拦截 `□□` 乱码。
 
 ---
 

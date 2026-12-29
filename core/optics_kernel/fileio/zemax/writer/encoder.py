@@ -150,6 +150,8 @@ class ZemaxFileEncoder:
         lines: list[str] = []
         self._encode_header(lines)
         self._encode_surfaces(lines)
+        self._encode_mfe(lines)
+        self._encode_tde(lines)
         self._encode_mce(lines)
         return lines
 
@@ -316,7 +318,10 @@ class ZemaxFileEncoder:
     def _encode_diameter(self, lines: list[str], raw: dict[str, Any]) -> None:
         diam = raw.get("DIAM")
         if diam is not None:
-            lines.append(f"  DIAM {_fmt(float(diam))}")
+            if raw.get("DIAM_FIXED"):
+                lines.append(f'  DIAM {_fmt(float(diam))} 1 0 0 1 ""')
+            else:
+                lines.append(f"  DIAM {_fmt(float(diam))}")
 
     def _encode_physical_aperture(self, lines: list[str], raw: dict[str, Any]) -> None:
         clap = raw.get("CLAP")
@@ -351,6 +356,24 @@ class ZemaxFileEncoder:
         if is_paraxial and "PARM_2" not in raw:
             # Explicit OPD Mode = 0 (parabasal conjugate) for OpticStudio compatibility
             lines.append("  PARM 2 0")
+
+    def _encode_mfe(self, lines: list[str]) -> None:
+        mfe_lines = getattr(self._model, "mfe_lines", None)
+        if not mfe_lines:
+            return
+        for ln in mfe_lines:
+            s = str(ln).rstrip("\r\n")
+            if s:
+                lines.append(s)
+
+    def _encode_tde(self, lines: list[str]) -> None:
+        tol_lines = getattr(self._model, "tol_lines", None)
+        if not tol_lines:
+            return
+        for ln in tol_lines:
+            s = str(ln).rstrip("\r\n")
+            if s:
+                lines.append(s)
 
     def _encode_mce(self, lines: list[str]) -> None:
         mce = getattr(self._model, "mce_data", None)

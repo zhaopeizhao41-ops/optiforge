@@ -45,6 +45,8 @@ class ZemaxDataModel:
     mode: str = "Sequential"
     version_header: str | None = None
     ray_aiming: str | None = None
+    mfe_lines: list[str] | None = None
+    tol_lines: list[str] | None = None
     mce_data: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:

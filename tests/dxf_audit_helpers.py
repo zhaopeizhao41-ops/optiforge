@@ -47,6 +47,7 @@ def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
       - mechanical_optical_roughness
       - callout_dim_crossing
       - radius_leader_crossing
+      - radial_center_off_axis
       - roughness_leader_collision
       - iso286_fit_deviation_mismatch
       - gdt_missing_datum_reference / gdt_unexpected_datum_on_form
@@ -473,6 +474,41 @@ def audit_dxf_drawing_collisions(dxf_path: str) -> Dict[str, Any]:
                             "text": "R",
                             "detail": f"radial dimension lines {sa} and {sb} cross each other",
                         })
+
+    # 11b. Spherical radius center crosses '+' must lie strictly on the optical axis (GB/T 4458.4)
+    if rad_labels and not is_mechanical_dwg:
+        axis_ys: List[Tuple[float, float]] = []
+        for p1, p2 in segs_by_layer.get("3_AXIS", ()):
+            if abs(p1[1] - p2[1]) < 0.05 and abs(p2[0] - p1[0]) >= 12.0:
+                ym = 0.5 * (p1[1] + p2[1])
+                if 65.0 <= ym <= 180.0 and max(p1[0], p2[0]) >= 105.0:
+                    axis_ys.append((abs(p2[0] - p1[0]), ym))
+        if axis_ys:
+            # Longest horizontal 3_AXIS span defines the main optical axis y-coordinate
+            y_opt_axis = max(axis_ys, key=lambda item: item[0])[1]
+            h_cross_segs = [
+                (0.5 * (s[0] + e[0]), 0.5 * (s[1] + e[1]), abs(e[0] - s[0]))
+                for s, e in dim_lines_5
+                if abs(s[1] - e[1]) < 0.05 and 2.4 <= abs(e[0] - s[0]) <= 4.4
+            ]
+            v_cross_segs = [
+                (0.5 * (s[0] + e[0]), 0.5 * (s[1] + e[1]), abs(e[1] - s[1]))
+                for s, e in dim_lines_5
+                if abs(s[0] - e[0]) < 0.05 and 2.4 <= abs(e[1] - s[1]) <= 4.4
+            ]
+            for hx, hy, hl in h_cross_segs:
+                for vx, vy, vl in v_cross_segs:
+                    if abs(hx - vx) < 0.08 and abs(hy - vy) < 0.08 and abs(hl - vl) < 0.25:
+                        if abs(hy - y_opt_axis) > 0.15:
+                            issues.append({
+                                "type": "radial_center_off_axis",
+                                "text": "+",
+                                "detail": (
+                                    f"radius center cross ({hx:.2f}, {hy:.2f}) deviates from "
+                                    f"optical axis y={y_opt_axis:.2f} by {abs(hy - y_opt_axis):.2f} mm"
+                                ),
+                            })
+                        break
 
     # 12b. Local surface roughness symbols colliding with callout leader stems/shoulders
 

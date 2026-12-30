@@ -1,98 +1,111 @@
-# Turnkey RFQ Templates & Pre-Production Sign-Off Checklists
+# Lean Turnkey RFQ Templates & Pre-Production Sign-Off Checklists
 
-Copy and adapt these three templates for outward-facing turnkey optical-mechanical RFQs. Keep language crisp, neutral, and engineering-standard (no internal review jargon).
+Designed for real optical shops—especially domestic small-batch prototyping (3–10 sets)—where a **full optical drawing booklet PDF + 2-page lean spec (`.md`) + concise human inquiry letter (`.md`)** gets faster, cleaner, and more comparable quotes than heavy corporate binders.
+
+> **Deliverable format rule**: Save all text deliverables (spec, inquiry letter, Round-2 review checklist) as standalone editable **Markdown (`.md`) files** inside the package folder so the user can edit them directly. **Do not generate Word (`.docx`) files** unless explicitly requested.
 
 ---
 
-## Template A: Lean Turnkey Technical & Acceptance Specification
+## Template A: 2-Page Lean Turnkey Technical & Acceptance Spec (Pure Lens Scope)
+
+> Strip host-device names (camera cores, LEDs, housings) unless external mounting interfaces are already frozen and explicitly requested. Omit `RoHS/REACH` unless required by the user.
 
 ```markdown
-# [Product Name] 光学镜头光机总包技术与验收规范（V1.0）
+# [镜头名称] 光学镜头光机总包技术与验收规范（V1.0）
 
-## 1. 合作模式与交付物
-- 合作模式：光机总包（由供方负责镜片加工、镜筒与隔圈机械设计、装配调校及出厂检验）。
-- 交付物：组装调校合格的镜头成品，以及按机身编号一一对应的随货出厂检验报告。
+## 1. 交付范围
+- 合作模式：光机总包（供方负责镜片加工、镜筒与隔圈结构设计、装配调校及出厂检验）。
+- 交付物：组装调校合格的镜头成品，以及按编号对应的随货出厂检测记录。
 
-## 2. 系统光学核心参数（依据模型：[model_name].zmx）
-- 光学结构：[如 X 片 Y 组全标准球面，材料体系 CDGM / Schott]
-- 工作波段：[如 435.8 ~ 656.3 nm]
-- 有效焦距 f'：[如 31.98 mm ±1.0%]
-- 工作距离 WD：[如 20.06 ±0.50 mm，预留垫片/螺纹调焦补偿]
-- 视场与相对孔径：[列出主考核档位及辅助定位档位]
-- 增透膜要求：[如 全部 N 个空气面镀 435~660 nm 宽带增透膜，单面 R_avg ≤ 0.5%，R_max ≤ 0.8%（0°~30° 入射角）；胶合面不镀膜；整组主波长透过率 ≥ XX%]
+## 2. 镜头核心光学参数（对应模型：[model_name].zmx）
+- 光学架构：[如 7 片 5 组全标准球面，CDGM 常规优选玻璃]
+- 工作波段：[如 435.8 ~ 656.3 nm]；主参考波长：[如 587.6 nm]
+- 有效焦距 f'：[如 32.49 mm ±1.0%]；后工作距 WD：[如 20.04 ±0.50 mm，预留垫片调焦]
+- 镜筒参考包络：最大镜片外径 [如 Φ36 mm]，镜筒总长 ≤ [如 50.0 mm]，内壁消光发黑（反射率 < 3%）
+- 外部固定接口：[若已冻结则附 ICD；若后续确定则注明“本次打样外部固定方式待定，先按光圆镜筒报价，接口尺寸后续联调冻结”]
+- 镀膜要求：全部 [N] 个空气面镀 [435~660 nm] 宽带增透膜，单面 R_avg ≤ 0.5%，R_max ≤ 0.8%（0°~30°）；胶合面不镀膜；外露面耐 75% 酒精擦拭。
 
-## 3. 整组成品验收标准（分主次与明确测法）
-- 【主光路核心档位】：
-  - 测试条件：[明确测试设备（MTF 仪 / 干涉仪 / 实机分辨率板）、测试波长、测试视场点（须覆盖中心 + 0.7/边缘或四角视场）、调焦补偿口径（如单次锁定 WD 后测多档；干涉测量是否单点去倾斜/去离焦）]
-  - 验收底线：[填写经目标公差档位多视场蒙特卡洛实算验证的高良率底线]
-- 【辅助定位/广角档位（如有）】：
-  - 验收底线：[如 全视场四角无机械切光暗角、无明显杂散光鬼影；不按核心档衍射极限考核]
-- 【外观与消光】：镜片通光区无划痕崩边超标、无气泡脱胶与脱膜，镜筒内壁消光发黑（反射率 < 3%）。
+## 3. 整组成品验收底线（方案 A / B 二选一，覆盖中心与边缘视场）
+> 测试光阑位于首片前顶点物方 [X.XX mm] 处（纯光学基准，不依赖整机附件）。
 
-## 4. 外部机械接口与包络约束（详见附图 ICD）
-- 对接机芯/主体：[型号、光阑/法兰基准距及允差]
-- 外部固定接口：[外圆夹持公差 / 安装法兰孔位 / 连接螺纹]
-- 最大机械包络：最大外径 ≤ [XX.X mm]，镜筒总长 ≤ [XX.X mm]
-- 避光与净通光口：[物端/像端结构净通光口径下限，确保全视场零切光]
+- **主成像档位（二选一）**：
+  - 方案 A（MTF 仪实测，白光/复色，单次最佳对焦后锁定 WD）：
+    - [档位 1] @50 lp/mm 中心 ≥ [XX]，边缘 ≥ [XX]；
+    - [档位 2] @50 lp/mm 中心 ≥ [XX]，边缘 ≥ [XX]；
+  - 方案 B（632.8 nm 激光干涉仪单通透射波前，按 **632.8 nm 最佳焦点对准**，单点去倾斜 + 去离焦）：
+    - [档位 1] 全视场 RMS ≤ [0.085 λ]；[档位 2] 全视场 RMS ≤ [0.075 λ]；
+- **辅助定位档位（如有）**：全通光视场无机械渐晕与明显鬼影，不按主档衍射极限考核。
+- **环境与外观**：工作/存储温度 [-10°C ~ +50°C]（高低温存放 2 h 恢复常温后无裂纹、脱胶与像质不可逆退化）；无崩边、气泡脱胶与脱膜。
 
-## 5. 环境与可靠性
-- 工作/存储温度：[如 -10°C ~ +50°C；高低温存放 2 小时恢复常温后镜片无裂纹、无脱胶、成像无不可逆退化]
-- 表面耐候：[如 外露空气面耐医用酒精擦拭，膜层通过常规胶带附着力检验；符合 RoHS / REACH]
-
-## 6. 样板替换、熔炼批回算与工艺风险参考
-- 多供应商中立：本规范不绑定特定厂家样板库；欢迎优先匹配供方自有现货样板半径。
-- 投产前签认门禁：投产前供方须提交以下三份资料，经需方复核签字后方可投产：
-  1) 机械结构评审图（核对外部接口、光线净空、调焦行程与高低温间隙）；
-  2) 样板半径替代表 + 玻璃炉号 nd/Vd 实测单（由需方复核并确认空气间隔/垫片微调量）；
-  3) 出厂检验方案与测试记录表模板。
-- 已知工艺风险参考（内部元件与结构公差由供方按成品验收底线反推后回传签认）：
-  1) [列出 Top-N 色散/偏心敏感镜片，提示熔炼批实测回算或定选]；
-  2) [列出难自动钟罩定心片（Karow Z < 0.56），提示光学定心磨边]；
-  3) [列出热敏/低软化点玻璃防热震温变控制提示]；
-  4) [列出高低温下镜筒材料与玻璃热膨胀冷夹校核提示]。
+## 4. 检测方式、样板与炉号协同
+- **无样板优先**：接受使用激光干涉仪非接触测半径与面形（零样板费）；如需使用物理样板，欢迎优先匹配供方自有现货样板，投产前提交《样板半径替代表 + 玻璃炉号 nd/Vd 实测单》，由需方免费在 Zemax 中复核微调空气间隔/垫片后投产（不另行支付新开样板费）。
+- **投产前确认**：定厂签 NDA 后，需方提供 `.zmx` 与含光线包络 3D STEP；投料前供方回传①结构评审图、②样板与玻璃炉号实测单、③出厂检验方案，双方确认后投产。
+- **特殊工艺提醒（供参考）**：[仅列 2~3 条真正易踩坑项，如：含 H-FK61 易热震玻璃须控温；某陡面需确认干涉仪 F/0.65 标准镜；-10°C 低温需校核镜筒与玻璃热膨胀间隙]。
 ```
 
 ---
 
-## Template B: Round-1 Multi-Vendor RFQ Email
+## Template B: Standalone Round-1 Inquiry Letter (`.md`, Natural Human Tone)
 
-```text
-主题：【光机总包询价】[产品名称] 镜头总成（打样 [5] 套 / 预估年量 [500] 套）
+> **Writing rules**:
+> - Save as an editable `.md` file (e.g., `03_第一轮询价函_打样X套.md`), **not** `.docx`—and never only paste it in chat without writing the file.
+> - **Zero repetition**: Do not repeat parameters, full attachment names, or acceptance details already written in the attachments; one line pointing to the attachments is enough.
+> - **No unnecessary parentheses**: Strip helper parenthetical explanations that clutter the read.
+> - **Sound like a real person**, not an AI or stiff corporate template (avoid phrases like “我司有一款……拟找……烦请评估并按以下 X 项回复……初步匹配后我方可……”); use plain, direct engineering communication.
 
-您好！
-我司有一款 [产品名称，如 X 片 Y 组球面物镜] 计划寻找光机总包供应商（由贵司负责镜片冷加工、镜筒与隔圈机械设计、装配调校及出厂检验，交付合格镜头成品）。
+```markdown
+主题：[X片Y组]全球面镜头光机总包询价（打样[5]套）
 
-附件为第一轮询价资料包：
-1. 《光机总包技术与验收规范（V1.0）》
-2. 《外部机械接口与包络图（ICD）》
-3. 《逐面光学加工处方表（CSV）》及《2D 光学总装图（PDF）》
+您好，
 
-烦请贵司评估并回复分项报价（含税）：
-1. 打样阶段（[3 / 5 / 10] 套）：结构设计/NRE/样板工装费 + 单套价格；
-2. 批量阶梯价（[100 / 500] 套/年）；
-3. 预计交期：打样周期（含结构评审与样板/炉号确认）及批量交期；
-4. 测试与随货资料确认：报价是否包含镀膜反射率实测曲线、玻璃炉号质保书及每套成品出厂检测报告。
+我们有一款[X片Y组]全球面镜头需要找光机总包厂打样[5]套，由贵司统筹镜片加工、镜筒结构设计、装调及出厂检测，直接交付成品。具体光学图纸和技术验收要求见附件。
 
-如初步评估匹配，我方可在签署 NDA 后立即提供 Zemax (.zmx) 源文件及含真实光线包络的 3D STEP 供贵司深度评审。期待回复！
+外部安装接口目前还没定死，报价先按常规外圆/法兰结构估算即可；样板没有绑定要求，优先走干涉仪检测或者套贵司现货样板，能省开模费最好。
+
+麻烦帮忙评估一下含税报价，回复下面几项就行：
+1. 打样[5]套的费用拆分：结构设计/NRE、样板工装费、成品单价，以及[50/200]套的参考单价；
+2. 打样和批量的预计交期；
+3. 出厂全检贵司习惯走附件里的 MTF 还是 632.8nm 干涉仪，报价是否含随货检测报告、镀膜曲线和玻璃炉号单；
+4. 有没有需要套贵司现货样板或单开样板的面，大概费用多少。
+
+初步评估合适的话，签完保密协议我们直接发 Zemax 原文件和 3D 光线模型过去，方便贵司结构工程师细化评审。
+
+感谢，盼复！
 ```
 
 ---
 
-## Template C: Pre-Production Supplier Return Review Checklist
+## Template C: Lean Drawing Notes Style Guide (2–3 Lines Per Sheet)
 
-Before signing off production after Round 2, verify all 3 returned supplier deliverables:
+Use this exact brevity standard when setting `technical_notes` on `GB/T 13323-2009` drawings (never repeat `N / ΔN / B / χ / 2C / material / chamfer / Ra 1.6 / Φ g6` already shown on the sheet):
 
-1. **Mechanical Design Review Drawing**
-   - [ ] All external ICD datums, mount fits, max OD, and overall length match our host assembly.
-   - [ ] Traced ray envelope has positive radial clearance (`≥ +0.25–0.40 mm`) against every barrel bore, spacer ID, and retaining ring.
-   - [ ] Concave seats vs convex tangent-conical seats properly matched (no `90°` sharp corner loading convex glass, no truncated convex steps).
-   - [ ] Thermal clearance audited at minimum operating temperature (no cold pinch) and maximum temperature (decenter stays within optical budget).
-   - [ ] Focus compensator travel covers `≥ 3×` Monte Carlo compensator standard deviation plus skewed-CT mean shift.
-2. **Test-Plate Substitution Table + Melt Data (`nd / Vd`)**
-   - [ ] Every substituted radius and actual melt `nd / Vd` re-entered into the `.zmx` model.
-   - [ ] Air gaps / shim re-optimized and verified to restore nominal wavefront/MTF and zero vignetting across all configurations.
-   - [ ] Updated edge thicknesses and spacer axial clearances re-checked after radius/gap adjustments.
-3. **Factory Acceptance Test (FAT) Procedure**
-   - [ ] Exact test wavelength(s), conjugate/object distance, and field points (including off-axis/corners) documented.
-   - [ ] Pass/fail thresholds match the signed specification and account for actual measurement repeatability.
-   - [ ] Deliverable report template includes serial number, measured focal length/WD, optical image quality data, coating curve, and melt certificate.
+- **Standard Singlet**:
+  1. `1、两面镀 435~660nm 宽带增透膜（Ravg≤0.5%，Rmax≤0.8%，0°~30°）；` *(add `，前/后外露面耐 75% 酒精擦拭` only on outer exposed lenses)*
+  2. `2、前后完整球面直达外径，棱边无崩边；焦距对应 587.6nm，面形按 λ=632.8nm。` *(or specify concave flat-land diameter, e.g. `仅前凹面留平直台（Φ19.60），后凸面完整球面直达外径`)*
+- **Split Singlet from Cemented Doublet**:
+  1. `1、带 ⊕ 面镀 435~660nm 宽带增透膜（Ravg≤0.5%，Rmax≤0.8%，0°~30°），胶合面不镀膜；`
+  2. *(only if thermal-shock glass)* `2、H-FK61 易热震，冷加工、镀膜烘烤及清洗须控制温变梯度；`
+  3. `3、前后完整球面直达外径，棱边无崩边；焦距对应 587.6nm，面形按 λ=632.8nm。`
+- **Cemented Doublet**:
+  1. `1、两侧空气面镀 435~660nm 宽带增透膜（Ravg≤0.5%，Rmax≤0.8%，0°~30°），胶合面不镀膜；`
+  2. `2、胶层厚 0.01~0.02mm，无气泡脱胶，胶合同轴度 ≤0.02mm；`
+  3. `3、焦距对应 587.6nm，面形按 λ=632.8nm。` *(add `H-FK61` thermal-shock caution if present)*
+- **Assembly Drawing**:
+  1. `1、全部 N 个空气面镀 435~660nm 宽带增透膜（Ravg≤0.5%，Rmax≤0.8%，0°~30°），胶合面不镀膜；`
+  2. `2、后工作距 WD=XX.XX±0.50mm（垫片调焦），镜筒总长 ≤XX.Xmm，内壁消光发黑（反射率 <3%）；`
+  3. `3、仅 [指定凹面] 留平直台，其余面完整球面；工作温度 -10~+50℃，面形按 λ=632.8nm。`
+
+---
+
+## Template D: Pre-Production Supplier Return Review Checklist (Internal Only)
+
+1. **Mechanical Design Review Drawing**:
+   - [ ] External interfaces (if frozen) and envelope match host requirements.
+   - [ ] Traced ray envelope has `≥ +0.25–0.40 mm` radial clearance against all barrel bores, spacers, and retaining rings.
+   - [ ] Concave seats vs convex tangent-conical seats properly matched (no `90°` edge loading on convex glass).
+   - [ ] Thermal clearance positive at `T_min` (no cold pinch) and decenter within optical budget at `T_max`.
+   - [ ] Focus shim travel covers `≥ 3×` MC compensator std plus skewed-CT mean shift.
+2. **Test-Plate Substitution Table + Melt Data (`nd / Vd`)**:
+   - [ ] Re-entered into `.zmx`; air gaps / shim re-optimized; wavefront/MTF, vignetting, ET, and spacer clearances re-verified.
+3. **Factory Acceptance Test (FAT) Procedure**:
+   - [ ] Test instrument, wavelength, best-focus / de-tilt / de-focus rule, center + off-axis field points, and pass/fail limits match signed spec.

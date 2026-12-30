@@ -1043,24 +1043,35 @@ def _format_coating_note(sys, element: Dict[str, Any], spectral_range: str, lang
         except Exception:
             pass
     unique_c = list(dict.fromkeys(outer_coatings))
+
+    def _ideal_r_pct(codes: List[str]) -> Optional[float]:
+        for code in codes:
+            m = re.match(r"^I\.(\d+)$", code.strip(), re.IGNORECASE)
+            if m:
+                t_val = float(f"0.{m.group(1)}")
+                if 0.0 < t_val < 1.0:
+                    return round((1.0 - t_val) * 100.0, 2)
+        return None
+
+    r_ideal = _ideal_r_pct(unique_c)
     if lang == "en":
         if not unique_c:
-            return f"Clear apertures broadband AR coated, T >= 99% @ {spec_txt}"
+            return f"Clear apertures broadband AR coated, Ravg <= 1% @ {spec_txt}"
         joined = "/".join(unique_c)
         if any(k in joined.upper() for k in ("HR", "REFL", "MIRROR")):
             return f"Clear apertures HR coated ({joined}) @ {spec_txt}"
-        if any(c.upper().startswith("I.") for c in unique_c):
-            return f"Clear apertures coated ({joined}) per design spec @ {spec_txt}"
-        return f"Clear apertures AR coated ({joined}), T >= 99% @ {spec_txt}"
+        if r_ideal is not None:
+            return f"Clear apertures {spec_txt} broadband AR coated (Ravg <= {r_ideal:g}%)"
+        return f"Clear apertures AR coated ({joined}), Ravg <= 1% @ {spec_txt}"
 
     if not unique_c:
-        return f"通光面镀宽带增透膜，透过率≥99%@{spec_txt}"
+        return f"通光面镀 {spec_txt} 宽带增透膜（Ravg≤1%）"
     joined = "/".join(unique_c)
     if any(k in joined.upper() for k in ("HR", "REFL", "MIRROR")):
         return f"通光面镀高反膜（{joined}）@{spec_txt}"
-    if any(c.upper().startswith("I.") for c in unique_c):
-        return f"通光面镀膜（{joined}），透过率满足设计要求@{spec_txt}"
-    return f"通光面镀增透膜（{joined}），透过率≥99%@{spec_txt}"
+    if r_ideal is not None:
+        return f"通光面镀 {spec_txt} 宽带增透膜（Ravg≤{r_ideal:g}%）"
+    return f"通光面镀增透膜（{joined}），Ravg≤1%@{spec_txt}"
 
 
 def _ring_dimensions(clear_aperture: float, outer_diameter: float) -> Dict[str, float]:
@@ -2546,22 +2557,45 @@ def _draw_dxf_radial_dim_gbt(
             p_txt_b = None
             t_txt = float(jog_spec.get("text_t", 0.65))
 
-        p_j0 = (p_surf[0] + dx_c * arm1, p_surf[1] + dy_c * arm1)
-        p_j1 = (p_j0[0] + dx_c * zig_back + nx * zig_perp, p_j0[1] + dy_c * zig_back + ny * zig_perp)
-        p_cross = (p_j1[0] + dx_c * arm2, p_j1[1] + dy_c * arm2)
-
-        msp.add_line(start_in, p_j0, dxfattribs={"layer": "5_DIMENSION", "color": 3})
-        msp.add_line(p_j0, p_j1, dxfattribs={"layer": "5_DIMENSION", "color": 3})
-        msp.add_line(p_j1, p_cross, dxfattribs={"layer": "5_DIMENSION", "color": 3})
-        if show_center_cross:
-            _draw_dxf_center_cross(msp, p_cross, half_size=1.8)
-
-        if p_txt_a is None:
-            on_seg = str(jog_spec.get("text_on_seg", "arm1"))
-            if on_seg == "arm2":
-                p_txt_a, p_txt_b = p_j1, p_cross
+        if jog_spec.get("target_cross") is not None:
+            p_cross = (float(jog_spec["target_cross"][0]), float(jog_spec["target_cross"][1]))
+            if jog_spec.get("straight"):
+                msp.add_line(start_in, p_cross, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+                if show_center_cross:
+                    _draw_dxf_center_cross(msp, p_cross, half_size=1.8)
+                if p_txt_a is None:
+                    p_txt_a, p_txt_b = p_cross, p_surf
             else:
-                p_txt_a, p_txt_b = p_surf, p_j0
+                p_j0 = (p_surf[0] + dx_c * arm1, p_surf[1] + dy_c * arm1)
+                p_j1 = (p_cross[0] - dx_c * arm2, p_cross[1] - dy_c * arm2)
+                msp.add_line(start_in, p_j0, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+                msp.add_line(p_j0, p_j1, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+                msp.add_line(p_j1, p_cross, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+                if show_center_cross:
+                    _draw_dxf_center_cross(msp, p_cross, half_size=1.8)
+                if p_txt_a is None:
+                    on_seg = str(jog_spec.get("text_on_seg", "arm1"))
+                    if on_seg == "arm2":
+                        p_txt_a, p_txt_b = p_j1, p_cross
+                    else:
+                        p_txt_a, p_txt_b = p_surf, p_j0
+        else:
+            p_j0 = (p_surf[0] + dx_c * arm1, p_surf[1] + dy_c * arm1)
+            p_j1 = (p_j0[0] + dx_c * zig_back + nx * zig_perp, p_j0[1] + dy_c * zig_back + ny * zig_perp)
+            p_cross = (p_j1[0] + dx_c * arm2, p_j1[1] + dy_c * arm2)
+
+            msp.add_line(start_in, p_j0, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+            msp.add_line(p_j0, p_j1, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+            msp.add_line(p_j1, p_cross, dxfattribs={"layer": "5_DIMENSION", "color": 3})
+            if show_center_cross:
+                _draw_dxf_center_cross(msp, p_cross, half_size=1.8)
+
+            if p_txt_a is None:
+                on_seg = str(jog_spec.get("text_on_seg", "arm1"))
+                if on_seg == "arm2":
+                    p_txt_a, p_txt_b = p_j1, p_cross
+                else:
+                    p_txt_a, p_txt_b = p_surf, p_j0
         p_txt_base = (
             p_txt_a[0] + (p_txt_b[0] - p_txt_a[0]) * t_txt,
             p_txt_a[1] + (p_txt_b[1] - p_txt_a[1]) * t_txt,
@@ -3204,6 +3238,10 @@ def _postprocess_dxf_anti_collision(doc: Any) -> None:
             perp = abs((float(p_al[0]) - sx) * luy - (float(p_al[1]) - sy) * lux)
             if perp > 3.0:
                 continue
+            # Only extend the segment that actually owns this shifted text (avoid touching parallel Z-jog arm2 far away)
+            proj = (float(p_al[0]) - sx) * lux + (float(p_al[1]) - sy) * luy
+            if proj < -5.0 or proj > llen + 5.0:
+                continue
             if sx <= ex:
                 if new_x - 6.8 < sx:
                     le.dxf.start = (sx - 6.5 * ux, sy - 6.5 * uy, 0.0)
@@ -3347,7 +3385,7 @@ def _assign_auto_radial_configs(
     axis_y: float,
     scale: float,
 ) -> None:
-    """Populate eyepiece-grade parallel Z-jog radial specs for surfaces lacking manual jog_spec."""
+    """Populate GB/T 4458.4 / GB/T 13323 radial specs (true on-axis center when in-frame; axis-aligned Z-jog when out-of-frame)."""
     if not unique_surfs:
         return
     all_pts = [p for rec in unique_surfs for p in (rec.get("pts") or [])]
@@ -3355,8 +3393,9 @@ def _assign_auto_radial_configs(
         return
     x_lens_left = min(p[0] for p in all_pts)
     x_lens_right = max(p[0] for p in all_pts)
+    x_od_dim_est = x_lens_right + 12.0
 
-    # First pass: estimate signed curvature radius on paper and horizontal chord clearance
+    # First pass: estimate signed curvature radius on paper
     enriched = []
     for idx, rec in enumerate(unique_surfs):
         cfg = rec.get("pos_cfg") or {}
@@ -3365,153 +3404,220 @@ def _assign_auto_radial_configs(
         pts = rec.get("pts") or []
         if len(pts) < 3:
             continue
-        p_edge = pts[-1]
-        dx = p_edge[0] - float(rec["z_v"])
-        dy = p_edge[1] - axis_y
-        if abs(dx) < 1e-4:
+        r_opt = float(rec.get("r_draw", rec.get("r_opt", 0.0)) or 0.0)
+        if abs(r_opt) < 1e-6 or abs(r_opt) > 1e6:
             continue
-        r_paper = (dx * dx + dy * dy) / (2.0 * dx)
-        if abs(r_paper) > 1e6:
-            continue
-        # Center side: R < 0 -> center LEFT (-1); R > 0 -> center RIGHT (+1)
+        r_paper = r_opt * scale
         center_on_left = r_paper < 0.0
-        # Front convex surfaces (r_paper > 0 near front left) use eyepiece R89.540 style (out_arm left, jog right/inside)
-        is_front_convex = (not center_on_left) and (float(rec["z_v"]) < 0.5 * (x_lens_left + x_lens_right)) and (idx < len(unique_surfs) - 1)
-        side_key = "left" if (center_on_left or is_front_convex) else "right"
+        # Only the front-most convex surface (idx == 0, R > 0) puts its text on a clean left out_arm
+        is_front_convex = (idx == 0) and (not center_on_left)
         enriched.append({
             "idx": idx,
             "rec": rec,
             "r_paper": r_paper,
             "abs_r": abs(r_paper),
+            "c_x_true": float(rec["z_v"]) + r_paper,
             "center_on_left": center_on_left,
             "is_front_convex": is_front_convex,
-            "side_key": side_key,
         })
 
     if not enriched:
         return
 
-    # Assign vertical fracs per quadrant: larger |R| (flatter ray) sits further from axis so same-side rays diverge cleanly
-    left_center = sorted([e for e in enriched if e["side_key"] == "left" and not e["is_front_convex"]], key=lambda e: -e["abs_r"])
-    left_out = sorted([e for e in enriched if e["is_front_convex"]], key=lambda e: -e["abs_r"])
-    right_center = sorted([e for e in enriched if e["side_key"] == "right"], key=lambda e: -e["abs_r"])
-
-    # Assign upper-left slots [0.78, 0.64, ...] and lower-left slots [0.25, 0.36, ...]
-    upper_slots = [0.78, 0.63, 0.52]
-    lower_slots = [0.24, 0.36, 0.44]
-
-    # Put front convex rays on lower-left by default when upper-left has center-left rays (mirrors eyepiece R89.540)
-    if left_center:
-        for k, e in enumerate(left_center):
-            if k < 2:
-                e["pts_frac"] = upper_slots[k]
-            else:
-                e["pts_frac"] = lower_slots[min(k - 2 + len(left_out), len(lower_slots) - 1)]
-        for k, e in enumerate(left_out):
-            e["pts_frac"] = lower_slots[min(k, len(lower_slots) - 1)]
-    else:
-        for k, e in enumerate(left_out):
-            e["pts_frac"] = upper_slots[k] if k % 2 == 0 and k // 2 < len(upper_slots) else lower_slots[min(k // 2, len(lower_slots) - 1)]
-
-    if len(right_center) >= 3:
-        for k, e in enumerate(right_center):
-            e["pts_frac"] = upper_slots[k] if k < 2 else lower_slots[min(k - 2, len(lower_slots) - 1)]
-    elif len(right_center) == 2:
-        right_center[0]["pts_frac"] = 0.77
-        right_center[1]["pts_frac"] = 0.63
-    elif len(right_center) == 1:
-        right_center[0]["pts_frac"] = 0.24 if left_center else 0.76
-
     x_left_limit = 104.5
     x_right_limit = 281.0
+    x_left_open = x_lens_left - 12.0
+    x_right_open = x_od_dim_est + 14.0
+
+    # Assign vertical fracs by center side: split 2 same-side rays onto opposite halves (upper vs lower) to guarantee zero crossing!
+    left_group = sorted([e for e in enriched if e["center_on_left"]], key=lambda e: e["abs_r"])
+    right_group = sorted([e for e in enriched if not e["center_on_left"]], key=lambda e: e["abs_r"])
+
+    if len(left_group) == 1:
+        left_group[0]["pts_frac"] = 0.76
+    elif len(left_group) == 2:
+        # Smaller |R| (steeper ray) on upper half (0.78), larger |R| on lower half (0.22)
+        # so upright above-ray labels diverge cleanly away from the optical axis and from each other
+        left_group[0]["pts_frac"] = 0.78
+        left_group[1]["pts_frac"] = 0.22
+    else:
+        slots_l = [0.24, 0.76, 0.62, 0.36]
+        for k, e in enumerate(left_group):
+            e["pts_frac"] = slots_l[min(k, len(slots_l) - 1)]
+
+    if len(right_group) == 1:
+        right_group[0]["pts_frac"] = 0.24 if left_group else 0.76
+    elif len(right_group) == 2:
+        # Keep front convex on lower half (0.24) and rear/cemented on upper half; if a rear left-center ray also runs
+        # across the upper half (e.g., cemented doublet), stagger cemented right-center lower (0.62) vs rear left-center (0.80)
+        has_rear_left = any((not e["is_front_convex"]) and e["idx"] > 0 for e in left_group)
+        if right_group[0]["is_front_convex"]:
+            right_group[0]["pts_frac"] = 0.24
+            right_group[1]["pts_frac"] = 0.62 if (has_rear_left and right_group[1]["idx"] < len(unique_surfs) - 1) else 0.74
+        elif right_group[1]["is_front_convex"]:
+            right_group[1]["pts_frac"] = 0.24
+            right_group[0]["pts_frac"] = 0.62 if (has_rear_left and right_group[0]["idx"] < len(unique_surfs) - 1) else 0.74
+        else:
+            right_group[0]["pts_frac"] = 0.24
+            right_group[1]["pts_frac"] = 0.74
+        if has_rear_left and len(left_group) == 1:
+            left_group[0]["pts_frac"] = 0.80
+    else:
+        slots_r = [0.74, 0.24, 0.60, 0.38]
+        for k, e in enumerate(right_group):
+            e["pts_frac"] = slots_r[min(k, len(slots_r) - 1)]
+
+    # Allocate on-axis center positions (exact true center if in-frame, else monotonically ordered foreshortened on-axis x)
+    def _allocate_centers(group: List[Dict[str, Any]], is_left: bool) -> None:
+        if not group:
+            return
+        prev_x: Optional[float] = None
+        for k, e in enumerate(group):
+            cx_true = e["c_x_true"]
+            if is_left:
+                fits = (x_left_limit + 4.0) <= cx_true <= x_left_open
+                if fits:
+                    e["straight"] = True
+                    e["x_cross"] = cx_true
+                else:
+                    e["straight"] = False
+                    rem = len(group) - 1 - k
+                    default_x = 122.0 if prev_x is None else min(prev_x - 10.0, 114.0)
+                    e["x_cross"] = max(x_left_limit + 4.5 + rem * 9.0, min(x_left_open - 6.0, default_x))
+            else:
+                fits = x_right_open <= cx_true <= (x_right_limit - 4.0)
+                if fits:
+                    e["straight"] = True
+                    e["x_cross"] = cx_true
+                else:
+                    e["straight"] = False
+                    rem = len(group) - 1 - k
+                    if prev_x is None:
+                        target_x = 264.0 if len(group) == 1 else 258.0
+                    else:
+                        target_x = max(prev_x + 13.0, 272.0)
+                    e["x_cross"] = min(x_right_limit - 4.5 - rem * 11.0, max(x_right_open + 16.0, target_x))
+            prev_x = e["x_cross"]
+
+    _allocate_centers(left_group, is_left=True)
+    _allocate_centers(right_group, is_left=False)
 
     for e in enriched:
         rec = e["rec"]
         pts = rec["pts"]
         cfg_orig = rec.get("pos_cfg") or {}
         frac = float(cfg_orig["pts_frac"]) if cfg_orig.get("pts_frac") is not None else float(e["pts_frac"])
-        p_hit = pts[max(0, min(len(pts) - 1, int(round(frac * (len(pts) - 1)))))]
-        c_x = float(rec["z_v"]) + e["r_paper"]
+        p_hit = pts[max(1, min(len(pts) - 2, int(round(frac * (len(pts) - 1)))))]
+        c_x = e["c_x_true"]
         vx = p_hit[0] - c_x
         vy = p_hit[1] - axis_y
         d_c = math.hypot(vx, vy)
         ux, uy = vx / max(d_c, 1e-6), vy / max(d_c, 1e-6)
+        dx_c, dy_c = -ux, -uy
         r_label = str(rec.get("label") or "")
         txt_w = _measure_dxf_text_width(r_label, 2.55, "GB_NUM") + 3.5
 
-        if e["is_front_convex"]:
-            # Arrow sits on front curve pointing inward; text on open left out_arm; compact Z-jog + '+' toward right
-            avail_left = max(10.0, p_hit[0] - x_left_limit)
-            out_arm = min(max(txt_w + 3.5, 16.0), max(11.0, avail_left - 2.0))
-            # Check horizontal room to next surface at similar y
-            next_rec = unique_surfs[e["idx"] + 1] if e["idx"] + 1 < len(unique_surfs) else None
-            glass_dx = 0.0
-            if next_rec and next_rec.get("pts"):
-                n_pts = next_rec["pts"]
-                n_pt = min(n_pts, key=lambda p: abs(p[1] - p_hit[1]))
-                glass_dx = n_pt[0] - p_hit[0]
-            if glass_dx >= 17.5:
-                arm1, zig_back, zig_perp, arm2 = 5.2, 3.0, 2.0, 4.8
+        x_cross = float(e["x_cross"])
+        p_cross = (x_cross, axis_y)
+
+        if e["straight"]:
+            if e["is_front_convex"]:
+                avail_left = max(12.0, p_hit[0] - x_left_limit)
+                out_arm = min(max(txt_w + 3.5, 17.0), max(12.0, avail_left - 2.0))
+                jog = {
+                    "straight": True,
+                    "target_cross": p_cross,
+                    "out_arm": round(out_arm, 2),
+                    "text_t": 0.50,
+                    "text_height": 2.55,
+                    "show_center_cross": True,
+                }
             else:
-                # Cross cleanly through thin glass into open right margin
-                u_hx = max(abs(-ux), 0.35)
-                d_right = max(8.0, (x_lens_right + 15.0 - p_hit[0]) / u_hx)
-                max_right = max(18.0, (x_right_limit - p_hit[0]) / u_hx)
-                arm1 = min(d_right, max(12.0, max_right - 10.0))
-                zig_back = min(5.5, 0.45 * arm1)
-                zig_perp = 2.4
-                arm2 = max(6.5, min(14.0, max_right - arm1 + zig_back - 2.5))
-            jog = {
-                "out_arm": round(out_arm, 2),
-                "arm1": round(arm1, 2),
-                "zig_back": round(zig_back, 2),
-                "zig_perp": round(zig_perp, 2),
-                "arm2": round(arm2, 2),
-                "text_t": 0.54,
-                "text_on_seg": "out",
-                "text_height": 2.55,
-                "show_center_cross": True,
-            }
-        elif e["center_on_left"]:
-            # Center-side (-ux, -uy) points LEFT into open space [104.5, x_lens_left]
-            u_hx = max(abs(-ux), 0.35)
-            d_clear = max(1.5, (p_hit[0] - (x_lens_left - 2.5)) / u_hx)
-            max_reach = max(18.0, (p_hit[0] - x_left_limit) / u_hx)
-            arm1 = min(d_clear + max(txt_w, 15.0), max(d_clear + 11.0, max_reach - 11.0))
-            zig_back = min(8.5, max(4.2, 0.52 * min(arm1, 16.5)))
-            arm2 = max(6.5, min(17.0, max_reach - arm1 + zig_back - 2.5))
-            t_mid = (d_clear + arm1) * 0.5 / max(arm1, 1e-4)
-            jog = {
-                "out_arm": 0.0,
-                "arm1": round(arm1, 2),
-                "zig_back": round(zig_back, 2),
-                "zig_perp": 2.7,
-                "arm2": round(arm2, 2),
-                "text_t": round(max(0.32, min(0.82, t_mid)), 3),
-                "text_on_seg": "arm1",
-                "text_height": 2.55,
-                "show_center_cross": True,
-            }
+                # Place text cleanly in open margin between p_cross and the lens/OD/flat-land line
+                t_override = cfg_orig.get("text_offset_t")
+                if t_override is not None:
+                    t_txt = float(t_override)
+                elif e["center_on_left"]:
+                    # From p_cross (0) toward p_surf (1): keep RIGHT edge of R label clear left of flat-land Φ dim
+                    half_txt_x = 0.5 * txt_w * max(abs(ux), 0.5)
+                    safe_center_max = (x_lens_left - 11.5) - half_txt_x
+                    span_x = max(p_hit[0] - x_cross, 1e-3)
+                    x_target = min(0.5 * (x_cross + min(x_lens_left - 9.0, p_hit[0])), safe_center_max)
+                    # Avoid touching any closer sibling on-axis '+' center cross (especially on lower rays whose above-ray text rises toward axis_y)
+                    closer_sibs = [s["x_cross"] for s in left_group if s is not e and s["x_cross"] > x_cross]
+                    if closer_sibs and p_hit[1] < axis_y:
+                        sib_max = max(closer_sibs)
+                        x_target = min(safe_center_max, max(x_target, sib_max + 2.4 + half_txt_x))
+                    t_txt = max(0.24, min(0.58, (x_target - x_cross) / span_x))
+                else:
+                    # Right side: keep LEFT edge of R label clear right of vertical OD dim line
+                    half_txt_x = 0.5 * txt_w * max(abs(ux), 0.5)
+                    safe_center_min = (x_od_dim_est + 5.0) + half_txt_x
+                    span_x = max(x_cross - p_hit[0], 1e-3)
+                    x_target = max(0.5 * (x_od_dim_est + 5.0 + x_cross), safe_center_min)
+                    t_mid = (x_cross - x_target) / span_x
+                    t_txt = max(0.18, min(0.68, t_mid))
+                jog = {
+                    "straight": True,
+                    "target_cross": p_cross,
+                    "out_arm": 0.0,
+                    "text_t": round(t_txt, 3),
+                    "text_height": 2.55,
+                    "show_center_cross": True,
+                }
         else:
-            # Center-side (-ux, -uy) points RIGHT past lens & vertical OD dim line into open space
-            u_hx = max(abs(-ux), 0.35)
-            d_clear = max(2.5, (x_lens_right + 14.5 - p_hit[0]) / u_hx)
-            max_reach = max(22.0, (x_right_limit - p_hit[0]) / u_hx)
-            arm1 = min(d_clear + max(txt_w, 15.0), max(d_clear + 11.0, max_reach - 11.0))
-            zig_back = min(8.5, max(4.2, 0.52 * min(arm1, 16.5)))
-            arm2 = max(6.5, min(17.0, max_reach - arm1 + zig_back - 2.5))
-            t_mid = (d_clear + arm1) * 0.5 / max(arm1, 1e-4)
-            jog = {
-                "out_arm": 0.0,
-                "arm1": round(arm1, 2),
-                "zig_back": round(zig_back, 2),
-                "zig_perp": 2.7,
-                "arm2": round(arm2, 2),
-                "text_t": round(max(0.32, min(0.82, t_mid)), 3),
-                "text_on_seg": "arm1",
-                "text_height": 2.55,
-                "show_center_cross": True,
-            }
+            # Textbook GB/T 4458.4 foreshortened Z-jog with strictly parallel arm1/arm2 landing ON optical axis!
+            L_proj = (p_cross[0] - p_hit[0]) * dx_c + (p_cross[1] - p_hit[1]) * dy_c
+            u_hx = max(abs(dx_c), 0.35)
+            if e["is_front_convex"]:
+                avail_left = max(12.0, p_hit[0] - x_left_limit)
+                out_arm = min(max(txt_w + 3.5, 17.0), max(12.0, avail_left - 2.0))
+                # Cross through lens & OD line before Z-jogging cleanly onto optical axis
+                d_past_od = max(12.0, (x_od_dim_est + 12.0 - p_hit[0]) / u_hx)
+                arm1 = min(max(d_past_od, L_proj - 16.0), max(14.0, L_proj - 8.0))
+                arm2 = max(10.0, L_proj - arm1 + 4.5)
+                jog = {
+                    "straight": False,
+                    "target_cross": p_cross,
+                    "out_arm": round(out_arm, 2),
+                    "arm1": round(arm1, 2),
+                    "arm2": round(arm2, 2),
+                    "text_t": 0.50,
+                    "text_height": 2.55,
+                    "show_center_cross": True,
+                }
+            elif e["center_on_left"]:
+                d_clear = max(2.0, (p_hit[0] - (x_lens_left - 2.5)) / u_hx)
+                arm1 = min(max(d_clear + txt_w + 4.0, L_proj - 18.0), max(d_clear + 12.0, L_proj - 8.0))
+                arm2 = max(10.0, min(L_proj - arm1 + 4.5, max(10.0, (x_lens_left - 4.0 - x_cross) / u_hx)))
+                t_mid = (d_clear + arm1) * 0.5 / max(arm1, 1e-4)
+                jog = {
+                    "straight": False,
+                    "target_cross": p_cross,
+                    "out_arm": 0.0,
+                    "arm1": round(arm1, 2),
+                    "arm2": round(arm2, 2),
+                    "text_t": round(max(0.32, min(0.80, t_mid)), 3),
+                    "text_on_seg": "arm1",
+                    "text_height": 2.55,
+                    "show_center_cross": True,
+                }
+            else:
+                d_clear = max(4.0, (x_od_dim_est + 4.5 - p_hit[0]) / u_hx)
+                arm1 = min(max(d_clear + txt_w + 4.0, L_proj - 18.0), max(d_clear + 12.0, L_proj - 8.0))
+                arm2 = max(10.0, min(L_proj - arm1 + 4.5, max(10.0, (x_cross - (x_od_dim_est + 6.0)) / u_hx)))
+                t_mid = (d_clear + arm1) * 0.5 / max(arm1, 1e-4)
+                jog = {
+                    "straight": False,
+                    "target_cross": p_cross,
+                    "out_arm": 0.0,
+                    "arm1": round(arm1, 2),
+                    "arm2": round(arm2, 2),
+                    "text_t": round(max(0.32, min(0.80, t_mid)), 3),
+                    "text_on_seg": "arm1",
+                    "text_height": 2.55,
+                    "show_center_cross": True,
+                }
 
         new_cfg = dict(rec.get("pos_cfg") or {})
         new_cfg["pts_frac"] = frac
@@ -3722,12 +3828,46 @@ def _export_gbt13323_element_dxf(drawing_data: Dict[str, Any], filepath: str):
         if g_rear["elem"].get("mark_rear", True):
             _draw_dxf_optical_surface_mark(msp, (p_r[0] + 2.1, p_r[1] - 0.4), radius=1.22, layer="6_TEXT")
 
-        # Rim roughness '▽ 1.6' seated centered on the widest flat top rim in the group
+        # Rim roughness '▽ 1.6': centered on wide rims; on thin rims (< 10.5 mm on paper)
+        # place per GB/T 131 on a clean horizontal rim extension line clear of (ET) extension lines
         rim_best = max(grp, key=lambda x: abs(x["z_r_nom"] - x["z_f_nom"]))
-        z_rim_mid = 0.5 * (rim_best["z_f_nom"] + rim_best["z_r_nom"])
-        _draw_dxf_roughness_symbol(
-            msp, tip=(z_rim_mid, y_rim_top), value_text="1.6", scale=1.12, layer="6_TEXT", text_layer="6_TEXT"
+        rim_span = abs(rim_best["z_r_nom"] - rim_best["z_f_nom"])
+        chamfer_spec_pre = next(
+            (el_s["elem"].get("chamfer_callout") for el_s in grp if el_s["elem"].get("chamfer_callout")),
+            None,
         )
+        if chamfer_spec_pre:
+            tip_on_pre = str(chamfer_spec_pre.get("tip_on", "front"))
+            c_ang_pre = float(chamfer_spec_pre.get("angle", 52.0 if tip_on_pre == "rear" else 115.0))
+            chamfer_goes_left = c_ang_pre > 90.0
+        elif g_idx == len(groups) - 1:
+            et_out_side_pre = "left" if (g_idx == 0 and len(groups) > 1) else "right"
+            if len(grp) > 1 and et_out_side_pre == "right" and g_front["chamfer_front"] > 1e-9:
+                chamfer_goes_left = True
+            else:
+                chamfer_goes_left = not (g_rear["chamfer_rear"] > 1e-9)
+        else:
+            chamfer_goes_left = False
+
+        if rim_span >= 10.5:
+            z_rim_mid = 0.5 * (rim_best["z_f_nom"] + rim_best["z_r_nom"])
+            _draw_dxf_roughness_symbol(
+                msp, tip=(z_rim_mid, y_rim_top), value_text="1.6", scale=1.12, layer="6_TEXT", text_layer="6_TEXT"
+            )
+        elif not chamfer_goes_left and not (g_idx == 0 and len(groups) > 1):
+            x_stub_end = g_front["z_f_nom"] - 9.8
+            msp.add_line(
+                (g_front["z_f_nom"], y_rim_top),
+                (x_stub_end, y_rim_top),
+                dxfattribs={"layer": "5_DIMENSION", "color": 3},
+            )
+            _draw_dxf_roughness_symbol(
+                msp, tip=(g_front["z_f_nom"] - 5.4, y_rim_top), value_text="1.6", scale=0.95, layer="6_TEXT", text_layer="6_TEXT"
+            )
+        else:
+            _draw_dxf_roughness_symbol(
+                msp, tip=(g_rear["z_r_nom"] + 5.8, y_rim_top), value_text="1.6", scale=0.95, layer="6_TEXT", text_layer="6_TEXT"
+            )
 
         # Reference edge thickness dimensions (ET) above each element in the group
         if len(grp) == 1:
@@ -3807,11 +3947,23 @@ def _export_gbt13323_element_dxf(drawing_data: Dict[str, Any], filepath: str):
             bevel_count = len(sizes)
             bevel_txt = f"{max(sizes):g}"
             rear_has = g_rear["chamfer_rear"] > 1e-9
+            front_has = g_front["chamfer_front"] > 1e-9
+            et_out_side = "left" if (g_idx == 0 and len(groups) > 1) else "right"
+            # For cemented doublets whose staggered (ET) dims extend right, launch the chamfer
+            # callout up-left from the front rim so its stem never crosses the tier-2 (ET) line.
+            if len(grp) > 1 and et_out_side == "right" and front_has:
+                ch_tip_x = g_front["z_f_nom"]
+                ch_angle = 118.0
+                ch_stem = 22.0
+            else:
+                ch_tip_x = g_rear["z_r_nom"] if rear_has else g_front["z_f_nom"]
+                ch_angle = 60.0 if rear_has else 120.0
+                ch_stem = 24.0
             _draw_dxf_chamfer_callout(
                 msp,
-                tip=((g_rear["z_r_nom"] if rear_has else g_front["z_f_nom"]), y_rim_top),
-                angle_deg=60.0 if rear_has else 120.0,
-                stem_len=24.0,
+                tip=(ch_tip_x, y_rim_top),
+                angle_deg=ch_angle,
+                stem_len=ch_stem,
                 shoulder_len=16.5,
                 prefix=f"{bevel_count}--{bevel_txt}" if bevel_count > 1 else bevel_txt,
                 tol_upper="+0.2",
@@ -4704,59 +4856,34 @@ def zemax_export_optical_drawing(
         efl_str_val = f"{elem_efl:.2f}" if elem_efl is not None else "-"
         bfl_str_val = f"{elem_bfl:.2f}" if elem_bfl is not None else "-"
 
-        sep_mat = ", " if lang_norm == "en" else "、"
-        mat_note = (
-            sep_mat.join(f"L{ci + 1}: {c['material']}" for ci, c in enumerate(components))
-            if len(components) > 1
-            else components[0]["material"]
-        )
         coat_desc = _format_coating_note(sys, elem, metadata["spectral_range"], language=lang_norm)
+        ref_wl_txt = primary_wave_nm or metadata["design_wavelengths"]
         if lang_norm == "en":
-            wave_note = (
-                f"5. EFL and BFL referenced to {primary_wave_nm} nm (band: {metadata['design_wavelengths']})."
-                if primary_wave_nm
-                else f"5. EFL and BFL referenced to {metadata['design_wavelengths']}."
+            coat_line = (
+                f"1. {coat_desc}; cemented interface uncoated;"
+                if len(components) > 1
+                else f"1. {coat_desc};"
             )
-            if std_norm == "ISO 10110":
-                elem_notes = [
-                    f"1. Optical glass: {mat_note} per ISO 10110-2/-3/-4.",
-                    "2. Edge bevels 0.3x45 deg max; no chips or cracks.",
-                    "3. Optical cement 0.01-0.02 mm." if len(components) > 1 else f"3. Ground rim OD {tols['barrel_fit']} barrel fit.",
-                    f"4. {coat_desc}; surface imperfections {tols['iso_5_val']} per ISO 10110-7.",
-                    wave_note,
-                ]
-            else:
-                elem_notes = [
-                    f"1. Optical glass: {mat_note} (GB/T 903-2019).",
-                    "2. Unspecified chamfers 0.3x45 deg; no edge chips.",
-                    "3. Optical cement thickness 0.01-0.02 mm." if len(components) > 1 else "3. Fine-ground rim Ra <= 1.6.",
-                    f"4. {coat_desc}; surface grade {tols['B']} (GB/T 1185-2006).",
-                    wave_note,
-                ]
+            fab_line = (
+                "2. Cement thickness 0.01-0.02 mm, bubble-free; no edge chips;"
+                if len(components) > 1
+                else "2. No edge chips;"
+            )
+            wave_note = f"3. EFL/BFL referenced to {ref_wl_txt} nm; surface form at λ = 632.8 nm."
+            elem_notes = [coat_line, fab_line, wave_note]
         else:
-            wave_note = (
-                f"5、焦距及后截距对应波长：{primary_wave_nm}nm（设计波段：{metadata['design_wavelengths']}）。"
-                if primary_wave_nm and primary_wave_nm in metadata["design_wavelengths"]
-                else f"5、焦距及后截距对应设计波长：{metadata['design_wavelengths']}。"
+            coat_line = (
+                f"1、{coat_desc}，胶合面不镀膜；"
+                if len(components) > 1
+                else f"1、{coat_desc}；"
             )
-            if metadata.get("wavelengths_nm") and len(metadata["wavelengths_nm"]) > 1:
-                wave_note = f"5、焦距及后截距对应波长：{primary_wave_nm or metadata['design_wavelengths']}nm（全波段：{metadata['design_wavelengths']}）。"
-            if std_norm == "ISO 10110":
-                elem_notes = [
-                    f"1、材料采用指定牌号光学玻璃（{mat_note}），内质符合 ISO 10110-2/-3/-4；",
-                    "2、未注倒角按图注执行，棱边不得崩边；",
-                    "3、胶合采用环氧树脂或光敏胶，胶层厚度 0.01~0.02mm；" if len(components) > 1 else f"3、机械外圆磨削精加工，镜筒配合按 {tols['barrel_fit']}；",
-                    f"4、{coat_desc}，表面瑕疵按 ISO 10110-7 取 {tols['iso_5_val']}；",
-                    wave_note,
-                ]
-            else:
-                elem_notes = [
-                    f"1、材料采用指定牌号优质光学玻璃（{mat_note}）；",
-                    "2、未注倒角按图注执行，棱边不得崩边；",
-                    "3、胶合采用环氧树脂或光敏胶，胶层厚度 0.01~0.02mm；" if len(components) > 1 else "3、机械外圆磨砂加工，表面粗糙度 1.6；",
-                    f"4、{coat_desc}，表面疵病 {tols['B']} 级（GB/T 1185-2006）；",
-                    wave_note,
-                ]
+            fab_line = (
+                "2、胶层厚 0.01~0.02mm，无气泡脱胶，棱边无崩边；"
+                if len(components) > 1
+                else "2、棱边无崩边；"
+            )
+            wave_note = f"3、焦距对应 {ref_wl_txt}nm，面形按 λ=632.8nm。"
+            elem_notes = [coat_line, fab_line, wave_note]
 
         dwg_data = {
             **metadata,
@@ -4825,14 +4952,17 @@ def zemax_export_optical_drawing(
                 }
                 p_efl, p_bfl = _compute_element_paraxial_efl_bfl(sys, zos_api, part_elem, primary_wave_idx)
                 part_ca = max(2 * comp["semi_diameter_front"], 2 * comp["semi_diameter_rear"])
-                part_notes = list(part["technical_notes"])
                 if lang_norm == "en":
-                    part_notes[0] = f"1. Optical glass: {comp['material']};"
-                    part_notes[2] = f"3. Sub-element {c_i + 1} of cemented group {e_idx}; unmarked face is cemented (uncoated)."
+                    part_notes = [
+                        f"1. {coat_desc} on marked face; unmarked cemented face uncoated;",
+                        f"2. No edge chips; EFL/BFL at {ref_wl_txt} nm, surface form at λ = 632.8 nm.",
+                    ]
                     part_name = f"Optical Element\nSinglet {tag}"
                 else:
-                    part_notes[0] = f"1、材料采用指定牌号优质光学玻璃（{comp['material']}）；"
-                    part_notes[2] = f"3、本件为胶合件 {e_idx} 的第 {c_i + 1} 片，无 ⊕ 标记的面为胶合面，不镀膜；"
+                    part_notes = [
+                        f"1、带 ⊕ 面按设计波段镀增透膜，无 ⊕ 标记的胶合面不镀膜；",
+                        f"2、棱边无崩边；焦距对应 {ref_wl_txt}nm，面形按 λ=632.8nm。",
+                    ]
                     part_name = f"光学元件\n单透镜 {tag}"
                 part.update({
                     "element_index": tag,
@@ -4965,30 +5095,16 @@ def zemax_export_optical_drawing(
         para_tol_str = "0.001" if "high" in grade_l else ("0.008" if "comm" in grade_l else "0.003")
 
         if lang_norm == "en":
-            cent_note = (
-                f"4. Cemented groups centered per ISO 10110-6 (4/ {tols['iso_4_val']});"
-                if std_norm == "ISO 10110"
-                else f"4. Cemented groups centered to wedge <= {tols['wedge_chi']};"
-            )
             asm_notes = [
-                f"1. Waveband: {metadata['spectral_range']}, {f_num_computed}, {fov_str};",
-                f"2. EFL f' = {efl_str} mm, BFL = {bfl_str} mm;",
-                f"3. Optical element concentricity <= {coax_tol_str} mm; spacer parallelism <= {para_tol_str} mm;",
-                cent_note,
-                "5. Matte-black internal barrel finish; operating temperature: 20 +/- 2 deg C.",
+                "1. Broadband AR coat all air-glass surfaces; cemented interfaces uncoated;",
+                f"2. Matte-black internal barrel finish (R < 3%); spacer parallelism <= {para_tol_str} mm;",
+                "3. Operating temperature: -10 to +50 deg C; surface form at λ = 632.8 nm.",
             ]
         else:
-            cent_note = (
-                f"4、胶合件定心按 ISO 10110-6（4/ {tols['iso_4_val']}）；"
-                if std_norm == "ISO 10110"
-                else f"4、胶合件须定心对中，偏角差 χ ≤ {tols['wedge_chi']}；"
-            )
             asm_notes = [
-                f"1、波段：{metadata['spectral_range']}，{f_num_computed}，{fov_str}；",
-                f"2、焦距 f'={efl_str}mm，后截距 BFL={bfl_str}mm；",
-                f"3、各镜片光轴同轴度 ≤ {coax_tol_str}mm，隔圈平行度 ≤ {para_tol_str}mm；",
-                cent_note,
-                "5、镜筒内壁消光发黑处理，工作温度：20℃±2℃。",
+                "1、全部空气面镀宽带增透膜，胶合面不镀膜；",
+                f"2、镜筒内壁消光发黑（反射率 <3%），隔圈平行度 ≤{para_tol_str}mm；",
+                "3、工作温度：-10~+50℃，面形按 λ=632.8nm。",
             ]
 
         asm_dwg_data = {

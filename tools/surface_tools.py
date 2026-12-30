@@ -690,8 +690,8 @@ def zemax_apply_prescription(
             params_result = _write_surface_params(i, s["params"])
             if params_result.get("status") == "error":
                 return params_result
-        if s["is_stop"] is not None and i > 0:
-            surf.IsStop = bool(s["is_stop"])
+        if s["is_stop"] is True and i > 0:
+            surf.IsStop = True
         row_out = {
             "index": i,
             "type": str(surf.Type).split(".")[-1],
@@ -735,8 +735,9 @@ def zemax_apply_prescription(
             return {"status": "error", "code": "BAD_STOP",
                     "message": f"stop_surface {stop_index} must be between 1 and "
                                f"{lde.NumberOfSurfaces - 2}."}
-        for i in range(lde.NumberOfSurfaces):
-            lde.GetSurfaceAt(i).IsStop = (i == stop_index)
+        # In ZOS-API, assigning IsStop=False on other surfaces can shift the Stop
+        # away from the intended surface; set IsStop=True on stop_index only.
+        lde.GetSurfaceAt(stop_index).IsStop = True
         system_updates["stop_surface"] = stop_index
 
     return {
